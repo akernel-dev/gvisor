@@ -2590,6 +2590,9 @@ func (c *sandboxNetstackCreator) createStack(loopbackUp bool) (inet.Stack, error
 		Name:               link.Name,
 		DeliverLinkPackets: true,
 		Disabled:           !loopbackUp,
+		// Pure in-memory loopback: checkpoint it so inner network
+		// namespaces restored from a checkpoint keep their loopback.
+		Checkpointable: true,
 	}
 	var addrs []sentryapi.IPWithPrefix
 	if loopbackUp {

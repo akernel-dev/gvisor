@@ -387,8 +387,8 @@ func TestVethCloseWhileDelivering(t *testing.T) {
 }
 
 // TestVethPauseSaveResume checks that a pair paused for save delivers its
-// queued packets after Resume, and that a loaded pair drops packets, does not
-// start a worker on Resume, and can be paused, resumed, and closed.
+// queued packets after Resume, and that a loaded pair recreates its backlog
+// queue and worker so it can deliver packets, pause, resume, and close cleanly.
 func TestVethPauseSaveResume(t *testing.T) {
 	a, b := veth.NewPair(1500, veth.DefaultBacklogSize)
 	defer closeAndWait(a)
@@ -409,28 +409,33 @@ func TestVethPauseSaveResume(t *testing.T) {
 	a.Resume()
 	waitDelivered(t, d, []byte{1, 2, 3})
 
-	for _, resume := range []bool{false, true} {
+	for _, pauseBeforeWrite := range []bool{false, true} {
 		var loaded [2]*veth.Endpoint
 		if _, err := state.Load(t.Context(), bytes.NewReader(buf.Bytes()), &loaded); err != nil {
 			t.Fatalf("state.Load failed: %v", err)
 		}
+		ld := newGatedDispatcher()
+		ld.openGate()
+		loaded[1].Attach(ld)
 		done := make(chan struct{})
 		go func() {
-			loaded[1].Pause()
-			if resume {
+			if pauseBeforeWrite {
+				loaded[1].Pause()
+				if err := writeByte(loaded[0], 4); err != nil {
+					t.Errorf("pauseBeforeWrite=%t: writeByte failed: %v", pauseBeforeWrite, err)
+				}
 				loaded[0].Resume()
-				// No worker runs on a loaded pair, so Wait returns
-				// before Close.
-				loaded[0].Wait()
+			} else {
+				if err := writeByte(loaded[0], 4); err != nil {
+					t.Errorf("pauseBeforeWrite=%t: writeByte failed: %v", pauseBeforeWrite, err)
+				}
 			}
-			if _, ok := writeByte(loaded[0], 4).(*tcpip.ErrNoBufferSpace); !ok {
-				t.Errorf("resume=%t: writeByte on the loaded pair succeeded, want ErrNoBufferSpace", resume)
-			}
+			waitDelivered(t, ld, []byte{4})
 			loaded[0].Close()
 			loaded[0].Wait()
 			close(done)
 		}()
-		waitDone(t, done, fmt.Sprintf("resume=%t: Pause, Resume, Close, or Wait on the loaded pair", resume))
+		waitDone(t, done, fmt.Sprintf("pauseBeforeWrite=%t: Pause, Resume, Close, or Wait on the loaded pair", pauseBeforeWrite))
 	}
 }
 

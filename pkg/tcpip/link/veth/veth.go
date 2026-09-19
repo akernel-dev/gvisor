@@ -47,6 +47,8 @@ type veth struct {
 	// backlogQueue holds the packets for the worker to deliver. It is never
 	// closed.
 	backlogQueue chan vethPacket `state:"nosave"`
+	// backlogSize lets afterLoad recreate the unsavable channel.
+	backlogSize uint32
 
 	// stop is closed to tell the current worker to exit.
 	//
@@ -184,16 +186,27 @@ func (v *veth) discardQueue() {
 	}
 }
 
-// afterLoad is invoked by stateify. A loaded veth has no backlog queue, so
-// WritePackets fails with ErrNoBufferSpace and resume does not start a worker.
+// afterLoad is invoked by stateify. It recreates the unsaved backlog queue and
+// starts the worker for open pairs so restored veth devices keep delivering
+// packets after restore.
 //
 // +checklocksexclude:v.mu
 func (v *veth) afterLoad(context.Context) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	v.paused = true
-	v.done = make(chan struct{})
-	close(v.done)
+	if v.closed {
+		// The pair was closed before the checkpoint; nothing will ever be
+		// written, so skip recreating the queue and the worker goroutine.
+		v.paused = true
+		v.done = make(chan struct{})
+		close(v.done)
+		return
+	}
+	if v.backlogSize == 0 {
+		v.backlogSize = DefaultBacklogSize
+	}
+	v.backlogQueue = make(chan vethPacket, v.backlogSize)
+	v.startWorkerLocked()
 }
 
 // +stateify savable
@@ -226,6 +239,7 @@ type Endpoint struct {
 func NewPair(mtu, backlogQueueSize uint32) (*Endpoint, *Endpoint) {
 	v := &veth{
 		backlogQueue: make(chan vethPacket, backlogQueueSize),
+		backlogSize:  backlogQueueSize,
 		mtu:          mtu,
 		endpoints: [2]Endpoint{
 			{

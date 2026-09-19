@@ -495,6 +495,15 @@ func (*Stack) Restore() {
 	restoreListeners()
 }
 
+// PrepareRestore implements inet.Stack.PrepareRestore.
+func (*Stack) PrepareRestore() {}
+
+// RestoreEndpoints implements inet.Stack.RestoreEndpoints.
+func (*Stack) RestoreEndpoints() {}
+
+// CompleteRestore implements inet.Stack.CompleteRestore.
+func (s *Stack) CompleteRestore() { s.Restore() }
+
 // ResetConfig implements inet.Stack.ResetConfig.
 func (s *Stack) ResetConfig() {
 	s.allowedSocketTypes = AllowedSocketTypes

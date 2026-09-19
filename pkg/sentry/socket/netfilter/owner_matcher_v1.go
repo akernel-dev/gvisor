@@ -90,6 +90,7 @@ func (ownerMarshalerV1) unmarshal(mapper IDMapper, _ *stack.Stack, buf []byte, f
 
 // OwnerMatcherV1 matches against a UID, a GID and whether the packet has a
 // socket.
+// +stateify savable
 type OwnerMatcherV1 struct {
 	uid    auth.KUID
 	gid    auth.KGID

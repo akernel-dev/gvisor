@@ -220,7 +220,9 @@ go_test(
     embed = [":container"],
     deps = [
         "//pkg/sentry/checkpoint",
+        "//runsc/boot/sentryapi",
         "//runsc/config",
+        "//runsc/specutils",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
     ],
 )

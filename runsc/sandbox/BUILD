@@ -34,6 +34,7 @@ go_library(
         "//pkg/oomscore",
         "//pkg/pinring",
         "//pkg/prometheus",
+        "//pkg/sentry/checkpoint",
         "//pkg/sentry/control/controlapi",
         "//pkg/sentry/devices/nvproxy/nvconf",
         "//pkg/sentry/fscheckpoint",

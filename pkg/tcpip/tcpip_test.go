@@ -16,6 +16,7 @@ package tcpip
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/netip"
 	"testing"
@@ -179,5 +180,25 @@ func TestPrefixFrom(t *testing.T) {
 				t.Errorf("PrefixFrom(%v, %d) = %v, want %v", tc.addr, tc.prefixLen, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestStdClockCheckpointDoesNotAdvanceLiveClock(t *testing.T) {
+	clock := &stdClock{baseTime: time.Now().Add(-10 * time.Second)}
+	before := clock.NowMonotonic()
+	var buf bytes.Buffer
+	if _, err := state.Save(context.Background(), &buf, clock); err != nil {
+		t.Fatal(err)
+	}
+	after := clock.NowMonotonic()
+	if delta := after.Sub(before); delta < 0 || delta > time.Second {
+		t.Fatalf("checkpoint jumped live clock by %s", delta)
+	}
+	var restored stdClock
+	if _, err := state.Load(context.Background(), bytes.NewReader(buf.Bytes()), &restored); err != nil {
+		t.Fatal(err)
+	}
+	if delta := restored.NowMonotonic().Sub(before); delta < 0 || delta > time.Second {
+		t.Fatalf("restored clock differs by %s", delta)
 	}
 }

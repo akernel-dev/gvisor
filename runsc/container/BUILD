@@ -10,6 +10,7 @@ go_library(
     srcs = [
         "container.go",
         "devices.go",
+        "filestore_snapshot.go",
         "gofer_to_host_rpc.go",
         "null_netns.go",
         "state_file.go",
@@ -24,6 +25,7 @@ go_library(
         "//pkg/abi/nvgpu",
         "//pkg/cleanup",
         "//pkg/log",
+        "//pkg/sentry/checkpoint",
         "//pkg/sentry/control/controlapi",
         "//pkg/sentry/hostmm",
         "//pkg/sentry/platform/platformdesc",
@@ -210,6 +212,18 @@ go_test(
     deps = [
         "//runsc/sandbox",
         "//runsc/specutils",
+        "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
+    ],
+)
+
+go_test(
+    name = "filestore_snapshot_test",
+    size = "small",
+    srcs = ["filestore_snapshot_test.go"],
+    embed = [":container"],
+    deps = [
+        "//pkg/sentry/checkpoint",
+        "//runsc/config",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
     ],
 )

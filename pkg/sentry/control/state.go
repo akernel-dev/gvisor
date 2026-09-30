@@ -24,6 +24,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/fdcollector"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/pipefs"
@@ -58,7 +59,7 @@ const (
 // exactly one file.
 var ErrInvalidFiles = errors.New("exactly one file must be provided")
 
-// ConvertToStateSaveOpts converts a control.SaveOpts to a state.SaveOpts.
+// ConvertToStateSaveOpts converts a controlapi.SaveOpts to a state.SaveOpts.
 // state.SaveOpts.Close() must be called when the state.SaveOpts is no longer
 // needed.
 func ConvertToStateSaveOpts(o *controlapi.SaveOpts) (*state.SaveOpts, error) {
@@ -66,6 +67,7 @@ func ConvertToStateSaveOpts(o *controlapi.SaveOpts) (*state.SaveOpts, error) {
 		Key:                            o.Key,
 		Metadata:                       o.Metadata,
 		AppMFExcludeCommittedZeroPages: o.AppMFExcludeCommittedZeroPages,
+		PrivateMFExternalContent:       o.PrivateMFExternalContent,
 		Resume:                         o.Resume,
 		CudaCheckpointPath:             o.CudaCheckpointPath,
 		CudaCheckpointSequential:       o.CudaCheckpointSequential,
@@ -99,8 +101,17 @@ func setSaveOptsForLocalCheckpointFiles(o *controlapi.SaveOpts, saveOpts *state.
 	// Each filesystem checkpoint bundle comprises 4 files:
 	// manifest, multi-tar archive, pages metadata, and pages file.
 	wantFiles += 4 * len(o.SplitFSCheckpointPaths)
+	// In-window filestore snapshot destinations and the sidecar manifest file.
+	wantFiles += len(o.FilestoreSnapshot)
+	haveFilestoreSidecar := o.FilestoreSidecarFDIndex != 0 || len(o.FilestoreSnapshot) > 0
+	if haveFilestoreSidecar {
+		wantFiles++ // sidecar
+	}
 	if gotFiles := len(o.Files); gotFiles != wantFiles {
 		return fmt.Errorf("got %d files, wanted %d", gotFiles, wantFiles)
+	}
+	if haveFilestoreSidecar && (o.FilestoreSidecarFDIndex <= 0 || o.FilestoreSidecarFDIndex >= wantFiles) {
+		return fmt.Errorf("invalid filestore sidecar FD index %d", o.FilestoreSidecarFDIndex)
 	}
 
 	// Save to the first provided stream.
@@ -128,7 +139,6 @@ func setSaveOptsForLocalCheckpointFiles(o *controlapi.SaveOpts, saveOpts *state.
 		}
 		saveOpts.PagesFile = stateio.NewPagesFileFDWriterDefault(int32(pagesFileFD))
 	}
-
 	if len(o.SplitFSCheckpointPaths) > 0 {
 		saveOpts.FSSaveOpts = &kernel.FSSaveOpts{
 			RunscVersion: o.RunscVersion,
@@ -159,6 +169,25 @@ func setSaveOptsForLocalCheckpointFiles(o *controlapi.SaveOpts, saveOpts *state.
 			}
 			bundle.PagesFile = stateio.NewPagesFileFDWriterDefault(int32(pagesFileFD))
 		}
+	}
+	for i := range o.FilestoreSnapshot {
+		t := &o.FilestoreSnapshot[i]
+		dest, err := o.ReleaseFD(t.FDIndex)
+		if err != nil {
+			return err
+		}
+		saveOpts.FilestoreSnapshots = append(saveOpts.FilestoreSnapshots, checkpoint.FilestoreSnapshot{
+			ID:   t.ResourceID,
+			Name: t.Name,
+			Dest: dest.ReleaseToFile("filestore snapshot dest"),
+		})
+	}
+	if haveFilestoreSidecar {
+		sidecar, err := o.ReleaseFD(o.FilestoreSidecarFDIndex)
+		if err != nil {
+			return err
+		}
+		saveOpts.FilestoreSidecar = sidecar.ReleaseToFile("filestore sidecar")
 	}
 	return nil
 }

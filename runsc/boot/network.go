@@ -150,7 +150,7 @@ func (n *Network) CreateLinksAndRoutes(args *sentryapi.CreateLinksAndRoutesArgs,
 			// checkpointed so it survives restore on stacks that are not
 			// re-created from the network configuration (inner network
 			// namespaces). On the root stack the boot loopback is
-			// re-created first and the saved copy is skipped.
+			// re-created after ResetConfig discards its saved copy.
 			Checkpointable: true,
 		}
 		if err := n.createNICWithAddrs(nicID, linkEP, opts, link.Addresses); err != nil {

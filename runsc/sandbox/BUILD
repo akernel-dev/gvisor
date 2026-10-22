@@ -38,6 +38,7 @@ go_library(
         "//pkg/sentry/checkpoint",
         "//pkg/sentry/control/controlapi",
         "//pkg/sentry/devices/nvproxy/nvconf",
+        "//pkg/sentry/checkpoint",
         "//pkg/sentry/fscheckpoint",
         "//pkg/sentry/platform/platformdesc",
         "//pkg/sentry/seccheck",

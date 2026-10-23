@@ -47,6 +47,9 @@ type memory struct {
 	// highBytes is the memory limit representing the memory.high limit.
 	// +checkatomic
 	highBytes atomicbitops.Int64
+	// oomGroup is the memory.oom.group setting.
+	// +checkatomic
+	oomGroup atomicbitops.Bool
 }
 
 // +stateify savable
@@ -62,10 +65,6 @@ type memoryOOMState struct {
 
 	events, localEvents         [memoryEventCount]atomicbitops.Uint64
 	eventsFile, localEventsFile *eventFile
-
-	// oomGroup is the memory.oom.group setting.
-	// +checkatomic
-	oomGroup atomicbitops.Bool
 }
 
 // canEnter implements controller.canEnter.
@@ -104,6 +103,7 @@ func (m *memory) interfaceFiles() []interfaceFile {
 		{name: "memory.current", source: &memoryCurrent{m: m}, perm: 0444},
 		{name: "memory.max", source: &memoryMax{m: m}, perm: 0644},
 		{name: "memory.high", source: &memoryHigh{m: m}, perm: 0644},
+		{name: "memory.oom.group", source: &memoryOOMGroup{m: m}, perm: 0644, nsDelegatable: true},
 	}
 	if m.c.fs.accounting == nil {
 		return files
@@ -112,15 +112,14 @@ func (m *memory) interfaceFiles() []interfaceFile {
 	files[0].onEventCreated = func(f *eventFile) { m.eventsFile = f }
 	return append(files,
 		interfaceFile{name: "memory.events.local", source: &memoryLocalEvents{m: m}, perm: 0444, isEvent: true, onEventCreated: func(f *eventFile) { m.localEventsFile = f }},
-		interfaceFile{name: "memory.oom.group", source: &memoryOOMGroup{m: m}, perm: 0644, nsDelegatable: true},
 	)
 }
 
 // interfaceFileNames implements controller.interfaceFileNames.
 func (m *memory) interfaceFileNames() []string {
-	names := []string{"memory.events", "memory.current", "memory.max", "memory.high"}
+	names := []string{"memory.events", "memory.current", "memory.max", "memory.high", "memory.oom.group"}
 	if m.c.fs.accounting != nil {
-		names = append(names, "memory.events.local", "memory.oom.group")
+		names = append(names, "memory.events.local")
 	}
 	return names
 }

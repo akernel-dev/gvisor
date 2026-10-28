@@ -433,6 +433,11 @@ func TestInvalidFlags(t *testing.T) {
 			value: "LEGACY_DEPRECATED_SLOW_EMBEDDED_FALLBACK",
 			error: "the embedded sidecar fallback has been removed",
 		},
+		{
+			name:  "app-memory-accounting",
+			value: "invalid",
+			error: "invalid memory accounting mode",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testFlags := flag.NewFlagSet("test", flag.ContinueOnError)

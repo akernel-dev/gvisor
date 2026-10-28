@@ -66,7 +66,7 @@ func TestAbortAfterPrivateKickoff(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		mf, err := pgalloc.NewMemoryFile(f, pgalloc.MemoryFileOpts{DisableMemoryAccounting: true, DisableIMAWorkAround: true})
+		mf, err := pgalloc.NewMemoryFile(f, pgalloc.MemoryFileOpts{MemoryAccounting: pgalloc.MemoryAccountingDisabled, DisableIMAWorkAround: true})
 		if err != nil {
 			t.Fatal(err)
 		}

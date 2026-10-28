@@ -501,11 +501,11 @@ func newTestMemoryFile(t *testing.T, path string, adopt bool) *MemoryFile {
 		t.Fatalf("opening %q: %v", path, err)
 	}
 	mf, err := NewMemoryFile(f, MemoryFileOpts{
-		DelayedEviction:         DelayedEvictionManual,
-		DisableIMAWorkAround:    true,
-		DisableMemoryAccounting: true,
-		DecommitOnDestroy:       false,
-		AdoptExistingFile:       adopt,
+		DelayedEviction:      DelayedEvictionManual,
+		DisableIMAWorkAround: true,
+		MemoryAccounting:     MemoryAccountingDisabled,
+		DecommitOnDestroy:    false,
+		AdoptExistingFile:    adopt,
 	})
 	if err != nil {
 		t.Fatalf("NewMemoryFile(%q): %v", path, err)
@@ -826,10 +826,10 @@ func newTestMemoryFileDecommit(t *testing.T, path string, decommit bool) *Memory
 		t.Fatalf("opening %q: %v", path, err)
 	}
 	mf, err := NewMemoryFile(f, MemoryFileOpts{
-		DelayedEviction:         DelayedEvictionManual,
-		DisableIMAWorkAround:    true,
-		DisableMemoryAccounting: true,
-		DecommitOnDestroy:       decommit,
+		DelayedEviction:      DelayedEvictionManual,
+		DisableIMAWorkAround: true,
+		MemoryAccounting:     MemoryAccountingDisabled,
+		DecommitOnDestroy:    decommit,
 	})
 	if err != nil {
 		t.Fatalf("NewMemoryFile(%q): %v", path, err)

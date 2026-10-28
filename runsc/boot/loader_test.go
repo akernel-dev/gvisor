@@ -862,7 +862,7 @@ func TestRestoreRollbackOwnership(t *testing.T) {
 		return f
 	}
 	newMF := func() *pgalloc.MemoryFile {
-		mf, err := pgalloc.NewMemoryFile(open(), pgalloc.MemoryFileOpts{DisableMemoryAccounting: true, DisableIMAWorkAround: true})
+		mf, err := pgalloc.NewMemoryFile(open(), pgalloc.MemoryFileOpts{MemoryAccounting: pgalloc.MemoryAccountingDisabled, DisableIMAWorkAround: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -986,7 +986,7 @@ func newTestDeltaMemoryFile(t *testing.T) *pgalloc.MemoryFile {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mf, err := pgalloc.NewMemoryFile(f, pgalloc.MemoryFileOpts{DisableMemoryAccounting: true, DisableIMAWorkAround: true})
+	mf, err := pgalloc.NewMemoryFile(f, pgalloc.MemoryFileOpts{MemoryAccounting: pgalloc.MemoryAccountingDisabled, DisableIMAWorkAround: true})
 	if err != nil {
 		_ = f.Close()
 		t.Fatal(err)
@@ -1403,8 +1403,8 @@ func newTestInitializedKernel(t *testing.T) *kernel.Kernel {
 		t.Fatal(err)
 	}
 	mf, err := pgalloc.NewMemoryFile(mfFile, pgalloc.MemoryFileOpts{
-		DisableMemoryAccounting: true,
-		DisableIMAWorkAround:    true,
+		MemoryAccounting:     pgalloc.MemoryAccountingDisabled,
+		DisableIMAWorkAround: true,
 	})
 	if err != nil {
 		_ = mfFile.Close()

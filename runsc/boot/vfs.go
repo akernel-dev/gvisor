@@ -776,7 +776,7 @@ func (c *containerMounter) configureOverlay(ctx context.Context, conf *config.Co
 	if filestoreFD != nil {
 		// Create memory file for disk-backed overlays.
 		resourceID := checkpoint.ResourceID{ContainerName: c.containerName, Path: dst}
-		mf, _, err := createPrivateMemoryFile(filestoreFD.ReleaseToFile("overlay-filestore"), resourceID, c.containerID, c.l.fsRestore, false /* adopt */, nil)
+		mf, _, err := createPrivateMemoryFile(conf.AppMemoryAccounting, filestoreFD.ReleaseToFile("overlay-filestore"), resourceID, c.containerID, c.l.fsRestore, false /* adopt */, nil)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to create memory file for overlay: %v", err)
 		}
@@ -1113,7 +1113,7 @@ func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo,
 		}
 		if m.filestoreFD != nil {
 			resourceID := checkpoint.ResourceID{ContainerName: containerName, Path: m.mount.Destination}
-			mf, _, err := createPrivateMemoryFile(m.filestoreFD.ReleaseToFile("tmpfs-filestore"), resourceID, containerID, fsr, false /* adopt */, nil)
+			mf, _, err := createPrivateMemoryFile(conf.AppMemoryAccounting, m.filestoreFD.ReleaseToFile("tmpfs-filestore"), resourceID, containerID, fsr, false /* adopt */, nil)
 			if err != nil {
 				return "", nil, fmt.Errorf("failed to create memory file for tmpfs: %w", err)
 			}
@@ -1234,7 +1234,7 @@ func parseKeyValue(s string) (string, string, bool) {
 //   - A boolean indicating if the memory file was successfully loaded
 //     (restored) from the checkpoint.
 //   - An error if creation or restoration failed.
-func createPrivateMemoryFile(file *os.File, resourceID checkpoint.ResourceID, cid string, fsr *fsRestore, adopt bool, lazyBase *os.File) (*pgalloc.MemoryFile, bool, error) {
+func createPrivateMemoryFile(accounting config.AppMemoryAccounting, file *os.File, resourceID checkpoint.ResourceID, cid string, fsr *fsRestore, adopt bool, lazyBase *os.File) (*pgalloc.MemoryFile, bool, error) {
 	cleanFile := cleanup.Make(func() { file.Close() })
 	defer cleanFile.Clean()
 	baseCleanup := cleanup.Make(func() {
@@ -1267,6 +1267,11 @@ func createPrivateMemoryFile(file *os.File, resourceID checkpoint.ResourceID, ci
 		// be truncated by NewMemoryFile().
 		AdoptExistingFile: adopt,
 		LazyBase:          lazyBase,
+	}
+	// Preserve the existing committed-mode reports. In allocated mode,
+	// private disk-backed files are host page cache, not app allocations.
+	if accounting == config.AppMemoryAccountingAllocated {
+		mfOpts.MemoryAccounting = pgalloc.MemoryAccountingDisabled
 	}
 	mf, err := pgalloc.NewMemoryFile(file, mfOpts)
 	if err != nil {
@@ -1866,7 +1871,7 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts, conf *co
 			base = c.goferFilestoreFDs.removeAsFD().ReleaseToFile("filestore-baseline")
 		}
 		adopt := conf.FilestoreAdoptDir != "" && base == nil
-		mf, loaded, err := createPrivateMemoryFile(local, rootKey, c.containerID, c.l.fsRestore, adopt, base)
+		mf, loaded, err := createPrivateMemoryFile(conf.AppMemoryAccounting, local, rootKey, c.containerID, c.l.fsRestore, adopt, base)
 		if err != nil {
 			return fmt.Errorf("failed to create private memory file for mount rootfs: %w", err)
 		}
@@ -1904,7 +1909,7 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts, conf *co
 			restoreMnts.fdmap[key] = submount.goferFD.Release()
 		}
 		if submount.filestoreFD != nil {
-			mf, loaded, err := createPrivateMemoryFile(submount.filestoreFD.ReleaseToFile("overlay-filestore"), key, c.containerID, c.l.fsRestore, conf.FilestoreAdoptDir != "", bases.take(key))
+			mf, loaded, err := createPrivateMemoryFile(conf.AppMemoryAccounting, submount.filestoreFD.ReleaseToFile("overlay-filestore"), key, c.containerID, c.l.fsRestore, conf.FilestoreAdoptDir != "", bases.take(key))
 			if err != nil {
 				return fmt.Errorf("failed to create private memory file for mount %q: %w", submount.mount.Destination, err)
 			}

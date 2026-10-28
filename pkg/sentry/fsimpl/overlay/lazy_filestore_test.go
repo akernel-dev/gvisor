@@ -110,7 +110,7 @@ func TestLazyFilestoreSharedPin(t *testing.T) {
 			t.Fatal(err)
 		}
 		mf, err := pgalloc.NewMemoryFile(f, pgalloc.MemoryFileOpts{
-			DiskBackedFile: true, LazyBase: base, DisableMemoryAccounting: true, DisableIMAWorkAround: true,
+			DiskBackedFile: true, LazyBase: base, MemoryAccounting: pgalloc.MemoryAccountingDisabled, DisableIMAWorkAround: true,
 		})
 		if err != nil {
 			f.Close()

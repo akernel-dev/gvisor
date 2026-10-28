@@ -758,10 +758,10 @@ func addTestPrivateTmpfsMount(t *testing.T, k *kernel.Kernel, rid checkpoint.Res
 		t.Fatal(err)
 	}
 	privOpts := pgalloc.MemoryFileOpts{
-		DiskBackedFile:          true,
-		DisableMemoryAccounting: true,
-		DisableIMAWorkAround:    true,
-		ResourceID:              rid,
+		DiskBackedFile:       true,
+		MemoryAccounting:     pgalloc.MemoryAccountingDisabled,
+		DisableIMAWorkAround: true,
+		ResourceID:           rid,
 	}
 	switch filestoreOrigin {
 	case "non-lazy":
@@ -817,8 +817,8 @@ func newTestLiveKernelForSaveValidation(t *testing.T, tracked bool, filestoreOri
 		t.Fatal(err)
 	}
 	mainMF, err := pgalloc.NewMemoryFile(mainFile, pgalloc.MemoryFileOpts{
-		DisableMemoryAccounting: true,
-		DisableIMAWorkAround:    true,
+		MemoryAccounting:     pgalloc.MemoryAccountingDisabled,
+		DisableIMAWorkAround: true,
 	})
 	if err != nil {
 		mainFile.Close()

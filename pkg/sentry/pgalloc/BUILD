@@ -212,6 +212,7 @@ go_test(
     srcs = [
         "lazy_demand_dirty_test.go",
         "lazy_filestore_test.go",
+        "memacct_test.go",
         "pgalloc_64k_test.go",
         "pgalloc_test.go",
         "save_restore_external_test.go",
@@ -219,6 +220,7 @@ go_test(
     embed = [":pgalloc"],
     deps = [
         "//pkg/hostarch",
+        "//pkg/memutil",
         "//pkg/safemem",
         "//pkg/sentry/checkpoint",
         "//pkg/sentry/memmap",

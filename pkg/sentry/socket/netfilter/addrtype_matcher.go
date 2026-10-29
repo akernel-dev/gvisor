@@ -26,7 +26,8 @@ import (
 )
 
 const (
-	matcherNameAddrType = "addrtype"
+	matcherNameAddrtype = "addrtype"
+	matcherNameAddrType = matcherNameAddrtype
 	addrTypeRevision    = 1
 )
 
@@ -49,94 +50,190 @@ const supportedIPv6AddrTypes = linux.XT_ADDRTYPE_UNSPEC |
 	linux.XT_ADDRTYPE_LOCAL |
 	linux.XT_ADDRTYPE_MULTICAST
 
-const supportedAddrTypeFlags = linux.XT_ADDRTYPE_INVERT_SOURCE | linux.XT_ADDRTYPE_INVERT_DEST
+const supportedAddrTypeFlags = linux.XT_ADDRTYPE_INVERT_SOURCE |
+	linux.XT_ADDRTYPE_INVERT_DEST |
+	linux.XT_ADDRTYPE_LIMIT_IFACE_IN |
+	linux.XT_ADDRTYPE_LIMIT_IFACE_OUT
 
 func init() {
-	registerMatchMaker(addrTypeMarshaler{})
+	registerMatchMaker(addrtypeMarshaler{rev: 0})
+	registerMatchMaker(addrtypeMarshaler{rev: 1})
 }
 
-// addrTypeMarshaler implements matchMaker for the "addrtype" match (revision 1).
-type addrTypeMarshaler struct{}
-
-func (addrTypeMarshaler) name() string {
-	return matcherNameAddrType
+// addrtypeMarshaler implements matchMaker for the "addrtype" match (revisions 0 and 1).
+type addrtypeMarshaler struct {
+	rev uint8
 }
 
-func (addrTypeMarshaler) revision() uint8 {
-	return addrTypeRevision
-}
+func (addrtypeMarshaler) name() string       { return matcherNameAddrtype }
+func (am addrtypeMarshaler) revision() uint8 { return am.rev }
 
-func (addrTypeMarshaler) marshal(mr matcher) []byte {
-	m := mr.(*addrTypeMatcher)
-	return marshalEntryMatch(matcherNameAddrType, marshal.Marshal(&m.info))
+func (am addrtypeMarshaler) marshal(m matcher) []byte {
+	a := m.(*AddrtypeMatcher)
+	var data []byte
+	if am.rev == 0 {
+		info := linux.XTAddrtypeInfo{
+			Source:       a.source,
+			Dest:         a.dest,
+			InvertSource: a.invertSource,
+			InvertDest:   a.invertDest,
+		}
+		data = marshal.Marshal(&info)
+	} else {
+		info := linux.XTAddrtypeInfoV1{
+			Source: a.source,
+			Dest:   a.dest,
+			Flags:  a.flags,
+		}
+		data = marshal.Marshal(&info)
+	}
+	buf := marshalEntryMatch(matcherNameAddrtype, data)
+	var entry linux.XTEntryMatch
+	entry.UnmarshalBytes(buf)
+	entry.Revision = am.rev
+	entry.MarshalBytes(buf)
+	return buf
 }
 
 // unmarshal implements matchMaker.unmarshal, following
-// addrtype_mt_checkentry_v1 in net/netfilter/xt_addrtype.c.
-func (addrTypeMarshaler) unmarshal(_ IDMapper, stk *stack.Stack, buf []byte, filter stack.IPHeaderFilter) (stack.Matcher, error) {
-	// Linux xt_check_match requires the exact match size.
-	if len(buf) != linux.SizeOfXTAddrtypeInfoV1 {
-		return nil, fmt.Errorf("addrtype: match size %d, want %d", len(buf), linux.SizeOfXTAddrtypeInfoV1)
-	}
-	var info linux.XTAddrtypeInfoV1
-	info.UnmarshalUnsafe(buf)
-
-	if info.Flags&^supportedAddrTypeFlags != 0 {
-		return nil, fmt.Errorf("addrtype: unsupported flags 0x%x; interface limits are not implemented", info.Flags)
-	}
+// addrtype_mt_checkentry_v0 and addrtype_mt_checkentry_v1 in
+// net/netfilter/xt_addrtype.c.
+func (am addrtypeMarshaler) unmarshal(_ IDMapper, stk *stack.Stack, buf []byte, filter stack.IPHeaderFilter) (stack.Matcher, error) {
 	netProto := filter.NetworkProtocol()
-	supported := uint16(supportedIPv4AddrTypes)
-	if netProto == header.IPv6ProtocolNumber {
-		supported = supportedIPv6AddrTypes
+	a := &AddrtypeMatcher{
+		stack:    stk,
+		netProto: netProto,
+		rev:      am.rev,
 	}
-	if (info.Source|info.Dest)&^supported != 0 {
-		return nil, fmt.Errorf("addrtype: unsupported address types for network protocol %d (source=0x%x, dest=0x%x)", netProto, info.Source, info.Dest)
+	switch am.rev {
+	case 0:
+		// Revision 0 is IPv4-only in Linux.
+		if netProto != header.IPv4ProtocolNumber {
+			return nil, fmt.Errorf("addrtype revision 0 supports IPv4 only")
+		}
+		var info linux.XTAddrtypeInfo
+		if len(buf) != 16 {
+			return nil, fmt.Errorf("invalid aligned addrtype revision 0 size: %d", len(buf))
+		}
+		info.UnmarshalUnsafe(buf)
+		if (info.Source|info.Dest)&^supportedIPv4AddrTypes != 0 {
+			return nil, fmt.Errorf("addrtype: unsupported IPv4 address types (source=0x%x, dest=0x%x)", info.Source, info.Dest)
+		}
+		a.source, a.dest = info.Source, info.Dest
+		a.invertSource, a.invertDest = info.InvertSource, info.InvertDest
+	case 1:
+		// Linux xt_check_match requires the exact match size.
+		if len(buf) != linux.SizeOfXTAddrtypeInfoV1 {
+			return nil, fmt.Errorf("addrtype: match size %d, want %d", len(buf), linux.SizeOfXTAddrtypeInfoV1)
+		}
+		var info linux.XTAddrtypeInfoV1
+		info.UnmarshalUnsafe(buf)
+		if info.Flags&^supportedAddrTypeFlags != 0 {
+			return nil, fmt.Errorf("addrtype: unsupported flags 0x%x", info.Flags)
+		}
+		if info.Flags&linux.XT_ADDRTYPE_LIMIT_IFACE_IN != 0 && info.Flags&linux.XT_ADDRTYPE_LIMIT_IFACE_OUT != 0 {
+			return nil, fmt.Errorf("addrtype cannot limit both input and output interfaces")
+		}
+		supported := uint16(supportedIPv4AddrTypes)
+		if netProto == header.IPv6ProtocolNumber {
+			if info.Flags&(linux.XT_ADDRTYPE_LIMIT_IFACE_IN|linux.XT_ADDRTYPE_LIMIT_IFACE_OUT) != 0 {
+				return nil, fmt.Errorf("addrtype: IPv6 interface limits are not implemented")
+			}
+			supported = supportedIPv6AddrTypes
+		}
+		if (info.Source|info.Dest)&^supported != 0 {
+			return nil, fmt.Errorf("addrtype: unsupported address types for network protocol %d (source=0x%x, dest=0x%x)", netProto, info.Source, info.Dest)
+		}
+		a.source, a.dest, a.flags = info.Source, info.Dest, info.Flags
+		if info.Flags&linux.XT_ADDRTYPE_INVERT_SOURCE != 0 {
+			a.invertSource = 1
+		}
+		if info.Flags&linux.XT_ADDRTYPE_INVERT_DEST != 0 {
+			a.invertDest = 1
+		}
+	default:
+		return nil, fmt.Errorf("unsupported addrtype revision %d", am.rev)
 	}
-	return &addrTypeMatcher{info: info, netProto: netProto, stack: stk}, nil
+	return a, nil
 }
 
-// addrTypeMatcher matches on the address type of the packet's source and
-// destination addresses.
-type addrTypeMatcher struct {
-	info     linux.XTAddrtypeInfoV1
-	netProto tcpip.NetworkProtocolNumber
-	stack    *stack.Stack
+// AddrtypeMatcher matches on the address type of the packet's source and
+// destination addresses for IPv4 (revisions 0 and 1) and IPv6 (revision 1).
+// The stack is the network namespace that owns the table, not the namespace
+// of the process which installed it. It is serialized with the rules.
+//
+// +stateify savable
+type AddrtypeMatcher struct {
+	stack        *stack.Stack
+	netProto     tcpip.NetworkProtocolNumber
+	rev          uint8
+	source       uint16
+	dest         uint16
+	flags        uint32
+	invertSource uint32
+	invertDest   uint32
 }
 
-func (*addrTypeMatcher) name() string {
-	return matcherNameAddrType
+func (*AddrtypeMatcher) name() string      { return matcherNameAddrtype }
+func (a *AddrtypeMatcher) revision() uint8 { return a.rev }
+
+func (a *AddrtypeMatcher) supportsHook(hook stack.Hook) bool {
+	if a.flags&linux.XT_ADDRTYPE_LIMIT_IFACE_IN != 0 && (hook == stack.Output || hook == stack.Postrouting) {
+		return false
+	}
+	if a.flags&linux.XT_ADDRTYPE_LIMIT_IFACE_OUT != 0 && (hook == stack.Prerouting || hook == stack.Input) {
+		return false
+	}
+	return true
 }
 
-func (*addrTypeMatcher) revision() uint8 {
-	return addrTypeRevision
-}
-
-// Match implements stack.Matcher.Match, following addrtype_mt_v1. A side whose
-// type mask is 0 is not checked.
-func (m *addrTypeMatcher) Match(_ stack.Hook, pkt *stack.PacketBuffer, _, _ string) (bool, bool) {
+// Match implements stack.Matcher.Match, following addrtype_mt_v0 and
+// addrtype_mt_v1. A side whose type mask is 0 is not checked.
+func (a *AddrtypeMatcher) Match(_ stack.Hook, pkt *stack.PacketBuffer, input, output string) (bool, bool) {
+	if a.stack == nil {
+		return false, true
+	}
+	if a.netProto != 0 && pkt.NetworkProtocolNumber != a.netProto {
+		return false, true
+	}
 	src, dst, ok := addrsFromPacket(pkt)
 	if !ok {
 		return false, false
 	}
-	if m.info.Source != 0 && m.matchType(src, m.info.Source) == (m.info.Flags&linux.XT_ADDRTYPE_INVERT_SOURCE != 0) {
-		return false, false
+	var iface string
+	if a.flags&linux.XT_ADDRTYPE_LIMIT_IFACE_IN != 0 {
+		iface = input
 	}
-	if m.info.Dest != 0 && m.matchType(dst, m.info.Dest) == (m.info.Flags&linux.XT_ADDRTYPE_INVERT_DEST != 0) {
-		return false, false
+	if a.flags&linux.XT_ADDRTYPE_LIMIT_IFACE_OUT != 0 {
+		iface = output
 	}
-	return true, false
-}
-
-func (m *addrTypeMatcher) matchType(addr netip.Addr, mask uint16) bool {
-	if m.netProto == header.IPv6ProtocolNumber {
-		return m.matchTypeIPv6(addr, mask)
+	if pkt.NetworkProtocolNumber == header.IPv6ProtocolNumber {
+		if a.source != 0 && a.matchTypeIPv6(src, a.source) == (a.flags&linux.XT_ADDRTYPE_INVERT_SOURCE != 0) {
+			return false, false
+		}
+		if a.dest != 0 && a.matchTypeIPv6(dst, a.dest) == (a.flags&linux.XT_ADDRTYPE_INVERT_DEST != 0) {
+			return false, false
+		}
+		return true, false
 	}
-	return mask&m.ipv4AddrType(addr) != 0
+	// Revision 0 used a uint32 XOR rather than a boolean inversion. Preserve
+	// those ABI semantics even for callers passing values other than 0 or 1.
+	matches := func(addr netip.Addr, mask uint16, invert uint32) bool {
+		if mask == 0 {
+			return true
+		}
+		var value uint32
+		if a.ipv4AddrType(addr, iface)&mask != 0 {
+			value = 1
+		}
+		return value^invert != 0
+	}
+	return matches(src, a.source, a.invertSource) && matches(dst, a.dest, a.invertDest), false
 }
 
 // ipv4AddrType classifies addr like Linux inet_dev_addr_type, which looks addr
 // up in the local routing table.
-func (m *addrTypeMatcher) ipv4AddrType(addr netip.Addr) uint16 {
+func (a *AddrtypeMatcher) ipv4AddrType(addr netip.Addr, iface string) uint16 {
 	if !addr.Is4() {
 		return linux.XT_ADDRTYPE_UNICAST
 	}
@@ -147,14 +244,17 @@ func (m *addrTypeMatcher) ipv4AddrType(addr netip.Addr) uint16 {
 	if header.IsV4MulticastAddress(addr) {
 		return linux.XT_ADDRTYPE_MULTICAST
 	}
-	// The /32 broadcast route fib_add_ifaddr installs for an interface wins the
-	// longest-prefix lookup over the local route for the same prefix, so subnet
-	// broadcast is checked before the loopback shortcut.
-	if m.stack.IsSubnetBroadcast(0, header.IPv4ProtocolNumber, addr) {
+	// ClassifyLocalIPv4Address checks assigned addresses without spoofing
+	// and optionally scopes the lookup to iface. When iface is empty, the
+	// /32 subnet broadcast route wins over the 127.0.0.0/8 local shortcut.
+	local, broadcast := a.stack.ClassifyLocalIPv4Address(addr, iface)
+	if local {
+		return linux.XT_ADDRTYPE_LOCAL
+	}
+	if broadcast {
 		return linux.XT_ADDRTYPE_BROADCAST
 	}
-	// The local table routes 127.0.0.0/8 as local.
-	if header.IsV4LoopbackAddress(addr) || m.isLocal(header.IPv4ProtocolNumber, addr) {
+	if iface == "" && header.IsV4LoopbackAddress(addr) {
 		return linux.XT_ADDRTYPE_LOCAL
 	}
 	return linux.XT_ADDRTYPE_UNICAST
@@ -163,7 +263,7 @@ func (m *addrTypeMatcher) ipv4AddrType(addr netip.Addr) uint16 {
 // matchTypeIPv6 implements Linux match_type6. Each of MULTICAST, UNICAST and
 // UNSPEC in mask is a separate requirement on addr; LOCAL then requires addr
 // to be local.
-func (m *addrTypeMatcher) matchTypeIPv6(addr netip.Addr, mask uint16) bool {
+func (a *AddrtypeMatcher) matchTypeIPv6(addr netip.Addr, mask uint16) bool {
 	if !addr.Is6() {
 		return false
 	}
@@ -183,14 +283,9 @@ func (m *addrTypeMatcher) matchTypeIPv6(addr netip.Addr, mask uint16) bool {
 		return false
 	}
 	if mask&linux.XT_ADDRTYPE_LOCAL != 0 {
-		return addr == header.IPv6Loopback || m.isLocal(header.IPv6ProtocolNumber, addr)
+		return addr == header.IPv6Loopback || a.stack.CheckLocalAddress(0, header.IPv6ProtocolNumber, addr) != 0
 	}
 	return true
-}
-
-// isLocal returns whether addr is assigned to a NIC.
-func (m *addrTypeMatcher) isLocal(proto tcpip.NetworkProtocolNumber, addr netip.Addr) bool {
-	return m.stack.CheckLocalAddress(0, proto, addr) != 0
 }
 
 func addrsFromPacket(pkt *stack.PacketBuffer) (src, dst netip.Addr, ok bool) {

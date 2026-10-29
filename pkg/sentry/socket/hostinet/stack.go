@@ -522,6 +522,9 @@ func (s *Stack) SetHostConfig(netDev, netSNMP *os.File, ports [2]uint16) {
 	s.portRange = ports
 }
 
+// PrepareResume implements inet.Stack.PrepareResume.
+func (*Stack) PrepareResume() {}
+
 // Resume implements inet.Stack.Resume.
 func (*Stack) Resume() {}
 

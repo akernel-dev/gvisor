@@ -97,6 +97,12 @@ const (
 type protocol struct {
 	stack *stack.Stack
 
+	// timerMu gates callbacks before they take endpoint locks. Pause drains
+	// admitted callbacks before the serializer can freeze conntrack. Source
+	// Resume opens admission only after all saved stacks have been thawed.
+	timerMu      sync.RWMutex `state:"nosave"`
+	timersPaused bool         `state:"nosave"`
+
 	mu protocolRWMutex `state:"nosave"`
 
 	// +checklocks:mu
@@ -587,6 +593,8 @@ func (p *protocol) Pause() {
 	p.restoreProbesStop.Store(true)
 	p.restoreProbesWG.Wait()
 	p.restoreProbesStop.Store(false)
+	p.timerMu.Lock()
+	p.timersPaused = true
 	p.dispatcher.pause()
 	// Packet processors are stopped, but TIME_WAIT callbacks run independently.
 	// Freeze them before state traversal can observe endpoint slice mutation.
@@ -619,6 +627,10 @@ func (p *protocol) Resume() {
 	}
 	p.pausedTimeWaitEndpoints = nil
 	p.dispatcher.resume()
+	if p.timersPaused {
+		p.timersPaused = false
+		p.timerMu.Unlock()
+	}
 }
 
 // Restore implements stack.TransportProtocol.Restore.

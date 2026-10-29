@@ -22,12 +22,27 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
-const matcherNameConntrack = "conntrack"
+const (
+	matcherNameConntrack = "conntrack"
+	conntrackMaxRevision = 3
+)
+
+// supportedConntrackStateFlags are the XT_CONNTRACK_* flags for --ctstate.
+const supportedConntrackStateFlags = linux.XT_CONNTRACK_STATE | linux.XT_CONNTRACK_STATE_ALIAS
 
 // supportedMatchFlags contains the XT_CONNTRACK_* flags supported by this matcher.
-// Only --ctstate is evaluated; other sub-matches (--ctproto, --ctorigsrc, etc.)
-// are rejected during unmarshal so callers do not silently assume they filter.
-const supportedMatchFlags = linux.XT_CONNTRACK_STATE | linux.XT_CONNTRACK_STATE_ALIAS
+// Both --ctstate and --ctdir are evaluated; other sub-matches (--ctproto,
+// --ctorigsrc, etc.) are rejected during unmarshal so callers do not silently
+// assume they filter.
+const supportedMatchFlags = supportedConntrackStateFlags | linux.XT_CONNTRACK_DIRECTION
+
+// supportedConntrackStates are the XT_CONNTRACK_STATE_* bits supported by --ctstate.
+const supportedConntrackStates = linux.XT_CONNTRACK_STATE_INVALID |
+	linux.XT_CONNTRACK_STATE_NEW |
+	linux.XT_CONNTRACK_STATE_ESTABLISHED |
+	linux.XT_CONNTRACK_STATE_RELATED |
+	linux.XT_CONNTRACK_STATE_DNAT |
+	linux.XT_CONNTRACK_STATE_SNAT
 
 // revisionOffset is the byte offset of the Revision field within a marshalled
 // struct xt_entry_match (u16 match_size + [XT_EXTENSION_MAXNAMELEN]byte name +
@@ -36,16 +51,16 @@ const revisionOffset = linux.SizeOfXTEntryMatch - 1
 
 func init() {
 	// iptables (xt_conntrack.so) negotiates the highest revision the kernel
-	// reports; kube-proxy's iptables builds use revision 3. Register 1, 2 and
-	// 3 so the negotiation succeeds regardless of the userspace version.
+	// reports; kube-proxy's and Docker's iptables builds use revision 3.
+	// Register 1, 2 and 3 so negotiation succeeds regardless of userspace version.
 	registerMatchMaker(conntrackMarshaler{rev: 1})
 	registerMatchMaker(conntrackMarshaler{rev: 2})
 	registerMatchMaker(conntrackMarshaler{rev: 3})
 }
 
-// conntrackMarshaler implements matchMaker for the "conntrack" match. Only
-// --ctstate is interpreted (the sole conntrack sub-match kube-proxy uses); the
-// parsed rule bytes are retained verbatim so that iptables-save round-trips.
+// conntrackMarshaler implements matchMaker for the "conntrack" match.
+// --ctstate and --ctdir are interpreted; the parsed rule bytes are retained
+// verbatim so that iptables-save round-trips cleanly.
 type conntrackMarshaler struct {
 	rev uint8
 }
@@ -62,7 +77,7 @@ func (c conntrackMarshaler) revision() uint8 {
 
 // marshal implements matchMaker.marshal.
 func (c conntrackMarshaler) marshal(mr matcher) []byte {
-	m := mr.(*conntrackMatcher)
+	m := mr.(*ConntrackMatcher)
 	buf := marshalEntryMatch(matcherNameConntrack, m.raw)
 	// marshalEntryMatch leaves Revision at 0; stamp the real revision so that
 	// iptables-save reads the match back with the revision it negotiated.
@@ -76,49 +91,51 @@ func (c conntrackMarshaler) marshal(mr matcher) []byte {
 // layout differs across revisions (rev1 has a u8 StateMask; rev2/3 widen it to
 // u16 and add fields), so parse with the matching ABI struct.
 func (c conntrackMarshaler) unmarshal(_ IDMapper, _ *stack.Stack, buf []byte, _ stack.IPHeaderFilter) (stack.Matcher, error) {
-	m := &conntrackMatcher{rev: c.rev}
+	m := &ConntrackMatcher{rev: c.rev}
+	var size int
 	switch c.rev {
 	case 1:
 		var mt linux.XTConntrackMtinfo
-		if len(buf) < mt.SizeBytes() {
-			return nil, fmt.Errorf("conntrack rev1: buf too small: %d", len(buf))
+		size = mt.SizeBytes()
+		if len(buf) < size || len(buf) > (size+7)&^7 {
+			return nil, fmt.Errorf("conntrack rev1: invalid buf size: %d", len(buf))
 		}
-		mt.UnmarshalBytes(buf[:mt.SizeBytes()])
-		if mt.MatchFlags&^supportedMatchFlags != 0 {
-			return nil, fmt.Errorf("conntrack rev1: unsupported match flags 0x%x (only --ctstate is supported)", mt.MatchFlags)
-		}
+		mt.UnmarshalBytes(buf[:size])
 		m.matchFlags, m.invertFlags, m.stateMask = mt.MatchFlags, mt.InvertFlags, uint16(mt.StateMask)
-		m.raw = append([]byte(nil), buf[:mt.SizeBytes()]...)
 	case 2:
 		var mt linux.XTConntrackMtinfo2
-		if len(buf) < mt.SizeBytes() {
-			return nil, fmt.Errorf("conntrack rev2: buf too small: %d", len(buf))
+		size = mt.SizeBytes()
+		if len(buf) < size || len(buf) > (size+7)&^7 {
+			return nil, fmt.Errorf("conntrack rev2: invalid buf size: %d", len(buf))
 		}
-		mt.UnmarshalBytes(buf[:mt.SizeBytes()])
-		if mt.MatchFlags&^supportedMatchFlags != 0 {
-			return nil, fmt.Errorf("conntrack rev2: unsupported match flags 0x%x (only --ctstate is supported)", mt.MatchFlags)
-		}
+		mt.UnmarshalBytes(buf[:size])
 		m.matchFlags, m.invertFlags, m.stateMask = mt.MatchFlags, mt.InvertFlags, mt.StateMask
-		m.raw = append([]byte(nil), buf[:mt.SizeBytes()]...)
 	case 3:
 		var mt linux.XTConntrackMtinfo3
-		if len(buf) < mt.SizeBytes() {
-			return nil, fmt.Errorf("conntrack rev3: buf too small: %d", len(buf))
+		size = mt.SizeBytes()
+		if len(buf) < size || len(buf) > (size+7)&^7 {
+			return nil, fmt.Errorf("conntrack rev3: invalid buf size: %d", len(buf))
 		}
-		mt.UnmarshalBytes(buf[:mt.SizeBytes()])
-		if mt.MatchFlags&^supportedMatchFlags != 0 {
-			return nil, fmt.Errorf("conntrack rev3: unsupported match flags 0x%x (only --ctstate is supported)", mt.MatchFlags)
-		}
+		mt.UnmarshalBytes(buf[:size])
 		m.matchFlags, m.invertFlags, m.stateMask = mt.MatchFlags, mt.InvertFlags, mt.StateMask
-		m.raw = append([]byte(nil), buf[:mt.SizeBytes()]...)
 	default:
 		return nil, fmt.Errorf("conntrack: unsupported revision %d", c.rev)
 	}
+	if m.matchFlags&^supportedMatchFlags != 0 || m.invertFlags&^supportedMatchFlags != 0 {
+		return nil, fmt.Errorf("conntrack rev%d: unsupported match/invert flags (match=0x%x, invert=0x%x); only --ctstate and --ctdir are supported", c.rev, m.matchFlags, m.invertFlags)
+	}
+	if m.matchFlags&supportedConntrackStateFlags != 0 && m.stateMask&^supportedConntrackStates != 0 {
+		return nil, fmt.Errorf("conntrack rev%d: unsupported state mask 0x%x", c.rev, m.stateMask)
+	}
+	m.raw = append([]byte(nil), buf[:size]...)
 	return m, nil
 }
 
-// conntrackMatcher matches on the connection-tracking --ctstate of a packet.
-type conntrackMatcher struct {
+// ConntrackMatcher matches on the connection-tracking --ctstate and --ctdir of
+// a packet.
+//
+// +stateify savable
+type ConntrackMatcher struct {
 	rev         uint8
 	matchFlags  uint16
 	invertFlags uint16
@@ -127,25 +144,36 @@ type conntrackMatcher struct {
 }
 
 // name implements matcher.name.
-func (*conntrackMatcher) name() string {
+func (*ConntrackMatcher) name() string {
 	return matcherNameConntrack
 }
 
 // revision implements matcher.revision.
-func (m *conntrackMatcher) revision() uint8 {
+func (m *ConntrackMatcher) revision() uint8 {
 	return m.rev
 }
 
-// Match implements stack.Matcher.Match. Only --ctstate is implemented.
-func (m *conntrackMatcher) Match(_ stack.Hook, pkt *stack.PacketBuffer, _, _ string) (bool, bool) {
-	if m.matchFlags&supportedMatchFlags == 0 {
-		return true, false
+// Match implements stack.Matcher.Match for --ctstate and --ctdir.
+func (m *ConntrackMatcher) Match(_ stack.Hook, pkt *stack.PacketBuffer, _, _ string) (bool, bool) {
+	if m.matchFlags&supportedConntrackStateFlags != 0 {
+		matched := packetCtStateBits(pkt)&m.stateMask != 0
+		if m.invertFlags&supportedConntrackStateFlags != 0 {
+			matched = !matched
+		}
+		if !matched {
+			return false, false
+		}
 	}
-	matched := packetCtStateBits(pkt)&m.stateMask != 0
-	if m.invertFlags&supportedMatchFlags != 0 {
-		matched = !matched
+	if m.matchFlags&linux.XT_CONNTRACK_DIRECTION != 0 {
+		if !pkt.IsConnTrackConfigured() {
+			return false, false
+		}
+		original := !pkt.IsReplyPacket()
+		if original == (m.invertFlags&linux.XT_CONNTRACK_DIRECTION != 0) {
+			return false, false
+		}
 	}
-	return matched, false
+	return true, false
 }
 
 // isICMPErrorPacket returns whether the packet is an ICMP or ICMPv6 error of a
@@ -186,13 +214,13 @@ func packetCtStateBits(pkt *stack.PacketBuffer) uint16 {
 		// (nf_conntrack_inet_error).
 		bits = linux.XT_CONNTRACK_STATE_RELATED
 	} else {
-		var info stack.ConnTrackInfo
-		pkt.FillConnTrackInfo(stack.ConnTrackInfoOpts{FillState: true, UseReplyDir: pkt.IsReplyPacket()}, &info)
-		switch info.State {
+		switch pkt.ConnectionTrackingState() {
 		case stack.ConnTrackStateNew:
 			bits = linux.XT_CONNTRACK_STATE_NEW
 		case stack.ConnTrackStateEstablished, stack.ConnTrackStateEstablishedReply:
 			bits = linux.XT_CONNTRACK_STATE_ESTABLISHED
+		case stack.ConnTrackStateRelated:
+			bits = linux.XT_CONNTRACK_STATE_RELATED
 		default:
 			// Linux detaches the connection from an invalid packet, so no NAT
 			// bits apply.

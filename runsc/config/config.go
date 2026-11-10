@@ -401,6 +401,14 @@ type Config struct {
 	// AppHugePages enables support for application huge pages.
 	AppHugePages bool `flag:"app-huge-pages"`
 
+	// FaultAllocAlignShift is mm.MemoryManagerOpts.FaultAllocAlignShift, or -1
+	// for unspecified default behavior.
+	FaultAllocAlignShift int `flag:"fault-alloc-align-shift"`
+
+	// FaultCopyAlignShift is mm.MemoryManagerOpts.FaultCopyAlignShift, or -1
+	// for unspecified default behavior.
+	FaultCopyAlignShift int `flag:"fault-copy-align-shift"`
+
 	// NVProxy enables support for Nvidia GPUs.
 	NVProxy bool `flag:"nvproxy"`
 
@@ -672,6 +680,17 @@ func (c *Config) Validate() error {
 	}
 	if c.TBFBurst > maxQDiscTBFBurst {
 		return fmt.Errorf("qdisc-tbf-burst must be <= %d, got: %d", maxQDiscTBFBurst, c.TBFBurst)
+	}
+	for _, shift := range []struct {
+		flag  string
+		value int
+	}{
+		{"fault-alloc-align-shift", c.FaultAllocAlignShift},
+		{"fault-copy-align-shift", c.FaultCopyAlignShift},
+	} {
+		if shift.value < -1 || shift.value >= int(hostarch.AddrBits) {
+			return fmt.Errorf("%s must be in the range [-1, %d), got: %d", shift.flag, hostarch.AddrBits, shift.value)
+		}
 	}
 	if c.QDisc == QDiscTBF {
 		if c.TBFRate == 0 {

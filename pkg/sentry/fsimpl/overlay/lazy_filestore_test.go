@@ -152,7 +152,7 @@ func TestLazyFilestoreSharedPin(t *testing.T) {
 	p := internalIOPlatform{platform.FromContext(ctx)}
 	mapFile := func(fd *vfs.FileDescription, perms hostarch.AccessType) (*mm.MemoryManager, hostarch.Addr) {
 		t.Helper()
-		m, err := mm.NewMemoryManager(p, pgalloc.MemoryFileFromContext(ctx))
+		m, err := mm.NewMemoryManager(p, pgalloc.MemoryFileFromContext(ctx), mm.MemoryManagerOpts{})
 		if err != nil {
 			t.Fatal(err)
 		}

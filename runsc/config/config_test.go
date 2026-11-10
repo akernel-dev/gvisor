@@ -473,6 +473,26 @@ func TestValidationFail(t *testing.T) {
 			error: "qdisc-tbf-burst must be <=",
 		},
 		{
+			name:  "fault-alloc-align-shift:below-min",
+			flags: map[string]string{"fault-alloc-align-shift": "-2"},
+			error: "fault-alloc-align-shift must be in the range",
+		},
+		{
+			name:  "fault-copy-align-shift:below-min",
+			flags: map[string]string{"fault-copy-align-shift": "-2"},
+			error: "fault-copy-align-shift must be in the range",
+		},
+		{
+			name:  "fault-alloc-align-shift:above-max",
+			flags: map[string]string{"fault-alloc-align-shift": fmt.Sprint(hostarch.AddrBits)},
+			error: "fault-alloc-align-shift must be in the range",
+		},
+		{
+			name:  "fault-copy-align-shift:above-max",
+			flags: map[string]string{"fault-copy-align-shift": fmt.Sprint(hostarch.AddrBits)},
+			error: "fault-copy-align-shift must be in the range",
+		},
+		{
 			name: "qdisc-tbf-without-rate",
 			flags: map[string]string{
 				"qdisc":           "tbf",

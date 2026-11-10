@@ -1485,7 +1485,7 @@ func newTestKernelTask(t *testing.T, k *kernel.Kernel, cid string, origin kernel
 	cgns.IncRef()
 	netns.IncRef()
 	creds.UserNamespace.IncRef()
-	taskMM, err := mm.NewMemoryManager(k.Platform, k.MemoryFile())
+	taskMM, err := mm.NewMemoryManager(k.Platform, k.MemoryFile(), mm.MemoryManagerOpts{})
 	if err != nil {
 		t.Fatalf("NewMemoryManager: %v", err)
 	}

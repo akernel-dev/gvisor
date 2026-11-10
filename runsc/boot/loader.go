@@ -37,6 +37,7 @@ import (
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/gomaxprocs"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/metric"
@@ -60,6 +61,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/version"
 	"gvisor.dev/gvisor/pkg/sentry/loader"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	_ "gvisor.dev/gvisor/pkg/sentry/platform/platforms" // register all platforms.
@@ -856,6 +858,7 @@ func New(args Args) (*Loader, error) {
 		mf.EnableDirtyTracking()
 	}
 	l.k.SetMemoryFile(mf)
+	l.k.SetMemoryManagerOpts(memoryManagerOpts(args.Conf))
 	args.StartupTimer.Reached("memory file created")
 
 	// Create VDSO.
@@ -1247,6 +1250,21 @@ func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, sandboxI
 		StartupTimer:           startupTimer,
 		PinRing:                pinRing,
 	})
+}
+
+func memoryManagerOpts(conf *config.Config) mm.MemoryManagerOpts {
+	opts := mm.MemoryManagerOpts{
+		FaultAllocAlignShift: uint(conf.FaultAllocAlignShift),
+		FaultCopyAlignShift:  uint(conf.FaultCopyAlignShift),
+	}
+	// These are consistent with legacy behavior.
+	if conf.FaultAllocAlignShift < 0 {
+		opts.FaultAllocAlignShift = hostarch.HugePageShift
+	}
+	if conf.FaultCopyAlignShift < 0 {
+		opts.FaultCopyAlignShift = hostarch.HugePageShift
+	}
+	return opts
 }
 
 func createMemoryFile(appHugePages bool, hostTHP HostTHP) (*pgalloc.MemoryFile, error) {

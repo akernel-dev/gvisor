@@ -1,0 +1,22 @@
+pkg/sentry/platform/systrap/systrap_test.go
+  s_17e3ab8cb32fb1::t_630e0222a6eb93 21,43-63
+  s_17e3ab8cb32fb1::t_adc16141314e83 64-65
+pkg/sentry/platform/systrap/subprocess.go
+  s_17e3ab8cb32fb1::t_8bd907c96953ad 23,99,101-133,269,296-306,372,1081-1083,1178,1180-1184
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.4",
+  "base_commit_sha": "1173aae05e4fcbe65c4a29eb32e8283dac18d8f6",
+  "prompts": {},
+  "sessions": {
+    "s_17e3ab8cb32fb1": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1aa52-fede-7990-889d-fb0248c3b312",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "wanghongtao.wangho <wanghongtao.wangho@antgroup.com>"
+    }
+  }
+}

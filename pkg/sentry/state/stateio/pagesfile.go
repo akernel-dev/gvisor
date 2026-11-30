@@ -44,6 +44,19 @@ func NewPagesFileFDReaderDefault(fd int32) *FDReader {
 	return NewPagesFileFDReader(fd, pagesFileFDDefaultMaxReadBytes, pagesFileFDDefaultMaxReads)
 }
 
+// NewPagesFileIndexedReaderDefault returns an IndexedPagesReader over
+// indexFD and packFDs using defaults for MaxReadBytes and MaxParallel.
+// It takes ownership of all provided file descriptors.
+func NewPagesFileIndexedReaderDefault(indexFD int32, packFDs []int32) (*IndexedPagesReader, error) {
+	return NewIndexedPagesReader(
+		indexFD,
+		packFDs,
+		pagesFileFDDefaultMaxReadBytes,
+		int(pagesFileFDDefaultMaxReadBytes/hostarch.PageSize),
+		pagesFileFDDefaultMaxReads,
+	)
+}
+
 // NewPagesFileFDWriter returns a FDWriter that writes a pages file to the
 // given host file descriptor. It takes ownership of the file descriptor.
 //

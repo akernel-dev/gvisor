@@ -25,3 +25,23 @@ import (
 func SliceFromIovec(iov unix.Iovec) []byte {
 	return unsafe.Slice(iov.Base, iov.Len)
 }
+
+func canMergeSlice(iov unix.Iovec, bs []byte) bool {
+	if len(bs) == 0 {
+		return false
+	}
+	return uintptr(unsafe.Pointer(&bs[0])) == uintptr(unsafe.Pointer(iov.Base))+uintptr(iov.Len)
+}
+
+func preadv2Iovecs(fd int32, iovs []unix.Iovec, off int64) (uintptr, unix.Errno) {
+	n, _, errno := unix.Syscall6(
+		unix.SYS_PREADV2,
+		uintptr(fd),
+		uintptr(unsafe.Pointer(&iovs[0])),
+		uintptr(len(iovs)),
+		uintptr(off),
+		0, /* offset_high on 64-bit is unused */
+		0, /* flags */
+	)
+	return n, errno
+}

@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"strconv"
 	"sync"
@@ -563,12 +564,24 @@ type RestoreOpts struct {
 	// FilePayload contains, in order:
 	// 1. checkpoint state file.
 	// 2. optional checkpoint pages metadata file.
-	// 3. optional checkpoint pages file.
-	// 4. optional platform device file.
+	// 3. optional checkpoint pages file (or pages_index.bin when IndexedPages is true).
+	// 4. optional read-only CAS pack files (PagesPackCount entries when IndexedPages is true).
+	// 5. optional platform device file (always last when HaveDeviceFile is true).
 	urpc.FilePayload
 	HavePagesFile  bool
 	HaveDeviceFile bool
 	Background     bool
+
+	// IndexedPages indicates that FilePayload[2] is pages_index.bin and
+	// FilePayload[3 : 3+PagesPackCount] are immutable read-only pack FDs.
+	IndexedPages   bool `json:"indexed_pages"`
+	PagesPackCount int  `json:"pages_pack_count"`
+
+	// FilestoreCAS indicates that the root writable-layer filestore baseline is
+	// supplied via RestoreOpts.FilePayload as `filestore_index.bin` followed by
+	// FilestoreCASPackCount read-only CAS pack FDs (immediately after pages FDs).
+	FilestoreCAS          bool `json:"filestore_cas"`
+	FilestoreCASPackCount int  `json:"filestore_cas_pack_count"`
 
 	// If UseCheckpointGofer is true, the first file in FilePayload is a Unix
 	// domain socket connected to a URPC server implementing
@@ -642,6 +655,34 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error) 
 		timer:      timer,
 	}
 
+	if o.FilestoreCAS {
+		nextFDIdx := 1
+		if o.HavePagesFile {
+			nextFDIdx = 3
+			if o.IndexedPages {
+				nextFDIdx += o.PagesPackCount
+			}
+		}
+		if o.FilestoreCASPackCount < 0 {
+			return fmt.Errorf("invalid FilestoreCASPackCount: %d", o.FilestoreCASPackCount)
+		}
+		idxFD, err := o.ReleaseFD(nextFDIdx)
+		if err != nil {
+			return fmt.Errorf("releasing filestore CAS index FD: %w", err)
+		}
+		cm.restorer.filestoreCASIndex = idxFD.ReleaseToFile("filestore-cas-index")
+		nextFDIdx++
+		cm.restorer.filestoreCASPacks = make([]*os.File, 0, o.FilestoreCASPackCount)
+		for i := 0; i < o.FilestoreCASPackCount; i++ {
+			pf, err := o.ReleaseFD(nextFDIdx + i)
+			if err != nil {
+				cm.restorer.closeFilestoreBaselines()
+				return fmt.Errorf("releasing filestore CAS pack FD %d: %w", i, err)
+			}
+			cm.restorer.filestoreCASPacks = append(cm.restorer.filestoreCASPacks, pf.ReleaseToFile(fmt.Sprintf("filestore-cas-pack-%d", i)))
+		}
+	}
+
 	// Create the main MemoryFile.
 	cm.restorer.mainMF, err = createMemoryFile(cm.l.root.conf.AppHugePages, cm.l.hostTHP)
 	if err != nil {
@@ -650,7 +691,6 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error) 
 	timer.Reached("created MemoryFile")
 
 	if o.HavePagesFile {
-		// This immediately starts loading the main MemoryFile asynchronously.
 		cm.restorer.asyncMFLoader = kernel.NewAsyncMFLoader(pagesMetadata, pagesFile, cm.restorer.mainMF, timer.Fork("PagesFileLoader")) // transfers ownership
 		pagesMetadata = nil
 		pagesFile = nil
@@ -747,6 +787,40 @@ func getRestoreReadersForLocalCheckpointFiles(o *RestoreOpts) (io.ReadCloser, io
 	pagesFile, err := o.ReleaseFD(2)
 	if err != nil {
 		return nil, nil, nil, err
+	}
+	if o.IndexedPages {
+		if o.PagesPackCount < 0 {
+			pagesFile.Close()
+			return nil, nil, nil, fmt.Errorf("invalid PagesPackCount: %d", o.PagesPackCount)
+		}
+		packFiles := make([]*fd.FD, 0, o.PagesPackCount)
+		closePacks := func() {
+			pagesFile.Close()
+			for _, pf := range packFiles {
+				pf.Close()
+			}
+		}
+		for i := 0; i < o.PagesPackCount; i++ {
+			pf, err := o.ReleaseFD(3 + i)
+			if err != nil {
+				closePacks()
+				return nil, nil, nil, fmt.Errorf("release CAS pack FD %d: %w", i, err)
+			}
+			packFiles = append(packFiles, pf)
+		}
+		packFDs := make([]int32, len(packFiles))
+		for i, pf := range packFiles {
+			packFDs[i] = int32(pf.Release())
+		}
+		idxReader, err := stateio.NewPagesFileIndexedReaderDefault(int32(pagesFile.Release()), packFDs)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("creating indexed pages reader: %w", err)
+		}
+		cu.Release()
+		return stateFile,
+			stateio.NewBufioReadCloser(pagesMetadataFile),
+			idxReader,
+			nil
 	}
 	cu.Release()
 	// //pkg/state/wire reads one byte at a time; buffer reads from

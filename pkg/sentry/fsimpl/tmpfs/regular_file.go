@@ -345,11 +345,14 @@ func (rf *regularFile) CopyMapping(ctx context.Context, ms memmap.MappingSpace, 
 // hasInheritedPagesLocked reports whether a write to mr would switch backing
 // for any allocated page. The caller must hold rf.dataMu.
 func (rf *regularFile) hasInheritedPagesLocked(mr memmap.MappableRange) bool {
+	if !rf.inode.fs.mf.HasDirectBaseline() {
+		return false
+	}
 	for seg := rf.data.LowerBoundSegment(mr.Start); seg.Ok() && seg.Start() < mr.End; seg = seg.NextSegment() {
 		fr := seg.FileRangeOf(seg.Range().Intersect(mr))
-		file, run := rf.inode.fs.mf.ReadBacking(fr)
+		file, run, err := rf.inode.fs.mf.ReadBacking(fr)
 		// If the initial local run ends early, the next page is inherited.
-		if file != rf.inode.fs.mf || run.End < fr.End {
+		if err != nil || file != rf.inode.fs.mf || run.End < fr.End {
 			return true
 		}
 	}
@@ -471,7 +474,10 @@ func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.
 		segMR := seg.Range().Intersect(translateRange)
 		fr := seg.FileRangeOf(segMR)
 		for fr.Start < fr.End {
-			file, run := mf.ReadBacking(fr)
+			file, run, err := mf.ReadBacking(fr)
+			if err != nil {
+				return ts, &memmap.BusError{err}
+			}
 			perms := hostarch.AnyAccess
 			if file != mf {
 				perms.Write = false
@@ -853,7 +859,10 @@ func (rw *regularFileReadWriter) ReadToBlocks(dsts safemem.BlockSeq) (uint64, er
 		case seg.Ok():
 			// Get internal mappings.
 			fr := seg.FileRangeOf(seg.Range().Intersect(mr))
-			file, run := rw.file.inode.fs.mf.ReadBacking(fr)
+			file, run, err := rw.file.inode.fs.mf.ReadBacking(fr)
+			if err != nil {
+				return done, err
+			}
 			ims, err := file.MapInternal(run, hostarch.Read)
 			if err != nil {
 				return done, err
@@ -1066,7 +1075,10 @@ func (rw *regularFileReadWriter) writeToMF(fr memmap.FileRange, srcs safemem.Blo
 	if mf.UsesLazyFilestore() {
 		var done uint64
 		for fr.Start < fr.End {
-			file, run := mf.ReadBacking(fr)
+			file, run, err := mf.ReadBacking(fr)
+			if err != nil {
+				return done, err
+			}
 			if file != mf {
 				// Consume every fully supplied page in this inherited run
 				// before looking up the next backing transition.

@@ -16,6 +16,7 @@ package pgalloc
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -40,10 +41,9 @@ type lazyFilestorePage struct {
 }
 
 type lazyFilestore struct {
-	base    *os.File
-	mapping []byte
-	source  baselineFile
-	size    int64
+	baseline filestoreBaseline
+	source   baselineFile
+	size     int64
 
 	// mu serializes filling and clearing. It is never held when acquiring
 	// MemoryFile.mu or waiting on Sentry mappings.
@@ -65,21 +65,41 @@ func (f *MemoryFile) ensureLazyRange(fr memmap.FileRange) error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return f.ensureLazyRangeLocked(fr)
+}
+
+// Fault and IO errors can reach syscall return paths, which require a Linux
+// errno. Preserve host errno, including ENOSPC, and translate a short pack
+// or decoder failure into EIO.
+func backingErrno(err error) error {
+	var errno unix.Errno
+	if errors.As(err, &errno) {
+		return errno
+	}
+	return unix.EIO
+}
+
+func (f *MemoryFile) ensureLazyRangeLocked(fr memmap.FileRange) error {
+	l := f.lazy
 	// Calls with unaligned ranges are possible from internal file access.
 	var buf [hostarch.PageSize]byte
 	for offset := hostarch.PageRoundDown(fr.Start); offset < fr.End && offset < uint64(l.size); offset += hostarch.PageSize {
 		if _, ready := l.pages[offset]; ready {
 			continue
 		}
-		if _, err := l.base.ReadAt(buf[:], int64(offset)); err != nil {
-			return fmt.Errorf("read filestore baseline at %d: %w", offset, err)
+		n, err := l.baseline.ReadAt(buf[:], int64(offset))
+		if err != nil {
+			return backingErrno(err)
+		}
+		if n != len(buf) {
+			return unix.EIO
 		}
 		l.baseReadBytes += uint64(len(buf))
 		hash := sha256.Sum256(buf[:])
 		// Even an inherited zero page may cover a failed partial host write.
 		// Publish the local location only after replacing every byte.
 		if _, err := f.file.WriteAt(buf[:], int64(offset)); err != nil {
-			return fmt.Errorf("fill local filestore at %d: %w", offset, err)
+			return backingErrno(err)
 		}
 		l.pages[offset] = lazyFilestorePage{inherited: true, hash: hash}
 	}
@@ -90,34 +110,50 @@ func (f *MemoryFile) ensureLazyRange(fr memmap.FileRange) error {
 // immutable host mapping can outlive any individual guest translation.
 type baselineFile struct{ *MemoryFile }
 
-func (b *baselineFile) FD() int { return int(b.lazy.base.Fd()) }
+func (b *baselineFile) FD() int { return b.lazy.baseline.DirectFD() }
 func (b *baselineFile) DataFD(fr memmap.FileRange) (int, error) {
 	// Populate only the faulting page before mapping a single-page translation.
 	// A host mmap fault can otherwise read ahead into unrelated remote blocks.
 	if fr.Length() == hostarch.PageSize {
 		var page [hostarch.PageSize]byte
-		if _, err := b.lazy.base.ReadAt(page[:], int64(fr.Start)); err != nil {
-			return -1, err
+		if _, err := b.lazy.baseline.ReadAt(page[:], int64(fr.Start)); err != nil {
+			return -1, backingErrno(err)
 		}
 	}
 	return b.FD(), nil
 }
 func (b *baselineFile) MapInternal(fr memmap.FileRange, at hostarch.AccessType) (safemem.BlockSeq, error) {
-	if at.Write || fr.End > uint64(len(b.lazy.mapping)) {
+	mapping := b.lazy.baseline.DirectMapping()
+	if at.Write || fr.End > uint64(len(mapping)) {
 		return safemem.BlockSeq{}, unix.EACCES
 	}
-	return safemem.BlockSeqOf(safemem.BlockFromUnsafeSlice(b.lazy.mapping[fr.Start:fr.End])), nil
+	return safemem.BlockSeqOf(safemem.BlockFromUnsafeSlice(mapping[fr.Start:fr.End])), nil
+}
+
+// HasDirectBaseline reports whether read translations can point outside the
+// local inode. CAS reads always materialize into that inode.
+func (f *MemoryFile) HasDirectBaseline() bool {
+	return f.lazy != nil && f.lazy.baseline.HasDirectMapping()
 }
 
 // ReadBacking returns the longest initial run sharing a backing file.
 // The tmpfs data lock serializes selection with transitions for this inode.
-func (f *MemoryFile) ReadBacking(fr memmap.FileRange) (memmap.File, memmap.FileRange) {
+func (f *MemoryFile) ReadBacking(fr memmap.FileRange) (memmap.File, memmap.FileRange, error) {
 	l := f.lazy
 	if l == nil {
-		return f, fr
+		return f, fr, nil
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if !l.baseline.HasDirectMapping() {
+		// CAS-indexed baseline has no single host mmap; materialize the
+		// requested pages on demand into the local XFS backing file and
+		// serve them directly from f (zero remote readahead).
+		if err := f.ensureLazyRangeLocked(fr); err != nil {
+			return nil, memmap.FileRange{}, err
+		}
+		return f, fr, nil
+	}
 	inherited := func(off uint64) bool {
 		_, local := l.pages[off]
 		return off < uint64(l.size) && !local
@@ -131,9 +167,9 @@ func (f *MemoryFile) ReadBacking(fr memmap.FileRange) (memmap.File, memmap.FileR
 		}
 	}
 	if base {
-		return &l.source, fr
+		return &l.source, fr, nil
 	}
-	return f, fr
+	return f, fr, nil
 }
 
 // OverwriteInheritedPage commits a completely supplied page without fetching
@@ -169,11 +205,11 @@ func (l *lazyFilestore) markCleared(fr memmap.FileRange) {
 func (l *lazyFilestore) freezeLayer(clone *os.File, size int64, id string) (*checkpoint.FilestoreDelta, string, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	var st unix.Stat_t
-	if err := unix.Fstat(int(l.base.Fd()), &st); err != nil {
+	baseIno, err := l.baseline.Inode()
+	if err != nil {
 		return nil, "", err
 	}
-	layer := &checkpoint.FrozenLayer{SnapshotID: id, BaseInode: st.Ino, BaseSize: l.size, BaseFingerprint: l.baseHash}
+	layer := &checkpoint.FrozenLayer{SnapshotID: id, BaseInode: baseIno, BaseSize: l.size, BaseFingerprint: l.baseHash}
 	offsets := make([]uint64, 0, len(l.pages))
 	for off := range l.pages {
 		if off < uint64(size) {
@@ -260,11 +296,11 @@ func (view lazyFilestoreView) ReadAt(data []byte, offset int64) (int, error) {
 	for len(data) > 0 {
 		pageOffset := hostarch.PageRoundDown(uint64(offset))
 		length := min(len(data), hostarch.PageSize-int(uint64(offset)-pageOffset))
-		file := view.local
+		var src io.ReaderAt = view.local
 		if _, present := view.layer.pages[pageOffset]; !present && offset < view.layer.size {
-			file = view.layer.base
+			src = view.layer.baseline
 		}
-		n, err := file.ReadAt(data[:length], offset)
+		n, err := src.ReadAt(data[:length], offset)
 		read += n
 		if err != nil {
 			return read, err

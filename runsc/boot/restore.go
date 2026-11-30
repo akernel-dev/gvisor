@@ -285,6 +285,22 @@ type restorer struct {
 
 	// rootFsOutputTar is the file to write the rootfs upper layer tar archive to.
 	rootFsOutputTar *os.File
+
+	filestoreCASIndex *os.File
+	filestoreCASPacks []*os.File
+}
+
+func (r *restorer) closeFilestoreBaselines() {
+	if r.filestoreCASIndex != nil {
+		_ = r.filestoreCASIndex.Close()
+		r.filestoreCASIndex = nil
+	}
+	for _, pf := range r.filestoreCASPacks {
+		if pf != nil {
+			_ = pf.Close()
+		}
+	}
+	r.filestoreCASPacks = nil
 }
 
 // restoreSubcontainer restores a subcontainer.
@@ -467,11 +483,22 @@ func (r *restorer) restore(l *Loader) error {
 		}
 	})
 	defer cleanMnts.Clean()
+	defer r.closeFilestoreBaselines()
 
-	for _, cont := range r.containers {
+	for i, cont := range r.containers {
 		// TODO(b/298078576): Need to process hints here probably
 		mntr := l.newContainerMounter(cont)
-		if err = mntr.configureRestore(&restoreMnts); err != nil {
+		var (
+			casIdx   *os.File
+			casPacks []*os.File
+		)
+		if i == 0 {
+			casIdx = r.filestoreCASIndex
+			casPacks = r.filestoreCASPacks
+			r.filestoreCASIndex = nil
+			r.filestoreCASPacks = nil
+		}
+		if err = mntr.configureRestore(&restoreMnts, casIdx, casPacks); err != nil {
 			return fmt.Errorf("configuring filesystem restore: %v", err)
 		}
 

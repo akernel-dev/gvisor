@@ -163,6 +163,7 @@ go_library(
         "debug.go",
         "evictable_range.go",
         "evictable_range_set.go",
+        "filestore_cas_baseline.go",
         "lazy_filestore.go",
         "memacct_set.go",
         "memory_file_mutex.go",
@@ -220,7 +221,9 @@ go_test(
         "//pkg/safemem",
         "//pkg/sentry/checkpoint",
         "//pkg/sentry/memmap",
+        "//pkg/sentry/state/stateio",
         "//pkg/sentry/usage",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )
 

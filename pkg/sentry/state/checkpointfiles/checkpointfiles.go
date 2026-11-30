@@ -27,6 +27,13 @@ const (
 	// PagesFileName is the file in an image-path directory containing
 	// MemoryFile page contents.
 	PagesFileName = "pages.img"
+
+	// PagesIndexFileName is the file in an image-path directory containing
+	// the indexed page map referencing immutable CAS pack files.
+	PagesIndexFileName = "pages_index.bin"
+
+	// CASRefsFileName is the JSON manifest listing tenant CAS pack references.
+	CASRefsFileName = "cas_refs.json"
 )
 
 // Files specific to full checkpoints:

@@ -419,6 +419,12 @@ type MemoryFileOpts struct {
 	// for the restored MemoryFile (e.g. via MemoryFile.LoadFrom() of a
 	// checkpoint whose metadata was saved with ExternalContent).
 	AdoptExistingFile bool
+
+	// LazyCASIndex and LazyCASPacks optionally back a lazy filestore using
+	// an immutable CAS extent index (`filestore_index.bin`) and pack FDs
+	// instead of a single complete `filestore-0` baseline file.
+	LazyCASIndex *os.File
+	LazyCASPacks []*os.File
 }
 
 // DelayedEvictionType is the type of MemoryFileOpts.DelayedEviction.
@@ -478,23 +484,29 @@ func NewMemoryFile(file *os.File, opts MemoryFileOpts) (*MemoryFile, error) {
 		file: file,
 	}
 	f.initFields()
+	if opts.LazyBase != nil && opts.LazyCASIndex != nil {
+		return nil, fmt.Errorf("lazy filestore cannot specify both LazyBase and LazyCASIndex")
+	}
 	if opts.LazyBase != nil {
-		baseInfo, err := opts.LazyBase.Stat()
+		if opts.AdoptExistingFile || !opts.DiskBackedFile {
+			return nil, fmt.Errorf("lazy filestore requires a fresh disk-backed file")
+		}
+		base, err := newFileFilestoreBaseline(opts.LazyBase)
 		if err != nil {
-			return nil, fmt.Errorf("stat filestore baseline: %w", err)
+			return nil, err
 		}
-		if opts.AdoptExistingFile || !opts.DiskBackedFile || baseInfo.Size()%hostarch.PageSize != 0 {
-			return nil, fmt.Errorf("lazy filestore requires a fresh disk-backed file and a page-aligned baseline")
-		}
-		f.lazy = &lazyFilestore{base: opts.LazyBase, size: baseInfo.Size(), pages: make(map[uint64]lazyFilestorePage)}
+		f.lazy = &lazyFilestore{baseline: base, size: base.Size(), pages: make(map[uint64]lazyFilestorePage)}
 		f.lazy.source.MemoryFile = f
-		if baseInfo.Size() > 0 {
-			mapping, err := unix.Mmap(int(opts.LazyBase.Fd()), 0, int(baseInfo.Size()), unix.PROT_READ, unix.MAP_SHARED)
-			if err != nil {
-				return nil, fmt.Errorf("map filestore baseline: %w", err)
-			}
-			f.lazy.mapping = mapping
+	} else if opts.LazyCASIndex != nil {
+		if opts.AdoptExistingFile || !opts.DiskBackedFile {
+			return nil, fmt.Errorf("lazy CAS filestore requires a fresh disk-backed file")
 		}
+		base, err := newCASFilestoreBaseline(opts.LazyCASIndex, opts.LazyCASPacks)
+		if err != nil {
+			return nil, err
+		}
+		f.lazy = &lazyFilestore{baseline: base, size: base.Size(), pages: make(map[uint64]lazyFilestorePage)}
+		f.lazy.source.MemoryFile = f
 	}
 
 	if f.opts.DelayedEviction == DelayedEvictionEnabled && f.opts.UseHostMemcgPressure {
@@ -561,10 +573,7 @@ func (f *MemoryFile) releaserDestroyLocked() {
 	}
 
 	if f.lazy != nil {
-		if f.lazy.mapping != nil {
-			unix.Munmap(f.lazy.mapping)
-		}
-		f.lazy.base.Close()
+		_ = f.lazy.baseline.Close()
 	}
 	f.file.Close()
 	// Ensure that any attempts to use f.file.Fd() fail instead of getting a fd

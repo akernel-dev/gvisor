@@ -1205,36 +1205,38 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 		return fmt.Errorf("lazy filestore restore requires a checkpoint with external filestore contents")
 	}
 	if pb.ContentExternal {
-		artifact := f.file
-		if f.lazy != nil {
-			artifact = f.lazy.base
-		}
-		// Contents are expected to already be present in the backing file.
-		// Require that the MemoryFile adopted an existing host file (i.e.
-		// was not created empty) and that the file is at least as large as
-		// the saved chunk table requires; otherwise restore would silently
-		// produce zero-filled holes instead of the original contents.
+		// Contents are expected to already be present in the backing file or
+		// lazy baseline. Require that the MemoryFile adopted an existing host
+		// file or has a lazy baseline, and that its size matches the saved
+		// chunk table; otherwise restore would silently produce zero-filled holes.
 		if !f.opts.AdoptExistingFile && f.lazy == nil {
 			return fmt.Errorf("cannot restore externally-contented MemoryFile: backing file was not adopted")
 		}
-		fi, err := artifact.Stat()
-		if err != nil {
-			return fmt.Errorf("failed to stat adopted MemoryFile file: %w", err)
+		var (
+			artifactSize   int64
+			artifactReader io.ReaderAt
+		)
+		if f.lazy != nil {
+			artifactSize = f.lazy.size
+			artifactReader = f.lazy.baseline
+		} else {
+			fi, err := f.file.Stat()
+			if err != nil {
+				return fmt.Errorf("failed to stat adopted MemoryFile file: %w", err)
+			}
+			artifactSize = fi.Size()
+			artifactReader = f.file
 		}
-		if uint64(fi.Size()) < fileSize {
-			return fmt.Errorf("adopted MemoryFile file size %d is smaller than required %d (state checkpoint and filestore artifact mismatch?)", fi.Size(), fileSize)
+		if uint64(artifactSize) < fileSize {
+			return fmt.Errorf("adopted MemoryFile file size %d is smaller than required %d (state checkpoint and filestore artifact mismatch?)", artifactSize, fileSize)
 		}
 		if pb.ContentExternalFileSize != 0 || pb.ContentExternalFingerprint != "" {
-			// Exact size match: an artifact with a different size cannot be
-			// the file that was checkpointed, even if it is large enough.
-			// A fingerprint also identifies a recorded zero size; only
-			// legacy metadata without either field uses the lower bound alone.
-			if uint64(fi.Size()) != pb.ContentExternalFileSize {
-				return fmt.Errorf("adopted MemoryFile file size %d != checkpointed filestore size %d (wrong or diverged filestore artifact)", fi.Size(), pb.ContentExternalFileSize)
+			if uint64(artifactSize) != pb.ContentExternalFileSize {
+				return fmt.Errorf("adopted MemoryFile file size %d != checkpointed filestore size %d (wrong or diverged filestore artifact)", artifactSize, pb.ContentExternalFileSize)
 			}
 		}
 		if pb.ContentExternalFingerprint != "" || f.lazy != nil {
-			fp, err := checkpoint.FingerprintFile(artifact)
+			fp, err := checkpoint.FingerprintReaderAt(artifactReader, artifactSize)
 			if err != nil {
 				return fmt.Errorf("failed to fingerprint adopted MemoryFile file: %w", err)
 			}

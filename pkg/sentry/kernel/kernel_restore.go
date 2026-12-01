@@ -367,6 +367,13 @@ type privateMFsInfo struct {
 	fsCheckpointed map[checkpoint.ResourceID]struct{}
 }
 
+// AsyncMFLoaderOpts configures optional AsyncMFLoader behavior.
+type AsyncMFLoaderOpts struct {
+	// DemandOnly disables eager background page prefetching so cold pages
+	// remain unloaded until actually faulted by the guest.
+	DemandOnly bool
+}
+
 // NewAsyncMFLoader creates a new AsyncMFLoader. It takes ownership of
 // pagesMetadata and pagesFile. It creates a background goroutine that will
 // load all the MemoryFiles. The background goroutine immediately starts
@@ -375,17 +382,22 @@ type privateMFsInfo struct {
 // It takes ownership of the timeline, and will end it when done loading all
 // pages.
 func NewAsyncMFLoader(pagesMetadata io.ReadCloser, pagesFile stateio.AsyncReader, mainMF *pgalloc.MemoryFile, timeline *timing.Timeline) *AsyncMFLoader {
+	return NewAsyncMFLoaderWithOpts(pagesMetadata, pagesFile, mainMF, AsyncMFLoaderOpts{}, timeline)
+}
+
+// NewAsyncMFLoaderWithOpts creates an AsyncMFLoader with explicit loader options.
+func NewAsyncMFLoaderWithOpts(pagesMetadata io.ReadCloser, pagesFile stateio.AsyncReader, mainMF *pgalloc.MemoryFile, opts AsyncMFLoaderOpts, timeline *timing.Timeline) *AsyncMFLoader {
 	mfl := &AsyncMFLoader{
 		privateMFsChan: make(chan privateMFsInfo, 1),
 	}
 	mfl.mainMFStartWg.Add(1)
 	mfl.metadataWg.Add(1)
 	mfl.loadWg.Add(1)
-	go mfl.backgroundGoroutine(pagesMetadata, pagesFile, mainMF, timeline)
+	go mfl.backgroundGoroutine(pagesMetadata, pagesFile, mainMF, opts, timeline)
 	return mfl
 }
 
-func (mfl *AsyncMFLoader) backgroundGoroutine(pagesMetadata io.ReadCloser, pagesFile stateio.AsyncReader, mainMF *pgalloc.MemoryFile, timeline *timing.Timeline) {
+func (mfl *AsyncMFLoader) backgroundGoroutine(pagesMetadata io.ReadCloser, pagesFile stateio.AsyncReader, mainMF *pgalloc.MemoryFile, loaderOpts AsyncMFLoaderOpts, timeline *timing.Timeline) {
 	defer timeline.End()
 	defer pagesMetadata.Close()
 	cu := cleanup.Make(func() {
@@ -395,7 +407,9 @@ func (mfl *AsyncMFLoader) backgroundGoroutine(pagesMetadata io.ReadCloser, pages
 	defer cu.Clean()
 
 	mfl.loadWg.Add(1)
-	apfl, err := pgalloc.StartAsyncPagesFileLoad(pagesFile, func(err error) {
+	apfl, err := pgalloc.StartAsyncPagesFileLoadWithOpts(pagesFile, pgalloc.AsyncPagesFileLoadOpts{
+		DemandOnly: loaderOpts.DemandOnly,
+	}, func(err error) {
 		defer mfl.loadWg.Done()
 		mfl.loadErr = err
 	}, timeline) // transfers ownership of pagesFile

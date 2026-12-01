@@ -66,6 +66,29 @@ func (mm *MemoryManager) ResetFilestoreMappings() error {
 	return nil
 }
 
+// WriteProtectForDirtyTracking invalidates writable AddressSpace PTEs for
+// main-MemoryFile PMAs so the next guest write after a leave-running checkpoint
+// traps into mm fault handling and marks the written page in MemoryFile.dirty.
+// Works natively on Linux 5.10.x (including 5.10.134) without UFFD-WP or PAGEMAP_SCAN.
+func (mm *MemoryManager) WriteProtectForDirtyTracking() error {
+	mm.activeMu.Lock()
+	defer mm.activeMu.Unlock()
+	if mm.as == nil {
+		return nil
+	}
+	for seg := mm.pmas.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		p := seg.ValuePtr()
+		if !p.effectivePerms.Write {
+			continue
+		}
+		if p.file == mm.mf {
+			ar := seg.Range()
+			mm.as.Unmap(ar.Start, uint64(ar.Length()))
+		}
+	}
+	return nil
+}
+
 // afterLoad is invoked by stateify.
 func (mm *MemoryManager) afterLoad(ctx goContext.Context) {
 	mm.mf = pgalloc.MemoryFileFromContext(ctx)

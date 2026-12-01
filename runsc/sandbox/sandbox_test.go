@@ -195,7 +195,7 @@ func TestExtentImageManifest(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := writeExtentImageManifest(snapshot, image, "capture-1", external); err != nil {
+			if err := writeExtentImageManifest(snapshot, image, "capture-1", external, false); err != nil {
 				t.Fatal(err)
 			}
 			data, err := os.ReadFile(filepath.Join(snapshot, "capture.json"))
@@ -217,7 +217,7 @@ func TestExtentImageManifest(t *testing.T) {
 					t.Errorf("%s digest %q, want %q", name, got, want)
 				}
 			}
-			if err := writeExtentImageManifest(snapshot, image, "capture-2", external); !errors.Is(err, os.ErrExist) {
+			if err := writeExtentImageManifest(snapshot, image, "capture-2", external, false); !errors.Is(err, os.ErrExist) {
 				t.Errorf("overwrite capture: %v", err)
 			}
 		})

@@ -35,6 +35,7 @@
 package kernel
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -786,6 +787,8 @@ func savePrivateMFs(ctx context.Context, w io.Writer, mfsToSave map[checkpoint.R
 
 // SaveOpts contains options for Kernel.SaveTo().
 type SaveOpts struct {
+	MemoryDelta                    io.Writer
+	MemoryGeneration, MemoryParent string
 	// AppMFExcludeCommittedZeroPages is the value of
 	// pgalloc.SaveOpts.ExcludeCommittedZeroPages for the application
 	// MemoryFile. It is expected to reflect application memory usage
@@ -1069,11 +1072,18 @@ func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata
 		mfOpts.PagesFile = apfs
 	}
 
+	var delta *pgalloc.MemoryDelta
+	if opts.MemoryDelta != nil {
+		delta = &pgalloc.MemoryDelta{Generation: opts.MemoryGeneration, Parent: opts.MemoryParent}
+		mfOpts.MemoryDelta = delta
+	}
 	if err := k.mf.SaveTo(ctx, pmw, &mfOpts); err != nil {
 		return err
 	}
 	// AppMFExcludeCommittedZeroPages is expected to reflect application memory
 	// usage behavior, but not necessarily usage of private MemoryFiles.
+	mfOpts.MemoryDelta = nil
+	mfOpts.ColdPassthrough = nil
 	mfOpts.ExcludeCommittedZeroPages = false
 	// If PrivateMFExternalContent is set, private MemoryFiles only save
 	// segment metadata; their contents are expected to be captured out-of-band
@@ -1096,6 +1106,15 @@ func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata
 	asyncPageSaveCleanup.Release()()
 	if asyncPageSaveErr != nil {
 		return fmt.Errorf("failed to save MemoryFile pages: %w", asyncPageSaveErr)
+	}
+	if delta != nil {
+		if err := json.NewEncoder(opts.MemoryDelta).Encode(delta); err != nil {
+			return err
+		}
+		if err := k.visitMemoryManagers((*mm.MemoryManager).WriteProtectForDirtyTracking); err != nil {
+			return err
+		}
+		k.mf.CommitMemoryDelta(delta)
 	}
 	log.Infof("Memory files save took [%s].", time.Since(memoryStart))
 	return nil

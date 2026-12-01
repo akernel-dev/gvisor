@@ -830,6 +830,9 @@ func (mm *MemoryManager) Pin(ctx context.Context, ar hostarch.AddrRange, at host
 		psar := pseg.Range().Intersect(ar)
 		f := pseg.ValuePtr().file
 		fr := pseg.fileRangeOf(psar)
+		if at.Write && f == mm.mf {
+			mm.mf.MarkUntrackedWritable(fr)
+		}
 		f.IncRef(fr, memCgID)
 		prs = append(prs, PinnedRange{
 			Source: psar,
@@ -1093,7 +1096,11 @@ func (pseg pmaIterator) getInternalMappingsLocked() error {
 		perms := pma.maxPerms
 		// We will never execute application code through an internal mapping.
 		perms.Execute = false
-		ims, err := pma.file.MapInternal(pseg.fileRange(), perms)
+		mapInternal := pma.file.MapInternal
+		if mf, ok := pma.file.(*pgalloc.MemoryFile); ok {
+			mapInternal = mf.MapInternalForPMA
+		}
+		ims, err := mapInternal(pseg.fileRange(), perms)
 		if err != nil {
 			return err
 		}

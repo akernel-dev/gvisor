@@ -654,6 +654,12 @@ func (s *Sandbox) setRestoreOpts(conf *config.Config, imagePath string, direct b
 }
 
 func (s *Sandbox) setRestoreOptsForLocalCheckpointFiles(conf *config.Config, imagePath string, direct bool, opt *boot.RestoreOpts) error {
+	if _, err := os.Stat(filepath.Join(imagePath, "memory-delta.json")); err == nil {
+		return fmt.Errorf("tracked memory capture must be published before restore")
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+
 	stateFileName := path.Join(imagePath, checkpointfiles.StateFileName)
 	sf, err := os.Open(stateFileName)
 	if err != nil {
@@ -1793,12 +1799,13 @@ func (s *Sandbox) SignalProcessGroup(cid string, pgid int32, sig unix.Signal) er
 
 // CheckpointOpts contains the options for checkpointing a sandbox.
 type CheckpointOpts struct {
-	Compression               statefile.CompressionLevel
-	Resume                    bool
-	Direct                    bool
-	ExcludeCommittedZeroPages bool
-	CudaCheckpointPath        string
-	CudaCheckpointSequential  bool
+	MemoryGeneration, MemoryParent string
+	Compression                    statefile.CompressionLevel
+	Resume                         bool
+	Direct                         bool
+	ExcludeCommittedZeroPages      bool
+	CudaCheckpointPath             string
+	CudaCheckpointSequential       bool
 
 	// SkipFilestorePages causes private (disk-backed) MemoryFiles to save
 	// only segment metadata; their backing host files (gofer filestore files)
@@ -1896,6 +1903,18 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		opt.FilePayload.Files = append(opt.FilePayload.Files, opts.FilestoreSidecarFile)
 	}
 
+	if opts.MemoryGeneration != "" {
+		if conf.MemoryDirtyTracking != "write-protect" || opt.UseCheckpointGofer || !opt.HavePagesFile || opts.MemoryGeneration == opts.MemoryParent {
+			return fmt.Errorf("tracked capture requires a new generation ID and local split pages")
+		}
+		side, err := os.OpenFile(filepath.Join(imagePath, "memory-delta.json"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return err
+		}
+		opt.MemoryGeneration = opts.MemoryGeneration
+		opt.MemoryParent = opts.MemoryParent
+		opt.FilePayload.Files = append(opt.FilePayload.Files, side)
+	}
 	if err := s.call(boot.ContMgrCheckpoint, &opt, nil); err != nil {
 		// Remove the partial snapshot artifacts: without the sidecar rename,
 		// the directory is not a valid adoption target anyway.
@@ -1933,7 +1952,7 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		// The RPC has finished. With --leave-running the guest can write again.
 		// Bind the actual memory image bytes before exposing the frozen manifest.
 		if opts.ExtentSnapshot {
-			if err := writeExtentImageManifest(opts.FilestoreSnapshotDir, imagePath, opt.FilestoreSnapshot[0].SnapshotID, opt.HavePagesFile); err != nil {
+			if err := writeExtentImageManifest(opts.FilestoreSnapshotDir, imagePath, opt.FilestoreSnapshot[0].SnapshotID, opt.HavePagesFile, opt.MemoryGeneration != ""); err != nil {
 				return fmt.Errorf("binding process image to filestore snapshot: %w", err)
 			}
 		}
@@ -1961,10 +1980,13 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 
 // writeExtentImageManifest runs outside the sentry freeze window. The final
 // filestores.json rename and directory fsync commit both local manifests.
-func writeExtentImageManifest(snapshotDir, imageDir, id string, externalPages bool) error {
+func writeExtentImageManifest(snapshotDir, imageDir, id string, externalPages, tracked bool) error {
 	names := []string{checkpointfiles.StateFileName}
 	if externalPages {
 		names = append(names, checkpointfiles.PagesMetadataFileName, checkpointfiles.PagesFileName)
+	}
+	if tracked {
+		names = append(names, "memory-delta.json")
 	}
 	digests := make(map[string]string, len(names))
 	for _, name := range names {

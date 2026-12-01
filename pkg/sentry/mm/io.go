@@ -600,8 +600,20 @@ func (mm *MemoryManager) handleASIOFault(ctx context.Context, addr hostarch.Addr
 	mm.activeMu.DowngradeLock()
 	defer mm.activeMu.RUnlock()
 
-	err = mm.mapASLocked(ctx, pseg, ar, memmap.PlatformEffectDefault)
+	err = mm.mapASForAccessLocked(ctx, pseg, ar, memmap.PlatformEffectDefault, at)
 	return translateIOError(ctx, err)
+}
+
+// markIOWriteLocked accounts for writes through previously cached mappings.
+func (mm *MemoryManager) markIOWriteLocked(seg pmaIterator, ar hostarch.AddrRange, at hostarch.AccessType) {
+	if !at.Write || ar.Length() == 0 || !mm.mf.DirtyTrackingEnabled() {
+		return
+	}
+	for ; seg.Ok() && seg.Start() < ar.End; seg = seg.NextSegment() {
+		if seg.ValuePtr().file == mm.mf {
+			mm.mf.MarkDirty(seg.fileRangeOf(seg.Range().Intersect(ar)))
+		}
+	}
 }
 
 // withInternalMappings ensures that pmas exist for all addresses in ar,
@@ -627,6 +639,7 @@ func (mm *MemoryManager) withInternalMappings(ctx context.Context, ar hostarch.A
 	mm.activeMu.RLock()
 	if pseg := mm.existingPMAsLocked(ar, at, ignorePermissions, true /* needInternalMappings */); pseg.Ok() {
 		defer mm.activeMu.RUnlock()
+		mm.markIOWriteLocked(pseg, ar, at)
 		n, err := f(mm.internalMappingsLocked(pseg, ar))
 		// Do not convert errors returned by f to EFAULT.
 		return int64(n), err
@@ -709,6 +722,12 @@ func (mm *MemoryManager) withVecInternalMappings(ctx context.Context, ars hostar
 	mm.activeMu.RLock()
 	if mm.existingVecPMAsLocked(ars, at, ignorePermissions, true /* needInternalMappings */) {
 		defer mm.activeMu.RUnlock()
+		if at.Write && mm.mf.DirtyTrackingEnabled() {
+			for seq := ars; !seq.IsEmpty(); seq = seq.Tail() {
+				ar := seq.Head()
+				mm.markIOWriteLocked(mm.pmas.FindSegment(ar.Start), ar, at)
+			}
+		}
 		n, err := f(mm.vecInternalMappingsLocked(ars))
 		// Do not convert errors returned by f to EFAULT.
 		return int64(n), err
@@ -794,6 +813,7 @@ func (mm *MemoryManager) getIOMappingsLocked(pseg pmaIterator, ar hostarch.AddrR
 			}
 			return safemem.BlockSeq{}, nil, err
 		}
+		mm.markIOWriteLocked(pseg, ar, at)
 		offset := uint64(ar.Start - pseg.Start())
 		return pseg.ValuePtr().internalMappings.DropFirst64(offset).TakeFirst64(uint64(ar.Length())), nil, nil
 	}
@@ -873,6 +893,7 @@ func (mm *MemoryManager) getIOMappingsTrackedLocked(pseg pmaIterator, ar hostarc
 	for {
 		pmaAR := ar.Intersect(pseg.Range())
 		if err := pseg.getInternalMappingsLocked(); err == nil {
+			mm.markIOWriteLocked(pseg, pmaAR, at)
 			// Iterate the subset of the PMA's cached internal mappings that
 			// correspond to pmaAR, and append them to ims.
 			for pims := pseg.ValuePtr().internalMappings.DropFirst64(uint64(pmaAR.Start - pseg.Start())).TakeFirst64(uint64(pmaAR.Length())); !pims.IsEmpty(); pims = pims.Tail() {

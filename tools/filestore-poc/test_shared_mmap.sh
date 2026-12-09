@@ -37,3 +37,20 @@ b=("${common[@]}" "--overlay2=root:dir=$scratch/live-b,size=128M"
 "${a[@]}" delete --force source
 "${b[@]}" restore --detach --bundle="$scratch/bundle" --image-path="$scratch/image" reader </dev/null
 "${b[@]}" exec reader /workload aliases
+
+"${b[@]}" delete --force reader
+
+# Reuse the same published snapshot with both restore-time FD layouts.
+# A fresh local writable overlay is created for each independently restored guest.
+b=("${common[@]}" "--overlay2=root:dir=$scratch/live-b,size=128M")
+mkdir "$scratch/cas"
+python3 "$src/../incremental-memory-test/cas_fixture.py" "$scratch/g0/filestore-0" "$scratch/cas"
+for source in complete cas; do
+    opts=("--filestore-baseline-file=$scratch/g0/filestore-0")
+    if [[ "$source" == cas ]]; then
+        opts=("--filestore-index=$scratch/cas/index" "--filestore-pack=$scratch/cas/pack")
+    fi
+    "${b[@]}" restore --detach --bundle="$scratch/bundle" --image-path="$scratch/image" "${opts[@]}" reader </dev/null
+    "${b[@]}" exec reader /workload aliases
+    "${b[@]}" delete --force reader
+done

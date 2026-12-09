@@ -5,12 +5,13 @@
 
 import json
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+
+from cas_fixture import write_index
 
 
 def publish(capture, parent, generation):
@@ -42,16 +43,7 @@ def publish(capture, parent, generation):
         (directory / "pages.img").write_bytes(logical)
     else:
         # Encode G0 as a published one-pack CAS image for restore on node B.
-        pages = len(logical) // 4096
-        assert pages * 4096 == len(logical)
-        header = struct.Struct("<8sIIQ8x")
-        with (directory / "pack").open("wb") as f:
-            f.write(header.pack(b"AKPACK01", 1, 4096, pages))
-            f.write(logical)
-        with (directory / "index").open("wb") as f:
-            f.write(header.pack(b"AKPGIDX1", 1, 4096, pages))
-            for i in range(pages):
-                f.write(struct.pack("<HHIQQ", 0, 0, 4096, 32 + i * 4096, 0))
+        write_index(capture / "pages.img", directory)
     print(f"G{generation}: {len(packed)} packed bytes, {len(logical)} logical bytes", flush=True)
     return directory, logical
 

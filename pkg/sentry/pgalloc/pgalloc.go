@@ -223,6 +223,9 @@ type MemoryFile struct {
 	// lazy is immutable after creation, and non-nil on a layered restore.
 	lazy *lazyFilestore
 
+	// dirty tracks 4 KiB pages written since the previous checkpoint window.
+	dirty DirtyTracker
+
 	// file is the backing file. The file pointer is immutable.
 	file *os.File
 
@@ -697,6 +700,7 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange, 
 	if err != nil {
 		return fr, err
 	}
+	f.dirty.Reallocated(fr)
 	if f.lazy != nil {
 		f.lazy.mu.Lock()
 		f.lazy.markCleared(fr)
@@ -754,7 +758,7 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange, 
 				return memmap.FileRange{}, err
 			}
 		case AllocateAndWritePopulate:
-			dsts, err = f.MapInternal(fr, hostarch.Write)
+			dsts, err = f.MapInternalForPMA(fr, hostarch.Write)
 			if err != nil {
 				f.DecRef(fr)
 				return memmap.FileRange{}, err
@@ -787,7 +791,7 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange, 
 	}
 	if alloc.opts.ReaderFunc != nil {
 		if dsts.IsEmpty() {
-			dsts, err = f.MapInternal(fr, hostarch.Write)
+			dsts, err = f.MapInternalForPMA(fr, hostarch.Write)
 			if err != nil {
 				f.DecRef(fr)
 				return memmap.FileRange{}, err
@@ -1123,6 +1127,7 @@ func (f *MemoryFile) Decommit(fr memmap.FileRange) {
 		panic(fmt.Sprintf("invalid range: %v", fr))
 	}
 
+	f.dirty.MarkDirty(fr)
 	f.decommitOrManuallyZero(fr)
 
 	f.mu.Lock()
@@ -1516,6 +1521,16 @@ func (f *MemoryFile) releaseLocked(fr memmap.FileRange, huge bool) {
 
 // MapInternal implements memmap.File.MapInternal.
 func (f *MemoryFile) MapInternal(fr memmap.FileRange, at hostarch.AccessType) (safemem.BlockSeq, error) {
+	if at.Write {
+		// Generic callers can retain this mapping across checkpoint boundaries.
+		f.MarkUntrackedWritable(fr)
+	}
+	return f.MapInternalForPMA(fr, at)
+}
+
+// MapInternalForPMA provides a cached Sentry translation. Callers must mark
+// the actual destination range on every write, including reuse of the mapping.
+func (f *MemoryFile) MapInternalForPMA(fr memmap.FileRange, at hostarch.AccessType) (safemem.BlockSeq, error) {
 	if !fr.WellFormed() || fr.Length() == 0 {
 		panic(fmt.Sprintf("invalid range: %v", fr))
 	}

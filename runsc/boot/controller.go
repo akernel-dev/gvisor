@@ -562,6 +562,7 @@ func (cm *containerManager) PortForward(opts *PortForwardOpts, _ *struct{}) erro
 
 // RestoreOpts contains options related to restoring a container's file system.
 type RestoreOpts struct {
+	MemoryGeneration string `json:"memory_generation,omitempty"`
 	// FilePayload contains, in order:
 	// 1. checkpoint state file.
 	// 2. optional checkpoint pages metadata file.
@@ -583,6 +584,12 @@ type RestoreOpts struct {
 	// FilestoreCASPackCount read-only CAS pack FDs (immediately after pages FDs).
 	FilestoreCAS          bool `json:"filestore_cas"`
 	FilestoreCASPackCount int  `json:"filestore_cas_pack_count"`
+
+	// FilestoreBaselineFile indicates that a single read-only complete
+	// filestore-0 baseline FD is supplied in RestoreOpts.FilePayload
+	// (immediately after pages FDs), enabling deferred baseline binding for
+	// pre-warmed sandboxes.
+	FilestoreBaselineFile bool `json:"filestore_baseline_file"`
 
 	// If UseCheckpointGofer is true, the first file in FilePayload is a Unix
 	// domain socket connected to a URPC server implementing
@@ -656,7 +663,10 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error) 
 		timer:      timer,
 	}
 
-	if o.FilestoreCAS {
+	if o.FilestoreCAS && o.FilestoreBaselineFile {
+		return fmt.Errorf("cannot specify both FilestoreCAS and FilestoreBaselineFile")
+	}
+	if o.FilestoreCAS || o.FilestoreBaselineFile {
 		nextFDIdx := 1
 		if o.HavePagesFile {
 			nextFDIdx = 3
@@ -664,23 +674,31 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error) 
 				nextFDIdx += o.PagesPackCount
 			}
 		}
-		if o.FilestoreCASPackCount < 0 {
-			return fmt.Errorf("invalid FilestoreCASPackCount: %d", o.FilestoreCASPackCount)
-		}
-		idxFD, err := o.ReleaseFD(nextFDIdx)
-		if err != nil {
-			return fmt.Errorf("releasing filestore CAS index FD: %w", err)
-		}
-		cm.restorer.filestoreCASIndex = idxFD.ReleaseToFile("filestore-cas-index")
-		nextFDIdx++
-		cm.restorer.filestoreCASPacks = make([]*os.File, 0, o.FilestoreCASPackCount)
-		for i := 0; i < o.FilestoreCASPackCount; i++ {
-			pf, err := o.ReleaseFD(nextFDIdx + i)
-			if err != nil {
-				cm.restorer.closeFilestoreBaselines()
-				return fmt.Errorf("releasing filestore CAS pack FD %d: %w", i, err)
+		if o.FilestoreCAS {
+			if o.FilestoreCASPackCount < 0 {
+				return fmt.Errorf("invalid FilestoreCASPackCount: %d", o.FilestoreCASPackCount)
 			}
-			cm.restorer.filestoreCASPacks = append(cm.restorer.filestoreCASPacks, pf.ReleaseToFile(fmt.Sprintf("filestore-cas-pack-%d", i)))
+			idxFD, err := o.ReleaseFD(nextFDIdx)
+			if err != nil {
+				return fmt.Errorf("releasing filestore CAS index FD: %w", err)
+			}
+			cm.restorer.filestoreCASIndex = idxFD.ReleaseToFile("filestore-cas-index")
+			nextFDIdx++
+			cm.restorer.filestoreCASPacks = make([]*os.File, 0, o.FilestoreCASPackCount)
+			for i := 0; i < o.FilestoreCASPackCount; i++ {
+				pf, err := o.ReleaseFD(nextFDIdx + i)
+				if err != nil {
+					cm.restorer.closeFilestoreBaselines()
+					return fmt.Errorf("releasing filestore CAS pack FD %d: %w", i, err)
+				}
+				cm.restorer.filestoreCASPacks = append(cm.restorer.filestoreCASPacks, pf.ReleaseToFile(fmt.Sprintf("filestore-cas-pack-%d", i)))
+			}
+		} else {
+			baseFD, err := o.ReleaseFD(nextFDIdx)
+			if err != nil {
+				return fmt.Errorf("releasing filestore baseline FD: %w", err)
+			}
+			cm.restorer.filestoreBaselineFile = baseFD.ReleaseToFile("filestore-baseline")
 		}
 	}
 
@@ -688,6 +706,10 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error) 
 	cm.restorer.mainMF, err = createMemoryFile(cm.l.root.conf.AppHugePages, cm.l.hostTHP)
 	if err != nil {
 		return fmt.Errorf("creating memory file: %v", err)
+	}
+	if cm.l.root.conf.MemoryDirtyTracking == "write-protect" {
+		cm.restorer.mainMF.EnableDirtyTracking()
+		cm.restorer.mainMF.SetRestoreGeneration(o.MemoryGeneration)
 	}
 	timer.Reached("created MemoryFile")
 

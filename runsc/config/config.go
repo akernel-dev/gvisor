@@ -395,6 +395,9 @@ type Config struct {
 	// exists, but is mostly idle. Not supported in rootless mode.
 	DirectFS bool `flag:"directfs"`
 
+	// MemoryDirtyTracking enables Systrap application memory write tracking.
+	MemoryDirtyTracking string `flag:"memory-dirty-tracking"`
+
 	// AppHugePages enables support for application huge pages.
 	AppHugePages bool `flag:"app-huge-pages"`
 
@@ -606,6 +609,15 @@ func (c *Config) Validate() error {
 	}
 	if size := c.RestoreIOReadSize; size != 0 && (size < 4096 || size > 64<<20 || size%4096 != 0) {
 		return fmt.Errorf("restore-io-read-size must be zero or a page-aligned size between 4096 and 67108864 bytes")
+	}
+	if c.MemoryDirtyTracking != "" && c.MemoryDirtyTracking != "off" && c.MemoryDirtyTracking != "write-protect" {
+		return fmt.Errorf("unknown memory-dirty-tracking mode %q", c.MemoryDirtyTracking)
+	}
+	if c.MemoryDirtyTracking == "write-protect" && (c.NVProxy || c.TPUProxy || c.RDMAProxy) {
+		return fmt.Errorf("memory dirty tracking does not cover device DMA")
+	}
+	if c.MemoryDirtyTracking == "write-protect" && c.Platform != "systrap" {
+		return fmt.Errorf("memory dirty tracking requires systrap")
 	}
 	if _, err := parsePlatformDevicePaths(c.PlatformDevicePath); err != nil {
 		return err

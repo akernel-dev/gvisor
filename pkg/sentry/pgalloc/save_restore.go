@@ -168,6 +168,8 @@ func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) 
 
 // SaveOpts provides options to MemoryFile.SaveTo().
 type SaveOpts struct {
+	// MemoryDelta enables tracked, packed page capture for the main MemoryFile.
+	MemoryDelta *MemoryDelta
 	// If PagesFile is not nil, then page contents will be written to PagesFile
 	// rather than to w.
 	PagesFile *AsyncPagesFileSave
@@ -192,6 +194,15 @@ type SaveOpts struct {
 	// out-of-band (e.g. by snapshotting the host file) instead of being
 	// serialized into the checkpoint.
 	ExternalContent bool
+
+	// If SkipColdPages is true and this MemoryFile is still backed by a
+	// DemandOnly AsyncPagesFileLoad, SaveTo() skips AwaitLoadAll() and does
+	// NOT touch or write cold unloaded pages; instead it emits their logical
+	// stream offset -> parent pages offset mapping into ColdPassthrough so a
+	// CAS publisher can copy their index entries in O(1) without faulting cold
+	// pages into host RAM.
+	SkipColdPages   bool
+	ColdPassthrough *[]ColdPassthroughRange
 }
 
 // externalContentInfoLocked returns the exact size and sampled fingerprint to
@@ -294,8 +305,57 @@ func (f *MemoryFile) ChunkCount() int {
 
 // SaveTo writes f's state to the given stream.
 func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) error {
-	if err := f.AwaitLoadAll(); err != nil {
-		return fmt.Errorf("previous async page loading failed: %w", err)
+	type coldSeg = dirtyPageRun
+	var coldSegs, cleanZeros []coldSeg
+	if delta := opts.MemoryDelta; delta != nil {
+		if opts.PagesFile == nil || !f.DirtyTrackingEnabled() || opts.SkipColdPages {
+			return fmt.Errorf("memory delta requires tracked split pages")
+		}
+		coldSegs, cleanZeros = f.dirty.inheritedRuns(delta)
+	}
+	if opts.SkipColdPages && opts.PagesFile != nil {
+		if amfl := f.asyncPageLoad.Load(); amfl != nil && !amfl.pf.prefetch.Load() {
+			// Wait only for any already-started in-flight priority reads, NOT cold pages!
+			apfl := amfl.pf
+			apfl.mu.Lock()
+			if err := apfl.err(); err != nil {
+				apfl.mu.Unlock()
+				return fmt.Errorf("previous async page loading failed: %w", err)
+			}
+			for ulseg := amfl.unloaded.FirstSegment(); ulseg.Ok(); ulseg = ulseg.NextSegment() {
+				ul := ulseg.ValuePtr()
+				if !ul.started {
+					coldSegs = append(coldSegs, coldSeg{
+						start:     ulseg.Start(),
+						end:       ulseg.End(),
+						parentOff: ul.off,
+					})
+				}
+			}
+			apfl.mu.Unlock()
+		}
+	}
+	if opts.MemoryDelta != nil && len(coldSegs) > 0 {
+		// Only drain ranges we will actually inspect or copy. The loader may
+		// already have queued an inherited page; its bytes aren't consulted.
+		if amfl := f.asyncPageLoad.Load(); amfl != nil {
+			var lo uint64
+			for _, r := range coldSegs {
+				if lo < r.start {
+					if err := amfl.awaitLoad(memmap.FileRange{lo, r.start}); err != nil {
+						return err
+					}
+				}
+				lo = r.end
+			}
+			if err := amfl.awaitLoad(memmap.FileRange{lo, hostarch.PageRoundDown(uint64(math.MaxUint64))}); err != nil {
+				return err
+			}
+		}
+	} else if len(coldSegs) == 0 {
+		if err := f.AwaitLoadAll(); err != nil {
+			return fmt.Errorf("previous async page loading failed: %w", err)
+		}
 	}
 
 	// Wait for memory release.
@@ -400,18 +460,88 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		alreadyUncommittedBytes uint64
 		newUncommittedBytes     uint64
 	)
+	var logicalCommittedOff uint64
+	lookupColdPage := func(off uint64) (parentOff uint64, segEnd uint64, isCold bool) {
+		if len(coldSegs) == 0 {
+			return 0, 0, false
+		}
+		lo, hi := 0, len(coldSegs)
+		for lo < hi {
+			mid := (lo + hi) / 2
+			if coldSegs[mid].end <= off {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < len(coldSegs) && off >= coldSegs[lo].start && off < coldSegs[lo].end {
+			return coldSegs[lo].parentOff + (off - coldSegs[lo].start), coldSegs[lo].end, true
+		}
+		if lo < len(coldSegs) {
+			return 0, coldSegs[lo].start, false
+		}
+		return 0, math.MaxUint64, false
+	}
+	emitColdPassthrough := func(parentOff, length uint64) {
+		if opts.MemoryDelta != nil {
+			opts.ColdPassthrough = &opts.MemoryDelta.Inherited
+		}
+		if opts.ColdPassthrough != nil {
+			s := *opts.ColdPassthrough
+			if n := len(s); n > 0 && s[n-1].OutLogicalOff+s[n-1].Length == logicalCommittedOff && s[n-1].ParentPagesOff+s[n-1].Length == parentOff {
+				s[n-1].Length += length
+				*opts.ColdPassthrough = s
+			} else {
+				*opts.ColdPassthrough = append(s, ColdPassthroughRange{
+					OutLogicalOff:  logicalCommittedOff,
+					ParentPagesOff: parentOff,
+					Length:         length,
+				})
+			}
+		}
+		logicalCommittedOff += length
+	}
 	asyncWritePages := func(fr memmap.FileRange) {}
 	if amfs != nil {
 		asyncWritePages = func(fr memmap.FileRange) {
-			amount := fr.Length()
-			amfs.pf.mu.Lock()
-			amfs.pf.unsaved.PushBack(apsRange{
-				amfs:      amfs,
-				FileRange: fr,
-			})
-			amfs.pf.saveOff += amount
-			amfs.pf.mu.Unlock()
-			amfs.pf.stStatus.Notify(apsSTPending)
+			if len(coldSegs) == 0 {
+				amount := fr.Length()
+				amfs.pf.mu.Lock()
+				amfs.pf.unsaved.PushBack(apsRange{
+					amfs:      amfs,
+					FileRange: fr,
+				})
+				amfs.pf.saveOff += amount
+				amfs.pf.mu.Unlock()
+				amfs.pf.stStatus.Notify(apsSTPending)
+				logicalCommittedOff += amount
+				return
+			}
+			// Partition fr into hot sub-ranges (written to pages.img) and cold
+			// unloaded sub-ranges (recorded in ColdPassthrough without touching RAM).
+			cur := fr.Start
+			for cur < fr.End {
+				parentOff, boundary, isCold := lookupColdPage(cur)
+				if isCold {
+					end := min(fr.End, boundary)
+					emitColdPassthrough(parentOff, end-cur)
+					cur = end
+					continue
+				}
+				nextCold := min(fr.End, boundary)
+				hotFR := memmap.FileRange{Start: cur, End: nextCold}
+				amount := hotFR.Length()
+				amfs.pf.mu.Lock()
+				amfs.pf.unsaved.PushBack(apsRange{
+					amfs:      amfs,
+					FileRange: hotFR,
+				})
+				amfs.pf.saveOff += amount
+				amfs.pf.mu.Unlock()
+				amfs.pf.stStatus.Notify(apsSTPending)
+				logicalCommittedOff += amount
+				cur = nextCold
+			}
 		}
 	}
 
@@ -570,8 +700,26 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
 			bs := chunk.sliceAt(chunkFR)
 			for pgoff := 0; pgoff < len(bs); pgoff += hostarch.PageSize {
-				pg := bs[pgoff : pgoff+hostarch.PageSize]
 				off := chunkFR.Start + uint64(pgoff)
+				for len(cleanZeros) > 0 && cleanZeros[0].end <= off {
+					cleanZeros = cleanZeros[1:]
+				}
+				if !wasCommitted && len(cleanZeros) > 0 && cleanZeros[0].start <= off {
+					end := min(chunkFR.End, cleanZeros[0].end)
+					alreadyUncommittedBytes += end - off
+					maseg = updateAddRange(maseg, memmap.FileRange{off, end}, false, false)
+					pgoff += int(end-off) - hostarch.PageSize
+					continue
+				}
+				if len(coldSegs) > 0 {
+					if _, _, isCold := lookupColdPage(off); isCold {
+						// Cold unloaded page: never touch bs[pgoff:] (would fault host RAM!).
+						alreadyCommittedBytes += hostarch.PageSize
+						maseg = updateAddRange(maseg, memmap.FileRange{off, off + hostarch.PageSize}, wasCommitted, true)
+						continue
+					}
+				}
+				pg := bs[pgoff : pgoff+hostarch.PageSize]
 				isZeroed := bytes.Equal(pg, zeroPage)
 				if isZeroed {
 					if !wasCommitted {
@@ -672,6 +820,29 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		}
 		durPages := time.Duration(gohacks.Nanotime() - timePagesStart)
 		log.Infof("MemoryFile(%p): saved pages in %s (%d bytes, %.3f MB/s)", f, durPages, bytesSaved, float64(bytesSaved)*1e-6/durPages.Seconds())
+	}
+
+	if d := opts.MemoryDelta; d != nil {
+		d.LogicalBytes = logicalCommittedOff
+		var off uint64
+		for it := f.memAcct.FirstSegment(); it.Ok(); it = it.NextSegment() {
+			if !it.ValuePtr().knownCommitted {
+				if it.ValuePtr().kind == usage.Anonymous {
+					d.zeroLayout = append(d.zeroLayout, dirtyPageRun{start: it.Start(), end: it.End()})
+				}
+				continue
+			}
+			fr := it.Range()
+			// Platform/device/kernel buffers may have writers outside the
+			// application MM. Preserve them in full until audited.
+			if it.ValuePtr().kind == usage.Anonymous {
+				d.layout = append(d.layout, dirtyPageRun{fr.Start, fr.End, off})
+			}
+			off += fr.Length()
+		}
+		if off != d.LogicalBytes {
+			return fmt.Errorf("dirty page layout length %d, saved %d", off, d.LogicalBytes)
+		}
 	}
 
 	return nil
@@ -1351,6 +1522,9 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 	minUnloadedInit := false
 	for maseg := f.memAcct.FirstSegment(); maseg.Ok(); maseg = maseg.NextSegment() {
 		if !maseg.ValuePtr().knownCommitted {
+			if f.DirtyTrackingEnabled() && f.dirty.generation != "" && maseg.ValuePtr().kind == usage.Anonymous {
+				f.dirty.zeroLayout = append(f.dirty.zeroLayout, dirtyPageRun{start: maseg.Start(), end: maseg.End()})
+			}
 			continue
 		}
 		maFR := maseg.Range()
@@ -1362,6 +1536,9 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 			}
 		}
 		if amfl != nil {
+			if f.DirtyTrackingEnabled() && f.dirty.generation != "" && maseg.ValuePtr().kind == usage.Anonymous {
+				f.dirty.layout = append(f.dirty.layout, dirtyPageRun{maFR.Start, maFR.End, opts.PagesFileOffset})
+			}
 			// Record where to read data.
 			if !minUnloadedInit {
 				minUnloadedInit = true
@@ -1633,7 +1810,7 @@ func StartAsyncPagesFileLoad(ar stateio.AsyncReader, doneCallback func(error), t
 type AsyncPagesFileLoadOptions struct {
 	Prefetch bool
 	// MapUnit bounds platform overmapping, which also awaits the mapped range.
-	// Zero retains the historical 32 MiB granularity.
+	// Zero selects one page for demand loading and 32 MiB for prefetch.
 	MapUnit uint64
 }
 
@@ -1641,6 +1818,9 @@ type AsyncPagesFileLoadOptions struct {
 // loading policy. Waiters are always served, including AwaitLoadAll for saves.
 func StartAsyncPagesFileLoadWithOptions(ar stateio.AsyncReader, doneCallback func(error), timeline *timing.Timeline, options AsyncPagesFileLoadOptions) (*AsyncPagesFileLoad, error) {
 	mapUnit := options.MapUnit
+	if mapUnit == 0 && !options.Prefetch {
+		mapUnit = hostarch.PageSize
+	}
 	if mapUnit == 0 {
 		mapUnit = 32 << 20
 	}

@@ -1812,7 +1812,7 @@ func (c *containerMounter) makeMountPoint(
 
 // configureRestore returns an updated context.Context including filesystem
 // state used by restore defined by conf.
-func (c *containerMounter) configureRestore(restoreMnts *restoreMounts, casIndex *os.File, casPacks []*os.File) error {
+func (c *containerMounter) configureRestore(restoreMnts *restoreMounts, deferredBase *os.File, casIndex *os.File, casPacks []*os.File) error {
 	// Compare createMountNamespace(); rootfs always consumes a gofer FD and a
 	// filestore FD is consumed if the rootfs GoferMountConf indicates so.
 	rootKey := checkpoint.ResourceID{ContainerName: c.containerName, Path: "/"}
@@ -1821,8 +1821,8 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts, casIndex
 	if rootfsConf := c.goferMountConfs[0]; rootfsConf.IsFilestorePresent() {
 		local := c.goferFilestoreFDs.removeAsFD().ReleaseToFile("overlay-filestore")
 		conf := c.l.root.conf
-		var base *os.File
-		if casIndex == nil && conf.FilestoreLazyRestore == config.RestoreLazy {
+		base := deferredBase
+		if casIndex == nil && base == nil && conf.FilestoreLazyRestore == config.RestoreLazy {
 			base = c.goferFilestoreFDs.removeAsFD().ReleaseToFile("filestore-baseline")
 		}
 		adopt := conf.FilestoreAdoptDir != "" && base == nil && casIndex == nil
@@ -1835,6 +1835,9 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts, casIndex
 			restoreMnts.fsCheckpointedMfs[rootKey] = struct{}{}
 		}
 	} else {
+		if deferredBase != nil {
+			_ = deferredBase.Close()
+		}
 		if casIndex != nil {
 			_ = casIndex.Close()
 		}

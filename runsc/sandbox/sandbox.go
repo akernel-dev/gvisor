@@ -1910,7 +1910,7 @@ type CheckpointOpts struct {
 
 // Checkpoint sends the checkpoint call for a container in the sandbox.
 // The statefile will be written to f.
-func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, opts CheckpointOpts) error {
+func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, opts CheckpointOpts) (retErr error) {
 	log.Debugf("Checkpoint sandbox %q, imagePath %q, opts %+v", s.ID, imagePath, opts)
 
 	bundles, err := fscheckpoint.ParseBundles(opts.SplitFSCheckpointPaths)
@@ -1947,6 +1947,21 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 	defer opt.FilePayload.Close()
 	if err := s.setCheckpointOptsFiles(conf, imagePath, opts, bundles, &opt); err != nil {
 		return err
+	}
+
+	// These files were created with O_EXCL by this capture. Remove them on
+	// failure so a retry can use the same directory. Remove checkpoint.img
+	// last so another capture cannot claim the directory during cleanup.
+	var uncommitted []*os.File
+	if opts.MemoryGeneration != "" && !opt.UseCheckpointGofer {
+		uncommitted = slices.Clone(opt.Files)
+		defer func() {
+			for i := len(uncommitted) - 1; i >= 0; i-- {
+				if err := os.Remove(uncommitted[i].Name()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+					retErr = errors.Join(retErr, err)
+				}
+			}
+		}()
 	}
 
 	if opts.ExtentSnapshot && (len(opts.FilestoreSnapshotFiles) != 1 || len(bundles) != 0) {
@@ -1992,13 +2007,9 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		opt.MemoryParent = opts.MemoryParent
 		opt.SkipColdPages = opts.SkipColdPages
 		opt.FilePayload.Files = append(opt.FilePayload.Files, side)
+		uncommitted = append(uncommitted, side)
 	}
 	if err := s.call(boot.ContMgrCheckpoint, &opt, nil); err != nil {
-		if opt.MemoryGeneration != "" {
-			if removeErr := os.Remove(filepath.Join(imagePath, "memory-delta.json")); removeErr != nil {
-				err = errors.Join(err, removeErr)
-			}
-		}
 		// Remove the partial snapshot artifacts: without the sidecar rename,
 		// the directory is not a valid adoption target anyway.
 		if opts.FilestoreSnapshotDir != "" {
@@ -2016,6 +2027,7 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		}
 		return fmt.Errorf("checkpointing container %q: %w", cid, err)
 	}
+	uncommitted = nil // The Sentry committed the capture.
 	if opts.FilestoreSnapshotDir != "" {
 		// The sentry wrote the sidecar manifest during the freeze window;
 		// make it durable and visible atomically (tmp+rename). With zero

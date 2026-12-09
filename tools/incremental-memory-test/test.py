@@ -64,12 +64,13 @@ def run_test(tmp, runsc):
         "linux": {"namespaces": [{"type": n} for n in ("pid", "mount", "ipc", "uts", "network")]},
     }
     (tmp / "config.json").write_text(json.dumps(spec))
-    base = [str(runsc), f"--root={tmp}/runtime", "--platform=systrap", "--network=none",
+    runtime = tmp / "runtime-source"
+    base = ["--platform=systrap", "--network=none",
             "--ignore-cgroups", "--gofer-network-namespace=new", "--host-settings=ignore", "--file-access-mounts=shared",
             "--memory-dirty-tracking=write-protect", "--restore-page-prefetch=none"]
 
     def call(*args, check=True):
-        return subprocess.run([*base, *args], cwd=tmp, check=check, timeout=60)
+        return subprocess.run([str(runsc), f"--root={runtime}", *base, *args], cwd=tmp, check=check, timeout=60)
 
     def wait(g, role):
         deadline = time.monotonic() + 20
@@ -94,19 +95,24 @@ def run_test(tmp, runsc):
                 args.append(f"--memory-parent=G{g - 1}")
             if g == 2:
                 # Force a checkpoint write error after the RPC owns its files.
-                short = tmp / "full"
-                short.mkdir()
-                subprocess.run(["mount", "-t", "tmpfs", "-o", "size=8k", "tmpfs", short], check=True)
+                capture.mkdir()
+                sidecar = capture / "memory-delta.json"
+                sidecar.write_bytes(b"existing")
+                assert call(*args, f"--image-path={capture}", cid, check=False).returncode
+                assert list(capture.iterdir()) == [sidecar] and sidecar.read_bytes() == b"existing"
+                sidecar.unlink()
+                subprocess.run(["mount", "-t", "tmpfs", "-o", "size=8k", "tmpfs", capture], check=True)
                 try:
-                    assert call(*args, f"--image-path={short}", cid, check=False).returncode
-                    assert not (short / "memory-delta.json").exists()
+                    assert call(*args, f"--image-path={capture}", cid, check=False).returncode
+                    assert not list(capture.iterdir()), list(capture.iterdir())
                 finally:
-                    subprocess.run(["umount", short], check=True)
+                    subprocess.run(["umount", capture], check=True)
             call(*args, f"--image-path={capture}", cid)
             image, parent = publish(capture, parent, g)
             if g in (0, 3):
                 call("delete", "--force", cid)
                 cid = f"restored-{g}"
+                runtime = tmp / f"runtime-{cid}"
                 packs = [f"--pages-index={image}/index", f"--pages-pack={image}/pack"] if not g else []
                 call("restore", "--detach", "--background", f"--memory-generation=G{g}",
                      f"--image-path={image}", *packs, cid)

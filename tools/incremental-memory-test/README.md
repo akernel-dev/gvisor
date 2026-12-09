@@ -8,7 +8,7 @@ sudo timeout -k 10s 180s unshare --mount --pid --fork --mount-proc \
     python3 -B tools/incremental-memory-test/test.py bazel-bin/release/runsc
 ```
 
-The test saves G0, starts a fresh sandbox from a published G0 page index, captures G1 through G3 while the guest continues running, then restores the published G3 in another sandbox. At G2 it forces a write failure on a small tmpfs, checks sidecar cleanup, unmounts immediately, and retries against G1. The parent and child processes check every byte of their private mappings, including pages written through guest stores and pipe reads.
+The test saves G0, starts a fresh sandbox with a separate runtime root from a published G0 page index, captures G1 through G3 while the guest continues running, then restores the published G3 in another sandbox. At G2 it forces a write failure on a small tmpfs, checks that the failed attempt removed every file it created, unmounts immediately, and retries in the same directory against G1. A pre-existing sidecar is also checked for preservation. The parent and child processes check every byte of their private mappings, including pages written through guest stores and pipe reads.
 
 ## Calling runsc from a publisher
 

@@ -40,35 +40,3 @@ func mincore(s []byte, buf []byte) error {
 func canMergeIovecAndSlice(iov unix.Iovec, bs []byte) bool {
 	return uintptr(unsafe.Pointer(iov.Base))+uintptr(iov.Len) == uintptr(unsafe.Pointer(unsafe.SliceData(bs)))
 }
-
-// Linux 6.7+ PAGEMAP_SCAN ioctl number (_IOWR('f', 16, struct pm_scan_arg)).
-const ioctlPagemapScan = 0xc0606610
-
-// pmScanArg mirrors Linux's struct pm_scan_arg (96 bytes).
-type pmScanArg struct {
-	size           uint64
-	flags          uint64
-	start          uint64
-	end            uint64
-	walkEnd        uint64
-	vec            uint64
-	vecLen         uint64
-	maxPages       uint64
-	categoryInvert uint64
-	categoryMask   uint64
-	categoryAnyof  uint64
-	returnMask     uint64
-}
-
-func probePagemapScanIoctl(fd int) bool {
-	var arg pmScanArg
-	arg.size = uint64(unsafe.Sizeof(arg))
-	// Empty range [0, 0) tests kernel ioctl dispatch without scanning any PTEs.
-	_, _, errno := unix.Syscall(
-		unix.SYS_IOCTL,
-		uintptr(fd),
-		uintptr(ioctlPagemapScan),
-		uintptr(unsafe.Pointer(&arg)),
-	)
-	return errno == 0
-}

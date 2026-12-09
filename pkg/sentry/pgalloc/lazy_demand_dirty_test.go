@@ -249,10 +249,7 @@ func TestDemandOnlyLoadsOnlyFaultedPagesAndZeroCopyPassthroughOnSave(t *testing.
 	}
 }
 
-func TestDirtyTrackerAndLinux510PagemapScanProbe(t *testing.T) {
-	backend := SelectDirtyTrackingBackend()
-	t.Logf("Detected host dirty-tracking backend: %s (ProbePagemapScan=%v)", backend, ProbePagemapScan())
-
+func TestDirtyTrackerRetainsWritableMappings(t *testing.T) {
 	dir := t.TempDir()
 	mf := newTestMemoryFile(t, filepath.Join(dir, "mfDirty"), false)
 	defer mf.Destroy()
@@ -303,7 +300,7 @@ func captureTestPages(t *testing.T, mf *MemoryFile, delta *MemoryDelta) []byte {
 		t.Fatal(err)
 	}
 	var meta bytes.Buffer
-	err = mf.SaveTo(context.Background(), &meta, &SaveOpts{PagesFile: ps, MemoryDelta: delta})
+	err = mf.SaveTo(context.Background(), &meta, &SaveOpts{PagesFile: ps, MemoryDelta: delta, SkipColdPages: delta != nil})
 	ps.MemoryFilesDone()
 	if saveErr := <-done; saveErr != nil {
 		t.Fatal(saveErr)
@@ -332,4 +329,3 @@ func loadStats(f *MemoryFile) (loaded uint64, unloaded uint64) {
 	apfl.mu.Unlock()
 	return loaded, unloaded
 }
-

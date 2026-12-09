@@ -1811,6 +1811,7 @@ func (s *Sandbox) SignalProcessGroup(cid string, pgid int32, sig unix.Signal) er
 // CheckpointOpts contains the options for checkpointing a sandbox.
 type CheckpointOpts struct {
 	MemoryGeneration, MemoryParent string
+	SkipColdPages                  bool
 	Compression                    statefile.CompressionLevel
 	Resume                         bool
 	Direct                         bool
@@ -1924,6 +1925,7 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		}
 		opt.MemoryGeneration = opts.MemoryGeneration
 		opt.MemoryParent = opts.MemoryParent
+		opt.SkipColdPages = opts.SkipColdPages
 		opt.FilePayload.Files = append(opt.FilePayload.Files, side)
 	}
 	if err := s.call(boot.ContMgrCheckpoint, &opt, nil); err != nil {

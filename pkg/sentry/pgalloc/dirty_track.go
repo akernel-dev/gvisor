@@ -15,7 +15,6 @@
 package pgalloc
 
 import (
-	"os"
 	"sort"
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -36,39 +35,9 @@ type ColdPassthroughRange struct {
 // DirtyTrackingBackend identifies the host dirty-page tracking mechanism in use.
 type DirtyTrackingBackend string
 
-const (
-	// DirtyBackendSentryWP uses Sentry software write-protect / fault tracking.
-	// Works on Linux 5.10.x (including 1117 Alibaba Cloud Linux 5.10.134) where
-	// neither shmem UFFD-WP (5.19+) nor PAGEMAP_SCAN (6.7+) is available.
-	DirtyBackendSentryWP DirtyTrackingBackend = "sentry_wp"
+// DirtyBackendSentryWP tracks writes through Sentry faults and writable aliases.
+const DirtyBackendSentryWP DirtyTrackingBackend = "sentry_wp"
 
-	// DirtyBackendPagemapScan uses Linux 6.7+ PAGEMAP_SCAN ioctl on /proc/self/pagemap.
-	DirtyBackendPagemapScan DirtyTrackingBackend = "pagemap_scan"
-)
-
-// ProbePagemapScan probes whether the host kernel supports Linux 6.7+
-// PAGEMAP_SCAN ioctl on /proc/self/pagemap. On Linux 5.10.134 (1117 cluster),
-// this safely returns false without failing or mutating process state.
-func ProbePagemapScan() bool {
-	f, err := os.Open("/proc/self/pagemap")
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	return probePagemapScanIoctl(int(f.Fd()))
-}
-
-// SelectDirtyTrackingBackend picks the best supported dirty-page tracking
-// backend for the current host kernel.
-func SelectDirtyTrackingBackend() DirtyTrackingBackend {
-	if ProbePagemapScan() {
-		return DirtyBackendPagemapScan
-	}
-	return DirtyBackendSentryWP
-}
-
-// DirtyTracker tracks 4 KiB pages dirtied inside a MemoryFile since the last
-// checkpoint window. When disabled, MarkDirty is a single atomic load.
 type dirtyPageRun struct {
 	start, end, parentOff uint64
 }

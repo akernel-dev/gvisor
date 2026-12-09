@@ -41,6 +41,7 @@ type Checkpoint struct {
 	skipFilestorePages        bool
 	memoryGeneration          string
 	memoryParent              string
+	skipColdPages             bool
 	filestoreSnapshotDir      string
 	extentSnapshot            bool
 	cudaCheckpointPath        string
@@ -79,6 +80,7 @@ func (c *Checkpoint) SetFlags(f *flag.FlagSet) {
 	f.Var(newCheckpointCompressionValue(statefile.CompressionLevelDefault, &c.compression), "compression", "compress checkpoint image on disk. Values: none|flate-best-speed.")
 	f.BoolVar(&c.excludeCommittedZeroPages, "exclude-committed-zero-pages", false, "exclude committed zero-filled pages from checkpoint")
 	f.StringVar(&c.memoryGeneration, "memory-generation", "", "capture a tracked split memory image with this unique generation ID")
+	f.BoolVar(&c.skipColdPages, "skip-cold-pages", true, "during tracked capture, leave inherited pages on the parent without reading them")
 	f.StringVar(&c.memoryParent, "memory-parent", "", "last committed generation of the memory page index")
 	f.BoolVar(&c.skipFilestorePages, "skip-filestore-pages", false, "skip saving page contents of private (disk-backed) MemoryFiles; only segment metadata is saved and the backing host filestore files must be captured out-of-band and adopted on restore (experimental)")
 	f.StringVar(&c.filestoreSnapshotDir, "filestore-snapshot-dir", "", "directory in which reflink (FICLONE) snapshots of the writable-layer filestores are written inside the checkpoint's freeze window, together with a filestores.json artifact manifest. Requires --skip-filestore-pages, a fresh (empty) directory, and a reflink-capable filesystem (e.g. XFS); valid with --leave-running (snapshots and metadata describe the same instant). Restores adopt the directory via --filestore-adopt-dir (experimental)")
@@ -130,7 +132,7 @@ func (c *Checkpoint) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 		util.Fatalf("--filestore-extent-snapshot requires --filestore-snapshot-dir and --skip-filestore-pages")
 	}
 	opts := sandbox.CheckpointOpts{
-		MemoryGeneration: c.memoryGeneration, MemoryParent: c.memoryParent,
+		MemoryGeneration: c.memoryGeneration, MemoryParent: c.memoryParent, SkipColdPages: c.skipColdPages,
 		ExtentSnapshot:             c.extentSnapshot,
 		Compression:                c.compression.Level(),
 		Resume:                     c.leaveRunning,

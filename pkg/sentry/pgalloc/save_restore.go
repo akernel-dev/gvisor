@@ -308,12 +308,15 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 	type coldSeg = dirtyPageRun
 	var coldSegs, cleanZeros []coldSeg
 	if delta := opts.MemoryDelta; delta != nil {
-		if opts.PagesFile == nil || !f.DirtyTrackingEnabled() || opts.SkipColdPages {
+		if opts.PagesFile == nil || !f.DirtyTrackingEnabled() {
 			return fmt.Errorf("memory delta requires tracked split pages")
 		}
 		coldSegs, cleanZeros = f.dirty.inheritedRuns(delta)
 	}
-	if opts.SkipColdPages && opts.PagesFile != nil {
+	if opts.SkipColdPages && opts.MemoryDelta == nil {
+		if opts.PagesFile == nil || opts.ColdPassthrough == nil {
+			return fmt.Errorf("cold passthrough requires split pages and an output mapping")
+		}
 		if amfl := f.asyncPageLoad.Load(); amfl != nil && !amfl.pf.prefetch.Load() {
 			// Wait only for any already-started in-flight priority reads, NOT cold pages!
 			apfl := amfl.pf
@@ -335,7 +338,7 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 			apfl.mu.Unlock()
 		}
 	}
-	if opts.MemoryDelta != nil && len(coldSegs) > 0 {
+	if opts.SkipColdPages && len(coldSegs) > 0 {
 		// Only drain ranges we will actually inspect or copy. The loader may
 		// already have queued an inherited page; its bytes aren't consulted.
 		if amfl := f.asyncPageLoad.Load(); amfl != nil {
@@ -352,7 +355,7 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 				return err
 			}
 		}
-	} else if len(coldSegs) == 0 {
+	} else {
 		if err := f.AwaitLoadAll(); err != nil {
 			return fmt.Errorf("previous async page loading failed: %w", err)
 		}

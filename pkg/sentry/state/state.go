@@ -46,6 +46,7 @@ const (
 type SaveOpts struct {
 	MemoryDelta                    io.WriteCloser
 	MemoryGeneration, MemoryParent string
+	SkipColdPages                  bool
 	// Destination is the save target.
 	Destination io.Writer
 
@@ -197,7 +198,7 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		opts.Destination = nil
 		// Save the kernel.
 		err = k.SaveTo(ctx, wc, opts.PagesMetadata, opts.PagesFile, &kernel.SaveOpts{
-			MemoryDelta: opts.MemoryDelta, MemoryGeneration: opts.MemoryGeneration, MemoryParent: opts.MemoryParent,
+			MemoryDelta: opts.MemoryDelta, MemoryGeneration: opts.MemoryGeneration, MemoryParent: opts.MemoryParent, SkipColdPages: opts.SkipColdPages,
 			AppMFExcludeCommittedZeroPages: opts.AppMFExcludeCommittedZeroPages,
 			PrivateMFExternalContent:       opts.PrivateMFExternalContent,
 			FilestoreSnapshots:             opts.FilestoreSnapshots,

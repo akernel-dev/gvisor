@@ -28,6 +28,7 @@ import (
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/container"
 	"gvisor.dev/gvisor/runsc/flag"
+	"gvisor.dev/gvisor/runsc/sandbox"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
@@ -57,6 +58,7 @@ type Restore struct {
 	// uncompressed for background to work; if the checkpoint is compressed,
 	// background has no effect.
 	background bool
+	files sandbox.RestoreFiles
 }
 
 // Name implements subcommands.Command.Name.
@@ -81,6 +83,19 @@ func (r *Restore) SetFlags(f *flag.FlagSet) {
 	f.BoolVar(&r.detach, "detach", false, "detach from the container's process")
 	f.BoolVar(&r.direct, "direct", false, "use O_DIRECT for reading checkpoint pages file")
 	f.BoolVar(&r.background, "background", false, "allow image loading to continue after restore exits (requires uncompressed checkpoint)")
+
+	f.StringVar(&r.files.MemoryGeneration, "memory-generation", "", "immutable generation ID of the published split pages")
+	f.StringVar(&r.files.PagesIndex, "pages-index", "", "read logical pages from this local CAS index")
+	f.StringVar(&r.files.FilestoreIndex, "filestore-index", "", "root filestore CAS index path")
+	f.StringVar(&r.files.FilestoreBaseline, "filestore-baseline-file", "", "complete immutable baseline for the root filestore")
+	f.Func("pages-pack", "pages CAS pack path, repeat in index order", func(path string) error {
+		r.files.PagesPacks = append(r.files.PagesPacks, path)
+		return nil
+	})
+	f.Func("filestore-pack", "root filestore CAS pack path, repeat in index order", func(path string) error {
+		r.files.FilestorePacks = append(r.files.FilestorePacks, path)
+		return nil
+	})
 
 	// Unimplemented flags necessary for compatibility with docker.
 
@@ -196,7 +211,7 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
 	}
 
 	log.Debugf("Restore: %v", r.imagePath)
-	err = c.Restore(conf, r.imagePath, r.direct, r.background, nil /* networkArgs */)
+	err = c.RestoreWithFiles(conf, r.imagePath, r.direct, r.background, nil /* networkArgs */, r.files)
 	if err != nil {
 		return util.Errorf("starting container: %v", err)
 	}

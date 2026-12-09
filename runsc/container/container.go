@@ -517,13 +517,19 @@ func (c *Container) Start(conf *config.Config) error {
 // Restore takes a container and replaces its kernel and file system
 // to restore a container from its state file.
 func (c *Container) Restore(conf *config.Config, imagePath string, direct, background bool, networkArgs *boot.CreateLinksAndRoutesArgs) error {
+	return c.RestoreWithFiles(conf, imagePath, direct, background, networkArgs, sandbox.RestoreFiles{})
+}
+
+// RestoreWithFiles accepts explicit local artifacts and the generation of the
+// published logical pages stream.
+func (c *Container) RestoreWithFiles(conf *config.Config, imagePath string, direct, background bool, networkArgs *boot.CreateLinksAndRoutesArgs, files sandbox.RestoreFiles) error {
 	log.Debugf("Restore container, cid: %s", c.ID)
 	if err := c.checkpointRestoreSupported("restore"); err != nil {
 		return err
 	}
 
 	restore := func(conf *config.Config, spec *specs.Spec) error {
-		return c.Sandbox.Restore(conf, spec, c.ID, imagePath, direct, background, networkArgs)
+		return c.Sandbox.RestoreWithFiles(conf, spec, c.ID, imagePath, direct, background, networkArgs, files)
 	}
 	return c.startImpl(conf, "restore", restore, c.Sandbox.RestoreSubcontainer)
 }

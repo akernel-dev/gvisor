@@ -566,8 +566,24 @@ func (s *Sandbox) StartSubcontainer(spec *specs.Spec, conf *config.Config, cid s
 	return nil
 }
 
+// RestoreFiles identifies the immutable published artifacts used by a local
+// restore. Pack paths are ordered by the pack numbers in their index.
+type RestoreFiles struct {
+	MemoryGeneration string
+	PagesIndex string
+	PagesPacks []string
+	FilestoreBaseline string
+	FilestoreIndex string
+	FilestorePacks []string
+}
+
 // Restore sends the restore call for a container in the sandbox.
 func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, imagePath string, direct, background bool, networkArgs *boot.CreateLinksAndRoutesArgs) error {
+	return s.RestoreWithFiles(conf, spec, cid, imagePath, direct, background, networkArgs, RestoreFiles{})
+}
+
+// RestoreWithFiles restores a published image, optionally from indexed packs.
+func (s *Sandbox) RestoreWithFiles(conf *config.Config, spec *specs.Spec, cid string, imagePath string, direct, background bool, networkArgs *boot.CreateLinksAndRoutesArgs, files RestoreFiles) error {
 	if err := hostsettings.Handle(conf); err != nil {
 		return fmt.Errorf("host settings: %w (use --host-settings=ignore to bypass)", err)
 	}
@@ -580,6 +596,7 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 
 	opt := boot.RestoreOpts{
 		Background:     background,
+		MemoryGeneration: files.MemoryGeneration,
 		SplitFSRestore: s.FSRestore,
 	}
 	defer func() {
@@ -587,7 +604,7 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 			_ = f.Close()
 		}
 	}()
-	if err := s.setRestoreOpts(conf, imagePath, direct, &opt); err != nil {
+	if err := s.setRestoreOpts(conf, imagePath, direct, files, &opt); err != nil {
 		return err
 	}
 
@@ -639,27 +656,39 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 	return nil
 }
 
-func (s *Sandbox) setRestoreOpts(conf *config.Config, imagePath string, direct bool, opt *boot.RestoreOpts) error {
+func (s *Sandbox) setRestoreOpts(conf *config.Config, imagePath string, direct bool, files RestoreFiles, opt *boot.RestoreOpts) error {
 	clientSockFile, err := s.maybeStartCheckpointGoferAndGetSocket(conf, s.CgroupJSON.Cgroup, imagePath, "-allow-checkpoint-reads")
 	if err != nil {
 		return err
 	}
 	if clientSockFile == nil {
-		return s.setRestoreOptsForLocalCheckpointFiles(conf, imagePath, direct, opt)
+		return s.setRestoreOptsForLocalCheckpointFiles(conf, imagePath, direct, files, opt)
 	}
 	log.Infof("Restoring from GCS via checkpoint gofer")
 	opt.FilePayload.Files = append(opt.FilePayload.Files, clientSockFile)
 	opt.UseCheckpointGofer = true
+	if files.PagesIndex != "" || files.FilestoreIndex != "" || files.FilestoreBaseline != "" || files.MemoryGeneration != "" || len(files.PagesPacks)+len(files.FilestorePacks) != 0 {
+		return fmt.Errorf("indexed restore, filestore baselines and memory generations require a local image")
+	}
 	return nil
 }
 
-func (s *Sandbox) setRestoreOptsForLocalCheckpointFiles(conf *config.Config, imagePath string, direct bool, opt *boot.RestoreOpts) error {
+func (s *Sandbox) setRestoreOptsForLocalCheckpointFiles(conf *config.Config, imagePath string, direct bool, files RestoreFiles, opt *boot.RestoreOpts) error {
 	if _, err := os.Stat(filepath.Join(imagePath, "memory-delta.json")); err == nil {
 		return fmt.Errorf("tracked memory capture must be published before restore")
 	} else if !os.IsNotExist(err) {
 		return err
 	}
 
+	if len(files.PagesPacks) != 0 && files.PagesIndex == "" || len(files.FilestorePacks) != 0 && files.FilestoreIndex == "" {
+		return fmt.Errorf("pack paths require their corresponding index")
+	}
+	if files.FilestoreIndex != "" && files.FilestoreBaseline != "" {
+		return fmt.Errorf("choose one filestore baseline source")
+	}
+	if (files.FilestoreIndex != "" || files.FilestoreBaseline != "") && conf.FilestoreAdoptDir != "" {
+		return fmt.Errorf("a donated filestore baseline requires a fresh local root filestore")
+	}
 	stateFileName := path.Join(imagePath, checkpointfiles.StateFileName)
 	sf, err := os.Open(stateFileName)
 	if err != nil {
@@ -674,7 +703,10 @@ func (s *Sandbox) setRestoreOptsForLocalCheckpointFiles(conf *config.Config, ima
 		opt.FilePayload.Files = append(opt.FilePayload.Files, pmf)
 		pagesFileName := path.Join(imagePath, checkpointfiles.PagesFileName)
 		pagesReadFlags := os.O_RDONLY
-		if direct {
+		if files.PagesIndex != "" {
+			pagesFileName = files.PagesIndex
+			opt.IndexedPages = true
+		} else if direct {
 			// The contents are page-aligned, so it can be opened with O_DIRECT.
 			pagesReadFlags |= syscall.O_DIRECT
 		}
@@ -687,7 +719,40 @@ func (s *Sandbox) setRestoreOptsForLocalCheckpointFiles(conf *config.Config, ima
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("opening pages metadata file %q failed: %w", pagesMetadataFileName, err)
 	} else {
+		if files.PagesIndex != "" || files.MemoryGeneration != "" {
+			return fmt.Errorf("indexed pages and memory generations require pages metadata")
+		}
 		log.Infof("Using single checkpoint file for sandbox %q", s.ID)
+	}
+	open := func(name string) error {
+		f, err := os.Open(name)
+		if err == nil {
+			opt.Files = append(opt.Files, f)
+		}
+		return err
+	}
+	for _, pack := range files.PagesPacks {
+		if err := open(pack); err != nil {
+			return err
+		}
+	}
+	opt.PagesPackCount = len(files.PagesPacks)
+	if files.FilestoreIndex != "" {
+		if err := open(files.FilestoreIndex); err != nil {
+			return err
+		}
+		for _, pack := range files.FilestorePacks {
+			if err := open(pack); err != nil {
+				return err
+			}
+		}
+		opt.FilestoreCAS = true
+		opt.FilestoreCASPackCount = len(files.FilestorePacks)
+	} else if files.FilestoreBaseline != "" {
+		if err := open(files.FilestoreBaseline); err != nil {
+			return err
+		}
+		opt.FilestoreBaselineFile = true
 	}
 	return nil
 }
@@ -1929,6 +1994,11 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		opt.FilePayload.Files = append(opt.FilePayload.Files, side)
 	}
 	if err := s.call(boot.ContMgrCheckpoint, &opt, nil); err != nil {
+		if opt.MemoryGeneration != "" {
+			if removeErr := os.Remove(filepath.Join(imagePath, "memory-delta.json")); removeErr != nil {
+				err = errors.Join(err, removeErr)
+			}
+		}
 		// Remove the partial snapshot artifacts: without the sidecar rename,
 		// the directory is not a valid adoption target anyway.
 		if opts.FilestoreSnapshotDir != "" {

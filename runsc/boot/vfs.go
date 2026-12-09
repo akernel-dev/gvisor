@@ -1834,7 +1834,7 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts, deferred
 		if loaded {
 			restoreMnts.fsCheckpointedMfs[rootKey] = struct{}{}
 		}
-	} else {
+	} else if deferredBase != nil || casIndex != nil {
 		if deferredBase != nil {
 			_ = deferredBase.Close()
 		}
@@ -1846,6 +1846,7 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts, deferred
 				_ = pf.Close()
 			}
 		}
+		return fmt.Errorf("donated baseline requires a disk-backed root overlay")
 	}
 	// prepareMounts() consumes the remaining FDs for submounts.
 	mounts, err := c.prepareMounts()

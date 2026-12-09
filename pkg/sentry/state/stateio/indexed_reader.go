@@ -194,10 +194,10 @@ func newIndexedPagesReader(indexFD int32, packFDs []int32, maxReadBytes uint64, 
 		return nil, fmt.Errorf("pages index page size %d != %d", ps, hostarch.PageSize)
 	}
 	numPages := binary.LittleEndian.Uint64(raw[16:24])
-	expectedSize := uint64(PagesIndexHeaderSize) + numPages*PagesIndexEntrySize
-	if expectedSize != uint64(len(raw)) {
+	entryBytes := len(raw) - PagesIndexHeaderSize
+	if entryBytes%PagesIndexEntrySize != 0 || numPages != uint64(entryBytes/PagesIndexEntrySize) {
 		closeAll()
-		return nil, fmt.Errorf("pages index size %d != expected %d for %d pages", len(raw), expectedSize, numPages)
+		return nil, fmt.Errorf("pages index size %d inconsistent with %d pages", len(raw), numPages)
 	}
 
 	entries := make([]pageIndexEntry, numPages)
@@ -233,10 +233,11 @@ func newIndexedPagesReader(indexFD int32, packFDs []int32, maxReadBytes uint64, 
 				closeAll()
 				return nil, fmt.Errorf("pages index entry %d invalid raw stored length %d", i, e.storedLen)
 			}
-			if e.packOffset < PackFileHeaderSize || e.packOffset+uint64(e.storedLen) > packSizes[e.packIdx] {
+			size := packSizes[e.packIdx]
+			if e.packOffset < PackFileHeaderSize || e.packOffset > size || uint64(e.storedLen) > size-e.packOffset {
 				closeAll()
-				return nil, fmt.Errorf("pages index entry %d out of pack %d bounds: [%d, %d) > %d",
-					i, e.packIdx, e.packOffset, e.packOffset+uint64(e.storedLen), packSizes[e.packIdx])
+				return nil, fmt.Errorf("pages index entry %d out of pack %d bounds: offset %d length %d exceeds size %d",
+					i, e.packIdx, e.packOffset, e.storedLen, size)
 			}
 		}
 		entries[i] = e

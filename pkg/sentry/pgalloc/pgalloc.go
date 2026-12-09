@@ -522,6 +522,9 @@ func NewMemoryFile(file *os.File, opts MemoryFileOpts) (*MemoryFile, error) {
 			}
 		}, "low")
 		if err != nil {
+			if f.lazy != nil {
+				_ = f.lazy.baseline.Close()
+			}
 			return nil, fmt.Errorf("failed to configure memcg pressure level notifications: %v", err)
 		}
 		f.stopNotifyPressure = stop

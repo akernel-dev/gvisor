@@ -256,6 +256,9 @@ func (rf *regularFile) truncateNoTimeUpdateLocked(newSize uint64) error {
 	if rf.inode.fs.mf.UsesLazyFilestore() && newSize%hostarch.PageSize != 0 {
 		rf.dataMu.Unlock()
 		err := rf.PrepareSharedPin(memmap.MappableRange{hostarch.PageRoundDown(newSize), offsetPageEnd(int64(newSize))})
+		if bus, ok := err.(*memmap.BusError); ok {
+			return bus.Err // DataFD returns the backing errno.
+		}
 		if err != nil {
 			return err
 		}

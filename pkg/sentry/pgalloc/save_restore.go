@@ -1142,9 +1142,9 @@ func (apfs *AsyncPagesFileSave) main() {
 			log.Warningf("Async page saving failed: %v", apfs.err)
 		}
 		if err := apfs.aw.Close(); err != nil {
-			// Saving success is independent of err, so log it rather than
-			// propagating it.
-			log.Warningf("Async page saving: stateio.AsyncWriter.Close failed: %v", err)
+			if apfs.err == nil {
+				apfs.err = fmt.Errorf("closing checkpoint pages: %w", err)
+			}
 		}
 		if apfs.doneCallback != nil {
 			apfs.doneCallback(apfs.err)

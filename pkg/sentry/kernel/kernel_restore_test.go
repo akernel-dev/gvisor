@@ -144,7 +144,7 @@ func TestFailedKernelSavePreservesDirtyEpoch(t *testing.T) {
 	var manifest bytes.Buffer
 	err = k.SaveTo(ctx, failingCheckpointWriter{}, discardCheckpointWriter{io.Discard},
 		stateio.NewIOWriter(io.Discard, hostarch.PageSize, 1, 1),
-		&SaveOpts{MemoryGeneration: "rejected", MemoryDelta: &manifest, Resume: true}, nil)
+		&SaveOpts{MemoryGeneration: "rejected", MemoryDelta: discardCheckpointWriter{&manifest}, Resume: true}, nil)
 	if err == nil {
 		t.Fatal("checkpoint with a failed state writer succeeded")
 	}

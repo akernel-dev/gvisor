@@ -10,7 +10,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-enum { Page = 4096, Pages = 1024, Writers = 4 };
+enum { Page = 4096, Pages = 4096, Writers = 4 };
 static unsigned char *memory;
 static int role, generation;
 

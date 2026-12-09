@@ -22,7 +22,9 @@ def publish(capture, parent, generation):
     cursor = 0
     runs = side.get("inherited", [])
     if generation:
-        assert sum(run["length"] for run in runs) >= 3 * 1024**2
+        inherited = sum(run["length"] for run in runs)
+        # Huge-page COW can recopy a full 2 MiB extent on a single write.
+        assert inherited >= 8 * 1024**2, (generation, inherited, len(packed), side["main_logical_bytes"])
     for run in runs:
         n = run["out_logical_off"] - len(logical)
         off, length = run["parent_pages_off"], run["length"]
@@ -71,7 +73,7 @@ def run_test(tmp, runsc):
     }
     (tmp / "config.json").write_text(json.dumps(spec))
     base = [str(runsc), f"--root={tmp}/runtime", "--platform=systrap", "--network=none",
-            "--ignore-cgroups", "--host-settings=ignore", "--file-access-mounts=shared",
+            "--ignore-cgroups", "--gofer-network-namespace=new", "--host-settings=ignore", "--file-access-mounts=shared",
             "--memory-dirty-tracking=write-protect", "--restore-page-prefetch=none"]
 
     def call(*args, check=True):

@@ -787,7 +787,7 @@ func savePrivateMFs(ctx context.Context, w io.Writer, mfsToSave map[checkpoint.R
 
 // SaveOpts contains options for Kernel.SaveTo().
 type SaveOpts struct {
-	MemoryDelta                    io.Writer
+	MemoryDelta                    io.WriteCloser
 	MemoryGeneration, MemoryParent string
 	SkipColdPages                  bool
 	// AppMFExcludeCommittedZeroPages is the value of
@@ -821,7 +821,7 @@ type SaveOpts struct {
 }
 
 // SaveTo saves the state of k to stateFile. It takes ownership of stateFile,
-// pagesMetadata, pagesFile, and fsOpts, even if it returns a non-nil error.
+// pagesMetadata, pagesFile, opts.MemoryDelta and fsOpts, even on error.
 //
 // Preconditions: The kernel must be paused throughout the call to SaveTo.
 //
@@ -829,6 +829,11 @@ type SaveOpts struct {
 // +checklocksexclude:k.runningTasksMu
 // +checklocksexclude:k.tasks.mu
 func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, opts *SaveOpts, fsOpts *FSSaveOpts) error {
+	defer func() {
+		if opts.MemoryDelta != nil {
+			opts.MemoryDelta.Close()
+		}
+	}()
 	stateFileCleanup := cleanup.Make(func() { stateFile.Close() })
 	defer stateFileCleanup.Clean()
 
@@ -1030,6 +1035,11 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 	if delta != nil {
 		if err := json.NewEncoder(opts.MemoryDelta).Encode(delta); err != nil {
 			return err
+		}
+		err := opts.MemoryDelta.Close()
+		opts.MemoryDelta = nil
+		if err != nil {
+			return fmt.Errorf("closing memory delta failed: %w", err)
 		}
 		if err := k.visitMemoryManagers((*mm.MemoryManager).WriteProtectForDirtyTracking); err != nil {
 			return err

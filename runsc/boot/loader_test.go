@@ -708,3 +708,52 @@ func TestSignalUnkillablePolicyMapping(t *testing.T) {
 		}
 	}
 }
+
+func TestRestoreFailureClosesDonatedBaselines(t *testing.T) {
+	open := func() *os.File {
+		f, err := os.CreateTemp(t.TempDir(), "baseline")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	for _, cas := range []bool{false, true} {
+		r := &restorer{}
+		files := []*os.File{open()}
+		if cas {
+			r.filestoreCASIndex = files[0]
+			r.filestoreCASPacks = []*os.File{open(), open()}
+			files = append(files, r.filestoreCASPacks...)
+		} else {
+			r.filestoreBaselineFile = files[0]
+		}
+		l := &Loader{}
+		l.restoreDone = sync.NewCond(&l.mu)
+		cm := containerManager{l: l, restorer: r}
+		cm.onRestoreFailed(fmt.Errorf("invalid state file"))
+		for _, f := range files {
+			if _, err := f.Stat(); err == nil {
+				t.Errorf("restore failure left %s open", f.Name())
+			}
+		}
+	}
+}
+
+func TestRestoreRejectsConflictingBaselineSources(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		gofer bool
+		conf  config.Config
+	}{
+		{"checkpoint-gofer", true, config.Config{}},
+		{"lazy-adopt", false, config.Config{FilestoreLazyRestore: config.RestoreLazy}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := RestoreOpts{UseCheckpointGofer: tc.gofer, FilestoreCAS: true}
+			o.Files = make([]*os.File, 2)
+			if err := o.validate(&tc.conf); err == nil {
+				t.Fatal("accepted conflicting restore sources")
+			}
+		})
+	}
+}

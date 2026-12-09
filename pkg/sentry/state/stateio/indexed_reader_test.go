@@ -237,3 +237,44 @@ func TestIndexedPagesReaderMixedPacksAndVectorizedReads(t *testing.T) {
 		t.Fatalf("concurrent single page 9 mismatch")
 	}
 }
+
+func TestIndexedPagesReaderRejectsOverflow(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		pages, offset uint64
+	}{
+		{"page-count", 1 + (1 << 61), PackFileHeaderSize},
+		{"pack-offset", 1, ^uint64(0) - hostarch.PageSize + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeFD := func(name string, data []byte) int32 {
+				path := filepath.Join(t.TempDir(), name)
+				if err := os.WriteFile(path, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				fd, err := unix.Open(path, unix.O_RDONLY, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return int32(fd)
+			}
+			pack := make([]byte, PackFileHeaderSize+hostarch.PageSize)
+			copy(pack, PackFileMagic)
+			binary.LittleEndian.PutUint32(pack[8:], PackFileVersion)
+			binary.LittleEndian.PutUint32(pack[12:], hostarch.PageSize)
+			index := make([]byte, PagesIndexHeaderSize+PagesIndexEntrySize)
+			copy(index, PagesIndexMagic)
+			binary.LittleEndian.PutUint32(index[8:], PagesIndexVersion)
+			binary.LittleEndian.PutUint32(index[12:], hostarch.PageSize)
+			binary.LittleEndian.PutUint64(index[16:], tc.pages)
+			entry := index[PagesIndexHeaderSize:]
+			binary.LittleEndian.PutUint32(entry[4:], hostarch.PageSize)
+			binary.LittleEndian.PutUint64(entry[8:], tc.offset)
+			reader, err := NewIndexedPagesReaderSync(writeFD("index", index), []int32{writeFD("pack", pack)})
+			if err == nil {
+				reader.Close()
+				t.Fatal("accepted overflowing index")
+			}
+		})
+	}
+}

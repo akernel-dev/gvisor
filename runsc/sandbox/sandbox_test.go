@@ -25,6 +25,7 @@ import (
 	"strings"
 	"testing"
 
+	"gvisor.dev/gvisor/runsc/boot"
 	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/config"
 )
@@ -265,5 +266,30 @@ func TestExtentImageManifest(t *testing.T) {
 				t.Errorf("overwrite capture: %v", err)
 			}
 		})
+	}
+}
+
+func TestRestoreFilesDescriptorOrder(t *testing.T) {
+	d := t.TempDir()
+	paths := []string{"checkpoint.img", "pages_meta.img", "index", "p1", "p0", "fs-index", "f1", "f0"}
+	for i := range paths {
+		paths[i] = filepath.Join(d, paths[i])
+		if err := os.WriteFile(paths[i], nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := RestoreFiles{PagesIndex: paths[2], PagesPacks: paths[3:5], FilestoreIndex: paths[5], FilestorePacks: paths[6:]}
+	var opt boot.RestoreOpts
+	defer opt.Close()
+	if err := (&Sandbox{}).setRestoreOptsForLocalCheckpointFiles(&config.Config{}, d, true, files, &opt); err != nil {
+		t.Fatal(err)
+	}
+	if !opt.HavePagesFile || !opt.IndexedPages || !opt.FilestoreCAS || opt.PagesPackCount != 2 || opt.FilestoreCASPackCount != 2 || len(opt.Files) != len(paths) {
+		t.Fatalf("incorrect restore layout: %+v", opt)
+	}
+	for i, f := range opt.Files {
+		if f.Name() != paths[i] {
+			t.Errorf("FD %d = %s, want %s", i, f.Name(), paths[i])
+		}
 	}
 }

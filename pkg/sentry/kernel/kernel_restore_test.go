@@ -23,7 +23,12 @@ import (
 	"testing/synctest"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/cpuid"
+	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/contexttest"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
 
 func TestAsyncMFLoaderStartupError(t *testing.T) {
@@ -111,4 +116,83 @@ func TestCheckpointRegistrationDuringNotification(t *testing.T) {
 	if got := <-results; got.gen != gen || got.err != wantErr {
 		t.Fatalf("callback = (%+v, %v), want (%+v, %v)", got.gen, got.err, gen, wantErr)
 	}
+}
+
+type failingCheckpointWriter struct{}
+
+func (failingCheckpointWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+func (failingCheckpointWriter) Close() error              { return nil }
+
+type discardCheckpointWriter struct{ io.Writer }
+
+func (discardCheckpointWriter) Close() error { return nil }
+
+func TestFailedKernelSavePreservesDirtyEpoch(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	defer mf.Destroy()
+	mf.EnableDirtyTracking()
+	fr, err := mf.Allocate(hostarch.PageSize, pgalloc.AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.DecRef(fr)
+	tk, params := stateTestClocklessTimekeeper(t)
+	tk.SetClocks(&mockClocks{}, params)
+	defer tk.Destroy()
+	k := Kernel{featureSet: cpuid.HostFeatureSet(), mf: mf, tasks: &TaskSet{Root: &PIDNamespace{}}, timekeeper: tk, vdsoParams: params}
+	var manifest bytes.Buffer
+	err = k.SaveTo(ctx, failingCheckpointWriter{}, discardCheckpointWriter{io.Discard},
+		stateio.NewIOWriter(io.Discard, hostarch.PageSize, 1, 1),
+		&SaveOpts{MemoryGeneration: "rejected", MemoryDelta: &manifest, Resume: true}, nil)
+	if err == nil {
+		t.Fatal("checkpoint with a failed state writer succeeded")
+	}
+	if mf.DirtyWriteProtectionActive() || manifest.Len() != 0 {
+		t.Fatal("failed checkpoint published an epoch")
+	}
+	if dirty := mf.SnapshotDirtyAndReset(); len(dirty) != 1 || dirty[0] != fr {
+		t.Fatalf("dirty ranges after failed checkpoint = %v, want %v", dirty, fr)
+	}
+}
+
+func TestAbortDemandLoaderBeforePrivateRegistration(t *testing.T) {
+	ctx := contexttest.Context(t)
+	src := pgalloc.MemoryFileFromContext(ctx)
+	defer src.Destroy()
+	fr, err := src.Allocate(hostarch.PageSize, pgalloc.AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.DecRef(fr)
+	mapping, err := src.MapInternal(fr, hostarch.Write)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapping.Head().ToSlice()[0] = 42
+	var metadata, pages bytes.Buffer
+	saved := make(chan error, 1)
+	writer, err := pgalloc.StartAsyncPagesFileSave(stateio.NewIOWriter(&pages, hostarch.PageSize, 1, 1), func(err error) { saved <- err })
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = src.SaveTo(ctx, &metadata, &pgalloc.SaveOpts{PagesFile: writer})
+	writer.MemoryFilesDone()
+	if saveErr := <-saved; saveErr != nil || err != nil {
+		t.Fatalf("saving test pages: %v/%v", err, saveErr)
+	}
+	dst := pgalloc.MemoryFileFromContext(contexttest.Context(t))
+	loader := NewAsyncMFLoaderWithOptions(io.NopCloser(&metadata),
+		stateio.NewIOReader(bytes.NewReader(pages.Bytes()), hostarch.PageSize, 1, 1),
+		dst, nil, pgalloc.AsyncPagesFileLoadOptions{})
+	if err := loader.WaitMainMFStart(); err != nil {
+		t.Fatal(err)
+	}
+	loader.Abort()
+	loader.Abort()
+	if err := loader.Wait(); err == nil {
+		t.Fatal("aborted restore reported success")
+	}
+	dst.DecRef(fr)
+	dst.Destroy()
 }

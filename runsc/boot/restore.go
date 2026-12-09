@@ -490,7 +490,6 @@ func (r *restorer) restore(l *Loader) error {
 		}
 	})
 	defer cleanMnts.Clean()
-	defer r.closeFilestoreBaselines()
 
 	for i, cont := range r.containers {
 		// TODO(b/298078576): Need to process hints here probably

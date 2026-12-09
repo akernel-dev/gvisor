@@ -468,7 +468,13 @@ func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.
 	if mf.UsesLazyFilestore() {
 		translateRange = required
 		if rf.switching.Intersect(required).Length() != 0 {
-			return nil, memmap.TranslationRetry(func() error { rf.mapsMu.Lock(); rf.mapsMu.Unlock(); return nil })
+			// The writer holds mapsMu until the backing switch completes.
+			// Wait after the MM drops activeMu, then retry the translation.
+			return nil, memmap.TranslationRetry(func() error {
+				rf.mapsMu.Lock()
+				defer rf.mapsMu.Unlock()
+				return nil
+			})
 		}
 	}
 	var ts []memmap.Translation

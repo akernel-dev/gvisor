@@ -353,6 +353,8 @@ type AsyncMFLoader struct {
 	// privateMFsChan is used to tell the background goroutine about private
 	// MemoryFiles, once they are known. This channel is written to exactly once.
 	privateMFsChan chan privateMFsInfo
+	stop           chan struct{}
+	stopOnce       sync.Once
 
 	// Error fields are published by WaitGroup completion rather than a mutex:
 	// mainMFStartWg publishes mainMetadataErr, metadataWg publishes metadataErr,
@@ -389,6 +391,7 @@ func NewAsyncMFLoader(pagesMetadata io.ReadCloser, pagesFile stateio.AsyncReader
 func NewAsyncMFLoaderWithOptions(pagesMetadata io.ReadCloser, pagesFile stateio.AsyncReader, mainMF *pgalloc.MemoryFile, timeline *timing.Timeline, options pgalloc.AsyncPagesFileLoadOptions) *AsyncMFLoader {
 	mfl := &AsyncMFLoader{
 		privateMFsChan: make(chan privateMFsInfo, 1),
+		stop:           make(chan struct{}),
 	}
 	mfl.mainMFStartWg.Add(1)
 	mfl.metadataWg.Add(1)
@@ -444,7 +447,13 @@ func (mfl *AsyncMFLoader) backgroundGoroutine(pagesMetadata io.ReadCloser, pages
 		return
 	}
 	timeline.Reached("waiting for privateMF info")
-	info := <-mfl.privateMFsChan
+	var info privateMFsInfo
+	select {
+	case info = <-mfl.privateMFsChan:
+	case <-mfl.stop:
+		mfl.metadataErr = fmt.Errorf("restore aborted before private memory metadata")
+		return
+	}
 	timeline.Reached("received privateMFs info")
 	log.Infof("Loading metadata for %d private MemoryFiles", len(info.mfmap))
 	if err := loadPrivateMemoryFiles(ctx, pagesMetadata, info.mfmap, info.fsCheckpointed, &opts); err != nil {
@@ -498,6 +507,17 @@ func (mfl *AsyncMFLoader) Wait() error {
 	}
 	mfl.loadWg.Wait()
 	return mfl.loadErr
+}
+
+// Abort releases the source of a failed restore, including when the loader
+// is still waiting for the caller to register private MemoryFiles.
+func (mfl *AsyncMFLoader) Abort() {
+	mfl.stopOnce.Do(func() { close(mfl.stop) })
+	mfl.metadataWg.Wait()
+	if apfl := mfl.pageLoader.Load(); apfl != nil {
+		apfl.Abort()
+	}
+	mfl.loadWg.Wait()
 }
 
 // PrefetchAll requests all remaining pages without waiting for metadata or I/O.

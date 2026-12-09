@@ -485,8 +485,8 @@ type Config struct {
 	// Zero preserves the historical defaults of 12 reads and 4 MiB per read.
 	RestoreIOParallelism int    `flag:"restore-io-parallelism"`
 	RestoreIOReadSize    uint64 `flag:"restore-io-read-size"`
-	// RestoreMapUnit bounds asynchronous restore overmapping. Zero preserves
-	// the historical 32 MiB granularity.
+	// RestoreMapUnit bounds asynchronous restore overmapping. Zero selects
+	// one page in demand mode and 32 MiB during prefetch.
 	RestoreMapUnit uint64 `flag:"restore-map-unit"`
 
 	// GVisorMarkerFile enables the /proc/gvisor/kernel_is_gvisor marker file.
@@ -609,6 +609,9 @@ func (c *Config) Validate() error {
 	}
 	if size := c.RestoreIOReadSize; size != 0 && (size < 4096 || size > 64<<20 || size%4096 != 0) {
 		return fmt.Errorf("restore-io-read-size must be zero or a page-aligned size between 4096 and 67108864 bytes")
+	}
+	if c.FilestoreLazyRestore == RestoreLazy && (c.Platform != "systrap" || c.FilestoreAdoptDir == "") {
+		return fmt.Errorf("lazy filestore adoption requires systrap and --filestore-adopt-dir")
 	}
 	if c.MemoryDirtyTracking != "" && c.MemoryDirtyTracking != "off" && c.MemoryDirtyTracking != "write-protect" {
 		return fmt.Errorf("unknown memory-dirty-tracking mode %q", c.MemoryDirtyTracking)

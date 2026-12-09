@@ -58,7 +58,7 @@ type Restore struct {
 	// uncompressed for background to work; if the checkpoint is compressed,
 	// background has no effect.
 	background bool
-	files sandbox.RestoreFiles
+	files      sandbox.RestoreFiles
 }
 
 // Name implements subcommands.Command.Name.

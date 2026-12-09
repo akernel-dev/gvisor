@@ -569,12 +569,12 @@ func (s *Sandbox) StartSubcontainer(spec *specs.Spec, conf *config.Config, cid s
 // RestoreFiles identifies the immutable published artifacts used by a local
 // restore. Pack paths are ordered by the pack numbers in their index.
 type RestoreFiles struct {
-	MemoryGeneration string
-	PagesIndex string
-	PagesPacks []string
+	MemoryGeneration  string
+	PagesIndex        string
+	PagesPacks        []string
 	FilestoreBaseline string
-	FilestoreIndex string
-	FilestorePacks []string
+	FilestoreIndex    string
+	FilestorePacks    []string
 }
 
 // Restore sends the restore call for a container in the sandbox.
@@ -595,9 +595,9 @@ func (s *Sandbox) RestoreWithFiles(conf *config.Config, spec *specs.Spec, cid st
 	}
 
 	opt := boot.RestoreOpts{
-		Background:     background,
+		Background:       background,
 		MemoryGeneration: files.MemoryGeneration,
-		SplitFSRestore: s.FSRestore,
+		SplitFSRestore:   s.FSRestore,
 	}
 	defer func() {
 		for _, f := range opt.FilePayload.Files {

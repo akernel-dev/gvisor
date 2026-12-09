@@ -1601,6 +1601,8 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 
 // AsyncPagesFileLoad holds async page loading state for a single pages file.
 type AsyncPagesFileLoad struct {
+	abort atomicbitops.Bool
+
 	mu apflMutex
 
 	// If errVal is not nil, it is an error that has terminated asynchronous
@@ -1871,6 +1873,13 @@ func StartAsyncPagesFileLoadWithOptions(ar stateio.AsyncReader, doneCallback fun
 // calls have no effect.
 func (apfl *AsyncPagesFileLoad) MemoryFilesDone() {
 	apfl.lfStatus.Notify(aplLFDone)
+}
+
+// Abort stops this loader after in-flight I/O completes. The caller must have
+// finished registering MemoryFiles. Waiters for missing pages receive EIO.
+func (apfl *AsyncPagesFileLoad) Abort() {
+	apfl.abort.Store(true)
+	apfl.lfStatus.Notify(aplLFPending)
 }
 
 // PrefetchAll enables loading all remaining pages, including MemoryFiles whose
@@ -2225,13 +2234,18 @@ func (apfl *AsyncPagesFileLoad) main() {
 
 	memoryFilesDone := false
 	for {
+		abort := apfl.abort.Load()
+		if abort && apfl.qavail == maxParallel {
+			apfl.errVal.Store(linuxerr.EIO)
+			return
+		}
 		// Enqueue as many reads as possible.
 		if !apfl.canEnqueue() {
 			panic("main loop invariant failed")
 		}
 		// Prioritize reading pages with waiters.
 		apfl.mu.Lock()
-		for apfl.canEnqueue() && !apfl.priority.Empty() {
+		for !abort && apfl.canEnqueue() && !apfl.priority.Empty() {
 			fr := apfl.priority.PopFront()
 			// All pages in apfl.priority have non-zero waiters and were split
 			// around fr by fr.amfl.awaitLoad(), and fr.amfl.unloaded never
@@ -2274,7 +2288,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 		}
 		apfl.mu.Unlock()
 		// Fill remaining queue with reads for pages with no waiters.
-		if apfl.prefetch.Load() && apfl.canEnqueue() {
+		if !abort && apfl.prefetch.Load() && apfl.canEnqueue() {
 			apfl.amflsMu.Lock()
 			// Unawaited loads from earlier MemoryFiles are prioritized over
 			// unawaited loads from later MemoryFiles. Callers of

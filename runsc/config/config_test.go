@@ -1243,7 +1243,7 @@ func TestFilestoreRestoreModes(t *testing.T) {
 	} {
 		fs := flag.NewFlagSet("test", flag.ContinueOnError)
 		RegisterFlags(fs)
-		if err := fs.Parse(tc.args); err != nil {
+		if err := fs.Parse(append([]string{"--platform=systrap", "--filestore-adopt-dir=/baseline"}, tc.args...)); err != nil {
 			t.Fatal(err)
 		}
 		cfg, err := NewFromFlags(fs)

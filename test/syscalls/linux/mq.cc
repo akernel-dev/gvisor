@@ -327,6 +327,44 @@ TEST(MqTest, Mount) {
   ASSERT_NO_ERRNO(Mount("none", dir.path(), "mqueue", 0, "", 0));
 }
 
+TEST(MqTest, MountedRootAttributesAndPermissions) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_CHOWN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  SKIP_IF(geteuid() != 0);
+
+  ScopedThread([] {
+    ASSERT_THAT(unshare(CLONE_NEWIPC), SyscallSucceeds());
+    auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+    auto mnt =
+        ASSERT_NO_ERRNO_AND_VALUE(Mount("none", dir.path(), "mqueue", 0, "", 0));
+    const uid_t scratch_uid = absl::GetFlag(FLAGS_scratch_uid);
+    ASSERT_THAT(chown(dir.path().c_str(), scratch_uid, 0), SyscallSucceeds());
+    EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Stat(dir.path())).st_uid, scratch_uid);
+    ASSERT_THAT(chown(dir.path().c_str(), 0, 0), SyscallSucceeds());
+    const FileDescriptor root_fd =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(dir.path(), O_RDONLY | O_DIRECTORY));
+
+    PosixQueue queue = ASSERT_NO_ERRNO_AND_VALUE(
+        MqOpen(O_RDWR | O_CREAT | O_EXCL, 0666, nullptr));
+    const std::string new_name = "/" + NextTempBasename();
+    ASSERT_THAT(chmod(dir.path().c_str(), 0700), SyscallSucceeds());
+    EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Stat(dir.path())).st_mode & 07777, 0700);
+    ScopedThread([&] {
+      AutoCapability fowner(CAP_FOWNER, false);
+      AutoCapability dacOverride(CAP_DAC_OVERRIDE, false);
+      AutoCapability dacReadSearch(CAP_DAC_READ_SEARCH, false);
+      ASSERT_THAT(syscall(SYS_setresuid, -1, scratch_uid, -1), SyscallSucceeds());
+      EXPECT_THAT(fchmod(root_fd.get(), 01777), SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(MqOpen(queue.name(), O_RDONLY), PosixErrorIs(EACCES));
+      EXPECT_THAT(MqOpen(new_name, O_RDONLY | O_CREAT, 0600, nullptr),
+                  PosixErrorIs(EACCES));
+    });
+    ASSERT_THAT(chmod(dir.path().c_str(), 01777), SyscallSucceeds());
+    EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Stat(dir.path())).st_mode & 07777, 01777);
+  });
+}
+
 // Test mounting the mqueue filesystem to several places.
 TEST(MqTest, MountSeveral) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));

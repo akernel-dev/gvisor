@@ -44,6 +44,9 @@ const (
 
 // SaveOpts contains save-related options.
 type SaveOpts struct {
+	MemoryDelta                    io.WriteCloser
+	MemoryGeneration, MemoryParent string
+	SkipColdPages                  bool
 	// Destination is the save target.
 	Destination io.Writer
 
@@ -111,6 +114,10 @@ type SaveOpts struct {
 // Close releases resources owned by opts.
 func (opts *SaveOpts) Close() error {
 	var err error
+	if opts.MemoryDelta != nil {
+		err = opts.MemoryDelta.Close()
+		opts.MemoryDelta = nil
+	}
 	if c, ok := opts.Destination.(io.Closer); ok {
 		err = errors.Join(err, c.Close())
 		opts.Destination = nil
@@ -148,11 +155,12 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 	}
 
 	log.Infof("Sandbox save started, pausing all tasks.")
+	pauseStart := time.Now()
 	k.Pause()
 	k.ReceiveTaskStates()
 	defer func() {
 		k.Unpause()
-		log.Infof("Tasks resumed after save.")
+		log.Infof("Tasks resumed after save. pause=%s generation=%q", time.Since(pauseStart), opts.MemoryGeneration)
 	}()
 
 	w.Stop()
@@ -190,12 +198,14 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		opts.Destination = nil
 		// Save the kernel.
 		err = k.SaveTo(ctx, wc, opts.PagesMetadata, opts.PagesFile, &kernel.SaveOpts{
+			MemoryDelta: opts.MemoryDelta, MemoryGeneration: opts.MemoryGeneration, MemoryParent: opts.MemoryParent, SkipColdPages: opts.SkipColdPages,
 			AppMFExcludeCommittedZeroPages: opts.AppMFExcludeCommittedZeroPages,
 			PrivateMFExternalContent:       opts.PrivateMFExternalContent,
 			FilestoreSnapshots:             opts.FilestoreSnapshots,
 			FilestoreSidecar:               opts.FilestoreSidecar,
 			Resume:                         opts.Resume,
 		}, opts.FSSaveOpts) // transfers ownership of wc, opts.PagesMetadata, opts.PagesFile, opts.FSSaveOpts
+		opts.MemoryDelta = nil
 		opts.PagesMetadata = nil
 		opts.PagesFile = nil
 		opts.FSSaveOpts = nil

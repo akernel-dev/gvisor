@@ -69,7 +69,7 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 	mm.activeMu.DowngradeLock()
 
 	// Map the faulted page into the active AddressSpace.
-	err = mm.mapASLocked(ctx, pseg, ar, memmap.PlatformEffectDefault)
+	err = mm.mapASForAccessLocked(ctx, pseg, ar, memmap.PlatformEffectDefault, at)
 	mm.activeMu.RUnlock()
 	return err
 }

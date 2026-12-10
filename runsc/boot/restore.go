@@ -285,6 +285,29 @@ type restorer struct {
 
 	// rootFsOutputTar is the file to write the rootfs upper layer tar archive to.
 	rootFsOutputTar *os.File
+
+	// Optional deferred filestore baseline FDs donated at Restore time (M3 CAS
+	// extent packs or M5 pre-warmed sandbox deferred baseline binding).
+	filestoreCASIndex     *os.File
+	filestoreCASPacks     []*os.File
+	filestoreBaselineFile *os.File
+}
+
+func (r *restorer) closeFilestoreBaselines() {
+	if r.filestoreCASIndex != nil {
+		_ = r.filestoreCASIndex.Close()
+		r.filestoreCASIndex = nil
+	}
+	for _, pf := range r.filestoreCASPacks {
+		if pf != nil {
+			_ = pf.Close()
+		}
+	}
+	r.filestoreCASPacks = nil
+	if r.filestoreBaselineFile != nil {
+		_ = r.filestoreBaselineFile.Close()
+		r.filestoreBaselineFile = nil
+	}
 }
 
 // restoreSubcontainer restores a subcontainer.
@@ -468,10 +491,23 @@ func (r *restorer) restore(l *Loader) error {
 	})
 	defer cleanMnts.Clean()
 
-	for _, cont := range r.containers {
+	for i, cont := range r.containers {
 		// TODO(b/298078576): Need to process hints here probably
 		mntr := l.newContainerMounter(cont)
-		if err = mntr.configureRestore(&restoreMnts); err != nil {
+		var (
+			deferredBase *os.File
+			casIdx       *os.File
+			casPacks     []*os.File
+		)
+		if i == 0 {
+			deferredBase = r.filestoreBaselineFile
+			casIdx = r.filestoreCASIndex
+			casPacks = r.filestoreCASPacks
+			r.filestoreBaselineFile = nil
+			r.filestoreCASIndex = nil
+			r.filestoreCASPacks = nil
+		}
+		if err = mntr.configureRestore(&restoreMnts, deferredBase, casIdx, casPacks); err != nil {
 			return fmt.Errorf("configuring filesystem restore: %v", err)
 		}
 
@@ -546,6 +582,15 @@ func (r *restorer) restore(l *Loader) error {
 				return err
 			}
 			r.timer.Reached("MFs loaded")
+		}
+	}
+
+	for _, mf := range restoreMnts.mfmap {
+		if mf.UsesLazyFilestore() {
+			if err := l.k.ResetFilestoreMappings(); err != nil {
+				return fmt.Errorf("reset filestore mappings: %w", err)
+			}
+			break
 		}
 	}
 

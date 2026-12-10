@@ -15,6 +15,8 @@
 package sandbox
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -23,8 +25,52 @@ import (
 	"strings"
 	"testing"
 
+	"gvisor.dev/gvisor/runsc/boot"
 	"gvisor.dev/gvisor/runsc/cgroup"
+	"gvisor.dev/gvisor/runsc/config"
 )
+
+func TestSandboxProcessEnvStartupCPUHint(t *testing.T) {
+	t.Setenv("GOMAXPROCS", "99")
+	t.Setenv("RUNSC_HOST_SENTINEL", "must-not-reach-sentry")
+	for _, unsafe := range []bool{false, true} {
+		for _, cpus := range []int{0, 2, 112} {
+			t.Run(fmt.Sprintf("unsafe=%t/cpus=%d", unsafe, cpus), func(t *testing.T) {
+				conf := &config.Config{TestOnlyAllowRunAsCurrentUserWithoutChroot: unsafe}
+				env := sandboxProcessEnv(conf, sandboxProcessEnvOptions{startupCPUs: cpus, sentryUsesCgo: true})
+				values := make(map[string]string)
+				for _, entry := range env {
+					key, value, ok := strings.Cut(entry, "=")
+					if ok {
+						if _, exists := values[key]; exists {
+							t.Fatalf("duplicate environment key %q", key)
+						}
+						values[key] = value
+					}
+				}
+				if unsafe {
+					if values["GOMAXPROCS"] != "99" || values["RUNSC_HOST_SENTINEL"] != "must-not-reach-sentry" {
+						t.Fatal("unsafe test environment changed its scheduler setting or sentinel")
+					}
+				} else {
+					if _, leaked := values["RUNSC_HOST_SENTINEL"]; leaked {
+						t.Fatal("host environment leaked into Sentry")
+					}
+					want := ""
+					if cpus > 0 {
+						want = fmt.Sprint(cpus)
+					}
+					if values["GOMAXPROCS"] != want {
+						t.Fatalf("startup GOMAXPROCS = %q, want %q", values["GOMAXPROCS"], want)
+					}
+				}
+				if values["GLIBC_TUNABLES"] != "glibc.pthread.rseq=0" {
+					t.Fatal("lost cgo rseq protection")
+				}
+			})
+		}
+	}
+}
 
 func TestGetGCSURIFromImagePath(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -178,5 +224,72 @@ func TestCalculateCPUNum(t *testing.T) {
 				t.Errorf("calculateCPUNum() got cpuPeriod = %d, want %d", gotPeriod, tc.cpuPeriod)
 			}
 		})
+	}
+}
+
+func TestExtentImageManifest(t *testing.T) {
+	for _, external := range []bool{false, true} {
+		t.Run(fmt.Sprintf("externalPages=%t", external), func(t *testing.T) {
+			image, snapshot := t.TempDir(), t.TempDir()
+			names := []string{"checkpoint.img"}
+			if external {
+				names = append(names, "pages_meta.img", "pages.img")
+			}
+			for _, name := range names {
+				if err := os.WriteFile(filepath.Join(image, name), []byte(name), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := writeExtentImageManifest(snapshot, image, "capture-1", external, false); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(filepath.Join(snapshot, "capture.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var manifest struct {
+				ID      string            `json:"snapshot_id"`
+				Digests map[string]string `json:"images"`
+			}
+			if err := json.Unmarshal(data, &manifest); err != nil {
+				t.Fatal(err)
+			}
+			if manifest.ID != "capture-1" || len(manifest.Digests) != len(names) {
+				t.Fatalf("unexpected manifest: %s", data)
+			}
+			for _, name := range names {
+				if got, want := manifest.Digests[name], fmt.Sprintf("%x", sha256.Sum256([]byte(name))); got != want {
+					t.Errorf("%s digest %q, want %q", name, got, want)
+				}
+			}
+			if err := writeExtentImageManifest(snapshot, image, "capture-2", external, false); !errors.Is(err, os.ErrExist) {
+				t.Errorf("overwrite capture: %v", err)
+			}
+		})
+	}
+}
+
+func TestRestoreFilesDescriptorOrder(t *testing.T) {
+	d := t.TempDir()
+	paths := []string{"checkpoint.img", "pages_meta.img", "index", "p1", "p0", "fs-index", "f1", "f0"}
+	for i := range paths {
+		paths[i] = filepath.Join(d, paths[i])
+		if err := os.WriteFile(paths[i], nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := RestoreFiles{PagesIndex: paths[2], PagesPacks: paths[3:5], FilestoreIndex: paths[5], FilestorePacks: paths[6:]}
+	var opt boot.RestoreOpts
+	defer opt.Close()
+	if err := (&Sandbox{}).setRestoreOptsForLocalCheckpointFiles(&config.Config{}, d, true, files, &opt); err != nil {
+		t.Fatal(err)
+	}
+	if !opt.HavePagesFile || !opt.IndexedPages || !opt.FilestoreCAS || opt.PagesPackCount != 2 || opt.FilestoreCASPackCount != 2 || len(opt.Files) != len(paths) {
+		t.Fatalf("incorrect restore layout: %+v", opt)
+	}
+	for i, f := range opt.Files {
+		if f.Name() != paths[i] {
+			t.Errorf("FD %d = %s, want %s", i, f.Name(), paths[i])
+		}
 	}
 }

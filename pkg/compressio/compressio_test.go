@@ -465,3 +465,16 @@ func BenchmarkLargeIO(b *testing.B) {
 		}
 	}
 }
+
+func TestSimpleWriterClosesDestinationOnFlushError(t *testing.T) {
+	for _, key := range [][]byte{nil, []byte("key")} {
+		out := &failingWriteCloser{writes: 1, err: errors.New("write failed"), closeErr: errors.New("close failed")}
+		w := NewSimpleWriter(out, key, 4096)
+		if _, err := w.Write([]byte("buffered")); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != out.err || out.closes != 1 {
+			t.Fatalf("Close = %v, destination closed %d times", err, out.closes)
+		}
+	}
+}

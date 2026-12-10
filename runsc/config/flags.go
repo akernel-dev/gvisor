@@ -124,6 +124,10 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	flagSet.Var(HostSettingsCheck.Ptr(), "host-settings", "how to handle non-optimal host kernel settings: check (default, advisory-only), ignore (do not check), adjust (best-effort auto-adjustment), or enforce (auto-adjustment must succeed).")
 	flagSet.Var(SidecarReleaseIfReleaseBuild.Ptr(), "sidecar-release-enforcement-policy", "when spawned sidecar binaries must match runsc's release: NEVER, ALWAYS, or IF_RELEASE_BUILD. May be overridden by setting GVISOR_ENFORCE_RELEASE=SKIP as env var.")
 	flagSet.Var(RestoreSpecValidationEnforce.Ptr(), "restore-spec-validation", "how to handle spec validation during restore.")
+	flagSet.String("restore-page-prefetch", "all", "background restore page loading: all or none (demand-only); synchronous restore and explicit wait -restore load all pages.")
+	flagSet.Int("restore-io-parallelism", 12, "maximum simultaneous local checkpoint pages-file reads.")
+	flagSet.Uint64("restore-io-read-size", 4<<20, "maximum bytes per local checkpoint pages-file read, page-aligned.")
+	flagSet.Uint64("restore-map-unit", 0, "platform mapping granularity while restore pages remain unloaded, power of two; zero selects one page for demand loading and 32 MiB for prefetch.")
 	flagSet.Bool("systrap-disable-syscall-patching", false, "disables syscall patching when using the Systrap platform. May be necessary to use in case the workload uses the GS register, or uses ptrace within gVisor. Has significant performance implications and is only recommended when the sandbox is known to run otherwise-incompatible workloads. Only relevant for x86.")
 	flagSet.Bool("systrap-disable-fast-path", false, "unconditionally disables the Systrap fast path.")
 	flagSet.Bool("allow-suid", false, "allows ID elevation when executing binaries with the SUID/SGID bits set. The OCI --no-new-privileges flag continues to prevent ID elevation even when this flag is true.")
@@ -133,6 +137,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	flagSet.String("shared-root", "", "directory for storage of state shared across sandboxes on the system. Defaults to the value of --root. Point this at a shared system-wide directory if --root is not reused across sandboxes. Access to --shared-root allows identification of running sandboxes, but not control over them.")
 
 	// Flags that control sandbox runtime behavior: MM related.
+	flagSet.String("memory-dirty-tracking", "off", "enable experimental Systrap application memory dirty tracking")
 	flagSet.Bool("app-huge-pages", true, "enable use of huge pages for application memory; requires /sys/kernel/mm/transparent_hugepage/shmem_enabled = advise")
 
 	// Flags that control sandbox runtime behavior: FS related.
@@ -147,6 +152,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 		"    'size' optional parameter overrides default overlay upper layer size\n")
 	flagSet.Var(hostUDSPtr(HostUDSNone), flagHostUDS, "controls permission to access host Unix-domain sockets. Values: none|open|create|all, default: none")
 	flagSet.String(flagFilestoreAdoptDir, "", "directory containing host filestore files to adopt as the sandbox's writable-layer backing files, instead of creating new anonymous ones. Files are named 'filestore-<n>' in mount order (root first). Requires restoring a state checkpoint saved with --skip-filestore-pages (experimental)")
+	flagSet.Var(new(FilestoreRestoreMode), "filestore-lazy-restore", "root filestore adoption mode: default, standard, or lazy (immutable adopted base and local writable overlay2 backing; experimental)")
 	flagSet.Bool(flagFilestoreCloneOnAdopt, true, "when adopting filestore artifacts (--filestore-adopt-dir), reflink-clone (FICLONE) a private copy of each artifact instead of consuming the artifact itself, keeping it a reusable read-only template. Requires a reflink-capable filesystem (e.g. XFS); false performs a consuming restore that mutates the artifacts in place (experimental)")
 	flagSet.Bool("filestore-parent-mountns", false, "create anonymous filestores in the runsc launcher's mount namespace for same-mount FICLONE checkpoints on older kernels. The backing mount remains pinned until the sandbox exits; drain before unmounting it (experimental)")
 	flagSet.Var(hostFifoPtr(HostFifoNone), "host-fifo", "controls permission to access host FIFOs (or named pipes). Values: none|open, default: none")

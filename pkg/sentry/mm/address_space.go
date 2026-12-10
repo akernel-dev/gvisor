@@ -55,6 +55,12 @@ func (mm *MemoryManager) UserModifiedGS(ctx context.Context) error {
 //
 // +checklocksread:mm.activeMu
 func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar hostarch.AddrRange, platformEffect memmap.MMapPlatformEffect) error {
+	return mm.mapASForAccessLocked(ctx, pseg, ar, platformEffect, hostarch.NoAccess)
+}
+
+// mapASForAccessLocked distinguishes faults from speculative population.
+// +checklocksread:mm.activeMu
+func (mm *MemoryManager) mapASForAccessLocked(ctx context.Context, pseg pmaIterator, ar hostarch.AddrRange, platformEffect memmap.MMapPlatformEffect, access hostarch.AccessType) error {
 	if platformEffect == memmap.PlatformEffectCommit && ar.Length() > (1<<30) {
 		// FIXME(b/445932215, b/445939339): Don't precommit very large ranges
 		// via platform.AddressSpace.MapFile() for now, since holding locks
@@ -81,12 +87,16 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
 	} else if mapUnit := mm.p.MapUnit(); mapUnit != 0 {
 		// Limit the range we map to ar, aligned to mapUnit.
 		setMapUnit(mapUnit)
-	} else if mf, ok := pseg.ValuePtr().file.(*pgalloc.MemoryFile); ok && mf.IsAsyncLoading() {
-		// Impose an arbitrary mapUnit in order to avoid calling
-		// platform.AddressSpace.MapFile() => mf.DataFD() or mf.MapInternal()
-		// with unnecessarily large ranges, resulting in unnecessarily long
-		// waits.
-		setMapUnit(32 << 20)
+	} else if mf, ok := pseg.ValuePtr().file.(*pgalloc.MemoryFile); ok && mf.UsesLazyFilestore() {
+		// Leave unrequested pages unmapped so their first access can fault
+		// back to the Sentry instead of exposing empty local backing.
+		mapAR = ar
+	} else if mf, ok := pseg.ValuePtr().file.(*pgalloc.MemoryFile); ok {
+		if mapUnit := mf.AsyncLoadMapUnit(); mapUnit != 0 {
+			// Bound platform overmapping while loading. MapFile calls
+			// mf.DataFD or mf.MapInternal, which awaits the entire range.
+			setMapUnit(mapUnit)
+		}
 	}
 	if checkInvariants {
 		if !mapAR.IsSupersetOf(ar) {
@@ -103,6 +113,16 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
 		perms := pma.effectivePerms
 		if pma.needCOW {
 			perms.Write = false
+		}
+		if perms.Write && pma.file == mm.mf && mm.mf.DirtyWriteProtectionActive() {
+			// An effective writable permission is not evidence of a write. A
+			// read fault must leave the page protected, even after mprotect or
+			// eager population. Never grant write to neighbouring clean pages.
+			perms.Write = access.Write
+			if perms.Write {
+				pmaMapAR = pmaAR.Intersect(ar)
+				mm.mf.MarkDirty(pseg.fileRangeOf(pmaMapAR))
+			}
 		}
 		if perms.Any() { // MapFile precondition
 			// If the length of the mapping exceeds singleMapThreshold, call

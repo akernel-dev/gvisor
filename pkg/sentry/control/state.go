@@ -71,6 +71,7 @@ type State struct {
 // FilestoreSnapshotTarget identifies one filestore snapshot destination for
 // the Save RPC's FilePayload.
 type FilestoreSnapshotTarget struct {
+	SnapshotID string                `json:"snapshot_id,omitempty"`
 	ResourceID checkpoint.ResourceID `json:"resource_id"`
 	// Name is the artifact file name the destination will get in the
 	// snapshot directory (e.g. "filestore-0"); it is recorded in the
@@ -81,6 +82,8 @@ type FilestoreSnapshotTarget struct {
 
 // SaveOpts contains options for the Save RPC call.
 type SaveOpts struct {
+	MemoryGeneration, MemoryParent string
+	SkipColdPages                  bool
 	// Key is used to enable state integrity check.
 	Key []byte `json:"key"`
 
@@ -212,6 +215,9 @@ func setSaveOptsForLocalCheckpointFiles(o *SaveOpts, saveOpts *state.SaveOpts) e
 	if haveFilestoreSidecar {
 		wantFiles++ // sidecar
 	}
+	if o.MemoryGeneration != "" {
+		wantFiles++
+	}
 	if gotFiles := len(o.Files); gotFiles != wantFiles {
 		return fmt.Errorf("got %d files, wanted %d", gotFiles, wantFiles)
 	}
@@ -219,6 +225,19 @@ func setSaveOptsForLocalCheckpointFiles(o *SaveOpts, saveOpts *state.SaveOpts) e
 		return fmt.Errorf("invalid filestore sidecar FD index %d", o.FilestoreSidecarFDIndex)
 	}
 
+	if o.MemoryGeneration != "" {
+		if !o.HavePagesFile || o.MemoryGeneration == o.MemoryParent {
+			return fmt.Errorf("invalid memory delta request")
+		}
+		fd, err := o.ReleaseFD(wantFiles - 1)
+		if err != nil {
+			return err
+		}
+		saveOpts.MemoryDelta = fd.ReleaseToFile("memory-delta")
+		saveOpts.MemoryGeneration = o.MemoryGeneration
+		saveOpts.MemoryParent = o.MemoryParent
+		saveOpts.SkipColdPages = o.SkipColdPages
+	}
 	// Save to the first provided stream.
 	stateFile, err := o.ReleaseFD(0)
 	if err != nil {
@@ -277,9 +296,10 @@ func setSaveOptsForLocalCheckpointFiles(o *SaveOpts, saveOpts *state.SaveOpts) e
 			return err
 		}
 		saveOpts.FilestoreSnapshots = append(saveOpts.FilestoreSnapshots, checkpoint.FilestoreSnapshot{
-			ID:   t.ResourceID,
-			Name: t.Name,
-			Dest: dest.ReleaseToFile("filestore snapshot dest"),
+			SnapshotID: t.SnapshotID,
+			ID:         t.ResourceID,
+			Name:       t.Name,
+			Dest:       dest.ReleaseToFile("filestore snapshot dest"),
 		})
 	}
 	if haveFilestoreSidecar {

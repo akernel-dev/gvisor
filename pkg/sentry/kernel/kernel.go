@@ -35,6 +35,7 @@
 package kernel
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -786,6 +787,9 @@ func savePrivateMFs(ctx context.Context, w io.Writer, mfsToSave map[checkpoint.R
 
 // SaveOpts contains options for Kernel.SaveTo().
 type SaveOpts struct {
+	MemoryDelta                    io.WriteCloser
+	MemoryGeneration, MemoryParent string
+	SkipColdPages                  bool
 	// AppMFExcludeCommittedZeroPages is the value of
 	// pgalloc.SaveOpts.ExcludeCommittedZeroPages for the application
 	// MemoryFile. It is expected to reflect application memory usage
@@ -817,7 +821,7 @@ type SaveOpts struct {
 }
 
 // SaveTo saves the state of k to stateFile. It takes ownership of stateFile,
-// pagesMetadata, pagesFile, and fsOpts, even if it returns a non-nil error.
+// pagesMetadata, pagesFile, opts.MemoryDelta and fsOpts, even on error.
 //
 // Preconditions: The kernel must be paused throughout the call to SaveTo.
 //
@@ -825,6 +829,11 @@ type SaveOpts struct {
 // +checklocksexclude:k.runningTasksMu
 // +checklocksexclude:k.tasks.mu
 func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, opts *SaveOpts, fsOpts *FSSaveOpts) error {
+	defer func() {
+		if opts.MemoryDelta != nil {
+			opts.MemoryDelta.Close()
+		}
+	}()
 	stateFileCleanup := cleanup.Make(func() { stateFile.Close() })
 	defer stateFileCleanup.Clean()
 
@@ -912,6 +921,10 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 		mfsToSaveActual = filterMFsToSave(mfsToSave, matchCtx)
 	}
 
+	var delta *pgalloc.MemoryDelta
+	if opts.MemoryDelta != nil {
+		delta = &pgalloc.MemoryDelta{Generation: opts.MemoryGeneration, Parent: opts.MemoryParent}
+	}
 	parallelMFSave := pagesMetadata != nil
 	var (
 		mfSaveWg  sync.WaitGroup
@@ -922,7 +935,7 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 		mfSaveWg.Add(1)
 		go func() {
 			defer mfSaveWg.Done()
-			mfSaveErr = k.saveMemoryFiles(ctx, nil, pagesMetadata, pagesFile, mfsToSaveActual, opts) // transfers ownership
+			mfSaveErr = k.saveMemoryFiles(ctx, nil, pagesMetadata, pagesFile, mfsToSaveActual, opts, delta) // transfers ownership
 		}()
 		pagesCleanup.Release()
 		// Defer a Wait() so we wait for k.saveMemoryFiles() to complete even if we
@@ -1005,7 +1018,7 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 			return mfSaveErr
 		}
 	} else {
-		mfSaveErr = k.saveMemoryFiles(ctx, stateFile, nil, nil, mfsToSaveActual, opts)
+		mfSaveErr = k.saveMemoryFiles(ctx, stateFile, nil, nil, mfsToSaveActual, opts, delta)
 		if mfSaveErr != nil {
 			return mfSaveErr
 		}
@@ -1018,6 +1031,21 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 		}
 	}
 
+	// Publish the next epoch only after all independent writers succeeded.
+	if delta != nil {
+		if err := json.NewEncoder(opts.MemoryDelta).Encode(delta); err != nil {
+			return err
+		}
+		err := opts.MemoryDelta.Close()
+		opts.MemoryDelta = nil
+		if err != nil {
+			return fmt.Errorf("closing memory delta failed: %w", err)
+		}
+		if err := k.visitMemoryManagers((*mm.MemoryManager).WriteProtectForDirtyTracking); err != nil {
+			return err
+		}
+		k.mf.CommitMemoryDelta(delta)
+	}
 	log.Infof("Overall save took [%s].", time.Since(saveStart))
 	return nil
 }
@@ -1033,7 +1061,7 @@ func (k *Kernel) BeforeResume(ctx context.Context) {
 // pagesFile must be non-nil, saveMemoryFiles takes ownership of both
 // pagesMetadata and pagesFile (even if it returns a non-nil error), and
 // MemoryFile state will be saved to pagesMetadata and pagesFile.
-func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, mfsToSave map[checkpoint.ResourceID]*pgalloc.MemoryFile, opts *SaveOpts) error {
+func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, mfsToSave map[checkpoint.ResourceID]*pgalloc.MemoryFile, opts *SaveOpts, delta *pgalloc.MemoryDelta) error {
 	memoryStart := time.Now()
 
 	pmw := w
@@ -1069,11 +1097,16 @@ func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata
 		mfOpts.PagesFile = apfs
 	}
 
+	mfOpts.MemoryDelta = delta
+	mfOpts.SkipColdPages = opts.SkipColdPages
 	if err := k.mf.SaveTo(ctx, pmw, &mfOpts); err != nil {
 		return err
 	}
 	// AppMFExcludeCommittedZeroPages is expected to reflect application memory
 	// usage behavior, but not necessarily usage of private MemoryFiles.
+	mfOpts.MemoryDelta = nil
+	mfOpts.SkipColdPages = false
+	mfOpts.ColdPassthrough = nil
 	mfOpts.ExcludeCommittedZeroPages = false
 	// If PrivateMFExternalContent is set, private MemoryFiles only save
 	// segment metadata; their contents are expected to be captured out-of-band
@@ -1103,22 +1136,34 @@ func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata
 
 // Preconditions: The kernel must be paused.
 func (k *Kernel) invalidateUnsavableMappings(ctx context.Context) error {
-	invalidated := make(map[*mm.MemoryManager]struct{})
+	return k.visitMemoryManagers(func(memMgr *mm.MemoryManager) error { return memMgr.InvalidateUnsavable(ctx) })
+}
+
+// ResetFilestoreMappings drops translations from older checkpoints that
+// serialized writable local-file PMAs. The restored file may now inherit G0.
+// The caller must have loaded private MF metadata and not started the tasks.
+func (k *Kernel) ResetFilestoreMappings() error {
+	return k.visitMemoryManagers((*mm.MemoryManager).ResetFilestoreMappings)
+}
+
+// The caller must keep the kernel paused.
+func (k *Kernel) visitMemoryManagers(visit func(*mm.MemoryManager) error) error {
+	visited := make(map[*mm.MemoryManager]struct{})
 	k.tasks.mu.RLock()
 	defer k.tasks.mu.RUnlock()
 	for t := range k.tasks.Root.tids {
 		// We can skip locking Task.mu here since the kernel is paused.
 		if memMgr := t.image.MemoryManager; memMgr != nil {
-			if _, ok := invalidated[memMgr]; !ok {
-				if err := memMgr.InvalidateUnsavable(ctx); err != nil {
+			if _, ok := visited[memMgr]; !ok {
+				if err := visit(memMgr); err != nil {
 					return err
 				}
-				invalidated[memMgr] = struct{}{}
+				visited[memMgr] = struct{}{}
 			}
 		}
 		// I really wish we just had a sync.Map of all MMs...
 		if r, ok := t.runState.(*runExecveAfterSiblingExitStop); ok {
-			if err := r.image.MemoryManager.InvalidateUnsavable(ctx); err != nil {
+			if err := visit(r.image.MemoryManager); err != nil {
 				return err
 			}
 		}

@@ -18,6 +18,7 @@
 package config
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -108,6 +109,9 @@ type Config struct {
 	// TarTimestampResolution is the resolution of modification times in tar
 	// archives of overlay upper layers and filesystem checkpoints.
 	TarTimestampResolution TarTimestampResolution `flag:"tar-timestamp-resolution"`
+
+	// AutoTmpMount controls how runsc handles /tmp without an explicit mount.
+	AutoTmpMount AutoTmpMount `flag:"auto-tmp-mount"`
 
 	// FilestoreAdoptDir is the directory containing host filestore files to
 	// adopt as the sandbox's writable-layer backing files, instead of creating
@@ -855,6 +859,33 @@ func (c *Config) MetricMetadata() map[string]string {
 		"experiment": "",
 	}
 }
+
+// AutoTmpMount selects the policy for an implicit /tmp mount.
+type AutoTmpMount string
+
+const (
+	// AutoTmpMountOff leaves /tmp unchanged.
+	AutoTmpMountOff AutoTmpMount = "off"
+	// AutoTmpMountTmpfs mounts tmpfs if /tmp is empty or missing.
+	AutoTmpMountTmpfs AutoTmpMount = "tmpfs"
+)
+
+// Set implements flag.Value.
+func (m *AutoTmpMount) Set(v string) error {
+	switch AutoTmpMount(v) {
+	case AutoTmpMountOff, AutoTmpMountTmpfs:
+		*m = AutoTmpMount(v)
+		return nil
+	default:
+		return fmt.Errorf("invalid auto-tmp-mount %q: want off or tmpfs", v)
+	}
+}
+
+// Get implements flag.Getter.
+func (m *AutoTmpMount) Get() any { return *m }
+
+// String implements flag.Value.
+func (m AutoTmpMount) String() string { return string(cmp.Or(m, AutoTmpMountOff)) }
 
 // FileAccessType tells how the filesystem is accessed.
 type FileAccessType int

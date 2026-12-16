@@ -59,6 +59,9 @@ func TestDefault(t *testing.T) {
 	// "--root" is always set to something different than the default. Reset it
 	// to make it easier to test that default values do not generate flags.
 	c.RootDir = ""
+	if c.AutoTmpMount != AutoTmpMountOff {
+		t.Errorf("AutoTmpMount=%q, want off", c.AutoTmpMount)
+	}
 	if c.GoferNetworkNamespace != GoferNetworkNamespaceNull {
 		t.Errorf("GoferNetworkNamespace=%q, want null", c.GoferNetworkNamespace)
 	}
@@ -217,6 +220,7 @@ func TestToFlagsFromFlags(t *testing.T) {
 	RegisterFlags(testFlags)
 	testFlags.Set("root", "some-path")
 	testFlags.Set("debug", "true")
+	testFlags.Set("auto-tmp-mount", "tmpfs")
 	testFlags.Set("profile", "false") // Matches default value.
 	testFlags.Set("num-network-channels", "123")
 	testFlags.Set("network", "none")
@@ -227,8 +231,8 @@ func TestToFlagsFromFlags(t *testing.T) {
 	}
 
 	flags := c.ToFlags()
-	if len(flags) != 6 {
-		t.Errorf("wrong number of flags set, want: 6, got: %d: %s", len(flags), flags)
+	if len(flags) != 7 {
+		t.Errorf("wrong number of flags set, want: 7, got: %d: %s", len(flags), flags)
 	}
 	t.Logf("Flags: %s", flags)
 	fm := map[string]string{}
@@ -238,6 +242,7 @@ func TestToFlagsFromFlags(t *testing.T) {
 	}
 	for name, want := range map[string]string{
 		"--root":                    "some-path",
+		"--auto-tmp-mount":          "tmpfs",
 		"--debug":                   "true",
 		"--profile":                 "false",
 		"--num-network-channels":    "123",
@@ -326,6 +331,11 @@ func TestInvalidFlags(t *testing.T) {
 		value string
 		error string
 	}{
+		{
+			name:  "auto-tmp-mount",
+			value: "invalid",
+			error: "invalid auto-tmp-mount",
+		},
 		{
 			name:  "file-access",
 			value: "invalid",

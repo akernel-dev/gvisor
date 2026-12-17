@@ -918,6 +918,10 @@ func (s *Sandbox) connError(err error) error {
 
 type sandboxProcessEnvOptions struct {
 	sentryUsesCgo bool
+	// startupCPUs is the same CPU hint passed to boot. Applying it before
+	// exec avoids initializing a many-core Go scheduler before Loader.New
+	// applies the sandbox's much smaller scheduler base.
+	startupCPUs int
 }
 
 func sandboxProcessEnv(conf *config.Config, opts sandboxProcessEnvOptions) []string {
@@ -935,6 +939,26 @@ func sandboxProcessEnv(conf *config.Config, opts sandboxProcessEnvOptions) []str
 		}
 	}
 	env = gvisorbinaries.WithEnforceRelease(env)
+	if opts.startupCPUs > 0 && !conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
+		env = append(env, "GOMAXPROCS="+strconv.Itoa(opts.startupCPUs))
+	}
+	var debug []string
+	// TODO(b/151157106): syscall tests time out without asyncpreemptoff.
+	if conf.Platform == "kvm" || conf.Platform == "slimvm" {
+		debug = append(debug, "asyncpreemptoff=1")
+	}
+	if conf.Network == config.NetworkPlugin {
+		debug = append(debug, "cgocheck=0")
+	}
+	if len(debug) != 0 {
+		if conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
+			env = slices.DeleteFunc(env, func(e string) bool { return strings.HasPrefix(e, "GODEBUG=") })
+			if inherited := os.Getenv("GODEBUG"); inherited != "" {
+				debug = append([]string{inherited}, debug...)
+			}
+		}
+		env = append(env, "GODEBUG="+strings.Join(debug, ","))
+	}
 	if opts.sentryUsesCgo {
 		// Platforms that use stub processes are not compatible with
 		// the glibc rseq, because they unmap everything from a process
@@ -1167,16 +1191,6 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args, startSyn
 		return fmt.Errorf("opening device file for platform %q: %v", conf.Platform, err)
 	} else if deviceFile != nil {
 		donations.DonateAndClose("device-fd", deviceFile.ReleaseToFile("device file"))
-	}
-
-	// TODO(b/151157106): syscall tests fail by timeout if asyncpreemptoff
-	// isn't set.
-	if conf.Platform == "kvm" || conf.Platform == "slimvm" {
-		cmd.Env = append(cmd.Env, "GODEBUG=asyncpreemptoff=1")
-	}
-
-	if conf.Network == config.NetworkPlugin {
-		cmd.Env = append(cmd.Env, "GODEBUG=cgocheck=0")
 	}
 
 	// nss is the set of namespaces to join or create before starting the sandbox
@@ -1417,6 +1431,10 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args, startSyn
 			return err
 		}
 		cmd.Args = append(cmd.Args, "--cpu-num", strconv.Itoa(cpuNum))
+		cmd.Env = sandboxProcessEnv(conf, sandboxProcessEnvOptions{
+			sentryUsesCgo: sentryUsesCgo,
+			startupCPUs:   cpuNum,
+		})
 		if cpuQuota > 0 {
 			cmd.Args = append(cmd.Args, "--cpu-quota", strconv.FormatInt(cpuQuota, 10))
 		}

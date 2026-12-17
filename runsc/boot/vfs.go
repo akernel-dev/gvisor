@@ -1292,7 +1292,7 @@ func createPrivateMemoryFile(file *os.File, resourceID checkpoint.ResourceID, ci
 			PagesFileOffset: pagesFileOffset,
 			DoneCallback:    onLoadEnd,
 		}); err != nil {
-			mf.Destroy()
+			mf.DiscardRestore()
 			return nil, false, err
 		}
 	}

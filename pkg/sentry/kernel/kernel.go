@@ -1183,6 +1183,7 @@ func (k *Kernel) LoadFrom(ctx context.Context, r io.Reader, asyncMFLoader *Async
 	if err != nil {
 		return err
 	}
+	pgalloc.AdoptRestoreMemoryFile(ctx, k.mf)
 	log.Infof("Kernel load stats: %s", stats.String())
 	log.Infof("Kernel load took [%s].", time.Since(kernelStart))
 	timeline.Reached("Kernel loaded")
@@ -1295,6 +1296,7 @@ func (k *Kernel) ExtractRootfsUpperLayer(ctx context.Context, r io.Reader, async
 	if err != nil {
 		return err
 	}
+	pgalloc.AdoptRestoreMemoryFile(ctx, k.mf)
 	log.Infof("Kernel load stats: %s", stats.String())
 	log.Infof("Kernel load took [%s].", time.Since(kernelStart))
 

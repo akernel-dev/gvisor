@@ -88,6 +88,7 @@ func (i *inode) afterLoad(ctx context.Context) {
 		panic(fmt.Sprintf("no host FD available for %q, map: %#v", i.restoreKey, fdmap))
 	}
 	log.Debugf("Remapping host FD from %d to %d", i.hostFD, fd)
+	vfs.AdoptRestoreFD(ctx, fd)
 	i.hostFD = fd
 	i.mmapFile.SetFD(fd)
 

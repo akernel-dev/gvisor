@@ -33,7 +33,17 @@ const (
 	// CtxMemoryFileMap is a Context.Value key for mapping
 	// MemoryFileOpts.RestoreID to *MemoryFile. This is used for save/restore.
 	CtxMemoryFileMap
+	// CtxAdoptedMemoryFiles records ownership transfers during synchronous
+	// restore, independently of the shared resource lookup tables.
+	CtxAdoptedMemoryFiles
 )
+
+// AdoptRestoreMemoryFile excludes a transferred resource from restore rollback.
+func AdoptRestoreMemoryFile(ctx context.Context, resource *MemoryFile) {
+	if adopted, ok := ctx.Value(CtxAdoptedMemoryFiles).(map[*MemoryFile]bool); ok {
+		adopted[resource] = true
+	}
+}
 
 // MemoryFileFromContext returns the MemoryFile used by ctx, or nil if no such
 // MemoryFile exists.

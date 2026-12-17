@@ -244,9 +244,8 @@ type Loader struct {
 	// PreSeccompCallback is called right before installing seccomp filters.
 	PreSeccompCallback func()
 
-	// restoreDone is used to wait for restore to complete. Note that this may be
-	// much after the sandbox has started because under some configurations, the
-	// restore is allowed to proceed in the background while the sandbox runs.
+	// restoreDone signals both container startup and completion of any
+	// background restore. Waiters check their own predicate under mu.
 	restoreDone *sync.Cond
 
 	// sandboxID is the ID for the whole sandbox.
@@ -1492,15 +1491,21 @@ func (l *Loader) run() error {
 	l.startupTimer.Reached("kernel started")
 	l.root.procArgs.StartupTimeline.End()
 	l.root.procArgs.StartupTimeline = nil
+	l.markStartedLocked()
+	return nil
+}
+
+// +checklocks:l.mu
+func (l *Loader) markStartedLocked() {
 	switch l.state {
 	case created:
 		l.state = started
 	case restoringUnstarted:
 		l.state = restoringStarted
+		l.restoreDone.Broadcast()
 	default:
 		panic(fmt.Sprintf("state=%s in Loader.run() should be impossible", l.state))
 	}
-	return nil
 }
 
 // createSubcontainer creates a new container inside the sandbox.
@@ -1959,14 +1964,11 @@ func (l *Loader) waitContainer(cid string, waitStatus *uint32) error {
 	}
 
 	l.mu.Lock()
-	state := l.state
-	if state == restoringUnstarted {
-		log.Infof("Waiting for the container to restore, CID: %q", cid)
+	for l.state == restoringUnstarted {
+		log.Infof("Waiting for the container to start, CID: %q", cid)
 		l.restoreDone.Wait()
-		l.mu.Unlock()
-		log.Infof("Restore is completed, trying to wait for container %q again.", cid)
-		return l.waitContainer(cid, waitStatus)
 	}
+	state := l.state
 	tg, err := l.tryThreadGroupFromIDLocked(execID{cid: cid})
 	l.mu.Unlock()
 	if err != nil {
@@ -2015,14 +2017,12 @@ func (l *Loader) waitContainer(cid string, waitStatus *uint32) error {
 func (l *Loader) waitRestore() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.state == restored || l.state == restoreFailed {
-		return l.restoreErr
+	for l.state == restoringUnstarted || l.state == restoringStarted {
+		l.restoreDone.Wait()
 	}
-	if l.state != restoringUnstarted && l.state != restoringStarted {
+	if l.state != restored && l.state != restoreFailed {
 		return fmt.Errorf("sandbox is not being restored, cannot wait for restore: state=%s", l.state)
 	}
-	log.Infof("Waiting for the sandbox to restore")
-	l.restoreDone.Wait()
 	return l.restoreErr
 }
 

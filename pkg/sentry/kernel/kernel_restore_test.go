@@ -18,11 +18,16 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"os"
 	"runtime"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 )
 
@@ -34,6 +39,7 @@ func TestAsyncMFLoaderStartupError(t *testing.T) {
 		pages := stateio.NewIOReader(bytes.NewReader(nil), 1, 1, 1)
 		metadata := io.NopCloser(bytes.NewReader(nil))
 		loader := NewAsyncMFLoader(metadata, pages, nil, nil)
+		loader.PrefetchAll()
 
 		startErr := loader.WaitMainMFStart()
 		if startErr == nil {
@@ -45,7 +51,73 @@ func TestAsyncMFLoaderStartupError(t *testing.T) {
 		if err := loader.Wait(); err != startErr {
 			t.Errorf("Wait() = %v, want %v", err, startErr)
 		}
+		loader.PrefetchAll()
 	})
+}
+
+func TestAbortAfterPrivateKickoff(t *testing.T) {
+	ctx := context.Background()
+	newMF := func() *pgalloc.MemoryFile {
+		f, err := os.CreateTemp(t.TempDir(), "restore")
+		if err != nil {
+			t.Fatal(err)
+		}
+		mf, err := pgalloc.NewMemoryFile(f, pgalloc.MemoryFileOpts{DisableMemoryAccounting: true, DisableIMAWorkAround: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return mf
+	}
+	source := newMF()
+	defer source.Destroy()
+	var metadata, pages bytes.Buffer
+	done := make(chan error, 1)
+	writer, err := pgalloc.StartAsyncPagesFileSave(stateio.NewIOWriter(&pages, hostarch.PageSize, 1, 1), func(err error) { done <- err })
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := pgalloc.SaveOpts{PagesFile: writer}
+	if err := source.SaveTo(ctx, &metadata, &opts); err != nil {
+		t.Fatal(err)
+	}
+	id := checkpoint.ResourceID{ContainerName: "root", Path: "/"}
+	private := newMF()
+	defer private.Destroy()
+	fr, err := private.Allocate(hostarch.PageSize, pgalloc.AllocOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer private.DecRef(fr)
+	if _, err := private.File().WriteAt([]byte{42}, int64(fr.Start)); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePrivateMFs(ctx, &metadata, map[checkpoint.ResourceID]*pgalloc.MemoryFile{id: private}, &opts); err != nil {
+		t.Fatal(err)
+	}
+	writer.MemoryFilesDone()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	main, target := newMF(), newMF()
+	files := []*os.File{main.File(), target.File()}
+	loader := NewAsyncMFLoaderWithOptions(io.NopCloser(&metadata), stateio.NewIOReader(bytes.NewReader(pages.Bytes()), hostarch.PageSize, 1, 1), main, nil, pgalloc.AsyncPagesFileLoadOptions{})
+	loader.KickoffPrivate(ctx, map[checkpoint.ResourceID]*pgalloc.MemoryFile{id: target})
+	if err := loader.WaitMetadata(); err != nil || !target.IsAsyncLoading() {
+		t.Fatalf("private kickoff: %v", err)
+	}
+	var k Kernel
+	k.SetMemoryFile(main)
+	if err := k.LoadFrom(ctx, bytes.NewReader(nil), loader, nil, nil, nil, nil, nil); err == nil {
+		t.Fatal("missing CPUID accepted")
+	}
+	loader.Abort()
+	main.DiscardRestore()
+	target.DiscardRestore()
+	for _, f := range files {
+		if _, err := f.Stat(); err == nil {
+			t.Fatal("orphan file still open after abort")
+		}
+	}
 }
 
 func TestCheckpointRegistrationDuringNotification(t *testing.T) {

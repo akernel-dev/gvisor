@@ -262,7 +262,10 @@ type restorer struct {
 	// It is created as soon as possible, and may be restored to as soon as
 	// the first container is restored, which is earlier than when the sandbox's
 	// kernel object is created.
-	mainMF *pgalloc.MemoryFile
+	mainMF     *pgalloc.MemoryFile
+	mounts     *restoreMounts
+	adoptedMFs map[*pgalloc.MemoryFile]bool
+	adoptedFDs map[int]bool
 
 	// asyncMFLoader is used to load the MemoryFile pages. It handles the
 	// asynchronous loading of the memory pages.
@@ -290,6 +293,59 @@ type restorer struct {
 	filestoreCASIndex     *os.File
 	filestoreCASPacks     []*os.File
 	filestoreBaselineFile *os.File
+}
+
+func closeRestoreFDs(stdios, gofers, stores []*fd.FD, device *fd.FD) {
+	for _, group := range [][]*fd.FD{stdios, gofers, stores, {device}} {
+		for _, f := range group {
+			if f != nil && f.FD() >= 0 {
+				f.Close()
+			}
+		}
+	}
+}
+
+// abort runs after admission stops, without Loader.mu. Loader completion
+// must precede unmapping any read destination.
+func (r *restorer) abort() {
+	if r.asyncMFLoader != nil {
+		r.asyncMFLoader.Abort()
+	}
+	if r.stateFile != nil {
+		r.stateFile.Close()
+		r.stateFile = nil
+	}
+	r.closeFilestoreBaselines()
+	if r.deviceFile != nil && r.deviceFile.FD() >= 0 {
+		r.deviceFile.Close()
+	}
+	if r.mainMF != nil && !r.adoptedMFs[r.mainMF] {
+		r.mainMF.DiscardRestore()
+	}
+	for _, c := range r.containers {
+		closeRestoreFDs(c.stdioFDs, c.goferFDs, c.goferFilestoreFDs, c.devGoferFD)
+		for _, custom := range c.passFDs {
+			// Passed host descriptors are borrowed.
+			if r.mounts != nil {
+				r.adoptedFDs[custom.host.FD()] = true
+			}
+		}
+	}
+	if r.mounts == nil {
+		return
+	}
+	for _, mf := range r.mounts.mfmap {
+		if !r.adoptedMFs[mf] {
+			mf.DiscardRestore()
+			r.adoptedMFs[mf] = true
+		}
+	}
+	for _, raw := range r.mounts.fdmap {
+		if !r.adoptedFDs[raw] {
+			unix.Close(raw)
+			r.adoptedFDs[raw] = true
+		}
+	}
 }
 
 func (r *restorer) closeFilestoreBaselines() {
@@ -403,6 +459,7 @@ func (r *restorer) restore(l *Loader) error {
 	if err != nil {
 		return fmt.Errorf("creating platform: %v", err)
 	}
+	r.deviceFile = nil
 
 	// Start the old watchdog before replacing it with a new one below.
 	l.watchdog.Start()
@@ -467,33 +524,9 @@ func (r *restorer) restore(l *Loader) error {
 		sharedMfs:         make(map[string]bool),
 		fsCheckpointedMfs: make(map[checkpoint.ResourceID]struct{}),
 	}
-	cleanMnts := cleanup.Make(func() {
-		cleanedMFs := make(map[*pgalloc.MemoryFile]struct{})
-		for _, mf := range restoreMnts.mfmap {
-			if _, ok := cleanedMFs[mf]; !ok {
-				cleanedMFs[mf] = struct{}{}
-				if !mf.IsAsyncLoading() {
-					mf.Destroy()
-				}
-			}
-		}
-		borrowedFDs := make(map[int]struct{})
-		for _, cont := range r.containers {
-			for _, customFD := range cont.passFDs {
-				borrowedFDs[customFD.host.FD()] = struct{}{}
-			}
-		}
-		closedFDs := make(map[int]struct{})
-		for _, rawFD := range restoreMnts.fdmap {
-			if _, borrowed := borrowedFDs[rawFD]; !borrowed {
-				if _, closed := closedFDs[rawFD]; !closed {
-					closedFDs[rawFD] = struct{}{}
-					_ = unix.Close(rawFD)
-				}
-			}
-		}
-	})
-	defer cleanMnts.Clean()
+	r.mounts = &restoreMnts
+	r.adoptedMFs = make(map[*pgalloc.MemoryFile]bool)
+	r.adoptedFDs = make(map[int]bool)
 
 	for _, cont := range r.containers {
 		// TODO(b/298078576): Need to process hints here probably
@@ -528,6 +561,8 @@ func (r *restorer) restore(l *Loader) error {
 	log.Debugf("Restore using mounts: %v", &restoreMnts)
 	ctx := l.k.SupervisorContext()
 	ctxValues := map[any]any{
+		vfs.CtxAdoptedFDs:                 r.adoptedFDs,
+		pgalloc.CtxAdoptedMemoryFiles:     r.adoptedMFs,
 		vfs.CtxRestoreFilesystemFDMap:     restoreMnts.fdmap,
 		pgalloc.CtxMemoryFileMap:          restoreMnts.mfmap,
 		devutil.CtxDevGoferClientProvider: l.k,
@@ -542,7 +577,6 @@ func (r *restorer) restore(l *Loader) error {
 		// background goroutine.
 		r.asyncMFLoader.KickoffPrivate(ctx, restoreMnts.mfmap)
 	}
-	cleanMnts.Release()
 
 	ctx, err = r.prepareNvproxyRestoreContextLocked(ctx, l)
 	if err != nil {
@@ -675,6 +709,7 @@ func (r *restorer) restore(l *Loader) error {
 	}
 
 	r.stateFile.Close()
+	r.stateFile = nil
 
 	// Transfer ownership of the `timer` to a new goroutine.
 	// This is because `timer.Log` blocks until all timed tasks are finished,

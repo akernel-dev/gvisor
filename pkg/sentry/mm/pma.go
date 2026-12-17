@@ -1081,6 +1081,24 @@ func (mm *MemoryManager) findOrSeekPrevUpperBoundPMA(addr hostarch.Addr, pgap pm
 	return mm.pmas.UpperBoundSegment(addr)
 }
 
+// ioMappingsLocked returns just the requested bytes. While the MemoryFile
+// is loading, populating the whole PMA cache could fault in a large cold
+// mapping under activeMu for a one-byte read.
+func (pseg pmaIterator) ioMappingsLocked(ar hostarch.AddrRange) (safemem.BlockSeq, error) {
+	pma := pseg.ValuePtr()
+	if pma.internalMappings.IsEmpty() && ar != pseg.Range() {
+		if mf, ok := pma.file.(*pgalloc.MemoryFile); ok && mf.IsAsyncLoading() {
+			perms := pma.maxPerms
+			perms.Execute = false
+			return mf.MapInternal(pseg.fileRangeOf(ar), perms)
+		}
+	}
+	if err := pseg.getInternalMappingsLocked(); err != nil {
+		return safemem.BlockSeq{}, err
+	}
+	return pma.internalMappings.DropFirst64(uint64(ar.Start - pseg.Start())).TakeFirst64(uint64(ar.Length())), nil
+}
+
 // getInternalMappingsLocked ensures that pseg.ValuePtr().internalMappings is
 // non-empty. The generated iterator identifies a set node and index, not its
 // MemoryManager, so checklocks cannot name the owning mutex.

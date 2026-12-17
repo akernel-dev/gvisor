@@ -47,7 +47,7 @@ verify_archive() {
 
   [[ -f "${archive}" ]]
   contents="$(tar -tjf "${archive}" | sort)"
-  expected=$'containerd-shim-runsc-v1\ngvisor-bin/\ngvisor-bin/checkpointgofer\ngvisor-bin/gvisor-sentry-prewarmer\ngvisor-bin/gvisor_sentry\ngvisor-bin/runsc-fd-parking\ngvisor-bin/runsc-metric-server\nrunsc'
+  expected=$'containerd-shim-runsc-v1\ngvisor-bin/\ngvisor-bin/checkpointgofer\ngvisor-bin/gvisor-proc-umounter\ngvisor-bin/gvisor-sentry-prewarmer\ngvisor-bin/gvisor_sentry\ngvisor-bin/runsc-fd-parking\ngvisor-bin/runsc-metric-server\ngvisor-bin/runsc-netgofer\nrunsc'
   if [[ "${contents}" != "${expected}" ]]; then
     echo "unexpected release archive contents: ${archive}" >&2
     diff -u <(printf '%s\n' "${expected}") <(printf '%s\n' "${contents}") >&2 || true
@@ -58,8 +58,10 @@ verify_archive() {
   trap 'rm -rf "${verify_dir}"' EXIT
   tar -xjf "${archive}" -C "${verify_dir}"
   for binary in runsc containerd-shim-runsc-v1 \
-    gvisor-bin/checkpointgofer gvisor-bin/gvisor-sentry-prewarmer \
-    gvisor-bin/gvisor_sentry gvisor-bin/runsc-fd-parking gvisor-bin/runsc-metric-server; do
+    gvisor-bin/checkpointgofer gvisor-bin/gvisor-proc-umounter \
+    gvisor-bin/gvisor-sentry-prewarmer gvisor-bin/gvisor_sentry \
+    gvisor-bin/runsc-fd-parking gvisor-bin/runsc-metric-server \
+    gvisor-bin/runsc-netgofer; do
     if ! readelf -h "${verify_dir}/${binary}" \
       | grep -Eq "Machine:[[:space:]]+${machine}$"; then
       echo "unexpected ELF architecture: ${arch} ${binary}" >&2

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"runtime"
@@ -66,7 +67,7 @@ func runLiveSaveTCPOutputChild(t *testing.T, output bool) {
 	})
 	p := s.TransportProtocolInstance(ProtocolNumber).(*protocol)
 	ep := newEndpoint(s, p, header.IPv4ProtocolNumber, &waiter.Queue{})
-	ep.ID = stack.TransportEndpointID{LocalPort: 12345}
+	ep.ID = stack.TransportEndpointID{Local: netip.AddrPortFrom(netip.Addr{}, 12345)}
 	if err := s.RegisterTransportEndpoint([]tcpip.NetworkProtocolNumber{header.IPv4ProtocolNumber}, ProtocolNumber, ep.ID, ep, ports.Flags{}, 0); err != nil {
 		t.Fatal(err)
 	}

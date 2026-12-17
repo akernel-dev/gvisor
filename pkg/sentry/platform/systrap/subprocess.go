@@ -292,7 +292,7 @@ func (s *subprocess) handlePtraceSyscallRequest(req any) {
 	if s.dead.Load() {
 		switch req := req.(type) {
 		case requestThread:
-			req.thread <- nil
+			req.result <- threadResult{}
 		case requestStub:
 			req.done <- nil
 		}

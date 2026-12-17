@@ -15,9 +15,11 @@
 package stack
 
 import (
+	"net/netip"
+	"testing"
+
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"testing"
 )
 
 type nilEndpointQueue struct{ called bool }
@@ -38,7 +40,7 @@ func TestDemuxDoesNotQueueMissingEndpoint(t *testing.T) {
 	byNIC := &endpointsByNIC{endpoints: map[tcpip.NICID]*multiPortEndpoint{0: ep}}
 	pkt := NewPacketBuffer(PacketBufferOptions{})
 	defer pkt.DecRef()
-	id := TransportEndpointID{LocalAddress: tcpip.AddrFrom4([4]byte{127, 0, 0, 1})}
+	id := TransportEndpointID{Local: netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 0)}
 	if got := byNIC.handlePacket(id, pkt); got || queue.called {
 		t.Fatalf("missing endpoint delivered: handled=%t queued=%t", got, queue.called)
 	}

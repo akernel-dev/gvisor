@@ -2378,6 +2378,9 @@ func (s *Stack) ReplaceConfig(st *Stack) {
 
 	// Update iptables and nftables.
 	s.tables = st.IPTables()
+	if s.tables != nil {
+		s.tables.connections.clock = s.clock
+	}
 	s.SetNFTables(st.NFTables())
 	for id, nic := range nics {
 		nic.stack = s
@@ -2409,6 +2412,8 @@ func (s *Stack) PrepareRestore() {
 	// the first forwarded packet.
 	if s.tables == nil {
 		s.tables = DefaultTables(s.clock, rand.New(rand.NewSource(time.Now().UnixNano())))
+	} else {
+		s.tables.connections.clock = s.clock
 	}
 
 	// Re-insert the checkpointable NICs (veth pairs, bridges, loopbacks)

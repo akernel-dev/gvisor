@@ -46,7 +46,7 @@ verify_archive() {
   local contents expected verify_dir binary
 
   [[ -f "${archive}" ]]
-  contents="$(tar -tjf "${archive}" | sort)"
+  contents="$(tar -tjf "${archive}" | LC_ALL=C sort)"
   expected=$'containerd-shim-runsc-v1\ngvisor-bin/\ngvisor-bin/checkpointgofer\ngvisor-bin/gvisor-proc-umounter\ngvisor-bin/gvisor-sentry-prewarmer\ngvisor-bin/gvisor_sentry\ngvisor-bin/runsc-fd-parking\ngvisor-bin/runsc-metric-server\ngvisor-bin/runsc-netgofer\nrunsc'
   if [[ "${contents}" != "${expected}" ]]; then
     echo "unexpected release archive contents: ${archive}" >&2

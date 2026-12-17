@@ -54,9 +54,15 @@ func (r *countingPagesReader) ReadAt(p []byte, off int64) (int, error) {
 
 func saveDemandPages(t *testing.T, size uint64) (memmap.FileRange, *bytes.Buffer, *bytes.Buffer) {
 	t.Helper()
+	return saveDemandAllocation(t, size, false)
+}
+
+func saveDemandAllocation(t *testing.T, size uint64, huge bool) (memmap.FileRange, *bytes.Buffer, *bytes.Buffer) {
+	t.Helper()
 	dir := t.TempDir()
 	orig := newTestMemoryFile(t, filepath.Join(dir, "source"), false)
-	fr, err := orig.Allocate(size, AllocOpts{Kind: usage.Anonymous})
+	orig.opts.ExpectHugepages = huge
+	fr, err := orig.Allocate(size, AllocOpts{Kind: usage.Anonymous, Huge: huge})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,6 +191,124 @@ func (r *blockedPagesReader) ReadAt(p []byte, off int64) (int, error) {
 		return n, io.ErrUnexpectedEOF
 	}
 	return r.Reader.ReadAt(p, off)
+}
+
+func TestTrackedSavePrefetchBarrier(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		huge, fail bool
+	}{
+		{"small", false, false}, {"huge", true, false}, {"lateError", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			size := uint64(hostarch.PageSize)
+			if tc.huge {
+				size = hostarch.HugePageSize
+			}
+			fr, meta, pages := saveDemandAllocation(t, size, tc.huge)
+			gate := &blockedPagesReader{bytes.NewReader(pages.Bytes()), make(chan struct{}), make(chan struct{}), tc.fail}
+			done := make(chan error, 1)
+			loader, err := StartAsyncPagesFileLoadWithOptions(stateio.NewIOReader(gate, size, 1, 1), func(err error) { done <- err }, nil, AsyncPagesFileLoadOptions{Prefetch: !tc.huge})
+			if err != nil {
+				t.Fatal(err)
+			}
+			live := newTestMemoryFile(t, filepath.Join(t.TempDir(), "live"), false)
+			defer live.Destroy()
+			live.EnableDirtyTracking()
+			live.SetRestoreGeneration("G0")
+			if err := live.LoadFrom(ctx, meta, &LoadOpts{PagesFile: loader}); err != nil {
+				t.Fatal(err)
+			}
+			defer live.DecRef(fr)
+			loader.MemoryFilesDone()
+			loader.PrefetchAll()
+			<-gate.started
+			if live.HasUniqueRef(fr) {
+				t.Fatal("missing temporary reference")
+			}
+			var next, packed bytes.Buffer
+			written := make(chan error, 1)
+			writer, err := StartAsyncPagesFileSave(stateio.NewIOWriter(&packed, size, 1, 1), func(err error) { written <- err })
+			if err != nil {
+				t.Fatal(err)
+			}
+			delta := MemoryDelta{Generation: "G1", Parent: "G0"}
+			result := make(chan error, 1)
+			go func() {
+				result <- live.SaveTo(ctx, &next, &SaveOpts{PagesFile: writer, MemoryDelta: &delta, SkipColdPages: true})
+			}()
+			deadline := time.After(5 * time.Second)
+			for {
+				live.mu.Lock()
+				saving := live.saving
+				live.mu.Unlock()
+				if saving {
+					break
+				}
+				select {
+				case err := <-result:
+					close(gate.resume)
+					t.Fatalf("premature save: %v", err)
+				case <-deadline:
+					close(gate.resume)
+					t.Fatal("save never reached barrier")
+				default:
+					runtime.Gosched()
+				}
+			}
+			// A concurrent completion request cannot reintroduce temporary owners.
+			loader.PrefetchAll()
+			close(gate.resume)
+			err = <-result
+			writer.MemoryFilesDone()
+			if writeErr := <-written; writeErr != nil {
+				t.Fatal(writeErr)
+			}
+			if loadErr := <-done; (err != nil) != tc.fail || (loadErr != nil) != tc.fail {
+				t.Fatalf("save=%v load=%v", err, loadErr)
+			}
+			if !live.HasUniqueRef(fr) || live.dirty.generation != "G0" {
+				t.Fatal("temporary reference or unexpected epoch advance")
+			}
+			if tc.fail {
+				if next.Len() != 0 {
+					t.Fatal("failed input published metadata")
+				}
+				return
+			}
+			if packed.Len() != 0 || len(delta.Inherited) != 1 || delta.Inherited[0].Length != size {
+				t.Fatalf("unexpected inherited runs %+v", delta.Inherited)
+			}
+			restored := newTestMemoryFile(t, filepath.Join(t.TempDir(), "G1"), false)
+			defer restored.Destroy()
+			loaded := make(chan error, 1)
+			reader, err := StartAsyncPagesFileLoad(stateio.NewIOReader(bytes.NewReader(pages.Bytes()), size, 1, 1), func(err error) { loaded <- err }, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := restored.LoadFrom(ctx, &next, &LoadOpts{PagesFile: reader}); err != nil {
+				t.Fatal(err)
+			}
+			reader.MemoryFilesDone()
+			if err := <-loaded; err != nil {
+				t.Fatal(err)
+			}
+			if !restored.HasUniqueRef(fr) || !bytes.Equal(readTestRange(t, restored, fr), pages.Bytes()) {
+				t.Fatal("G1 lost unique ownership or bytes")
+			}
+			restored.DecRef(fr)
+			restored.mu.Lock()
+			defer restored.mu.Unlock()
+			for _, set := range []*unfreeSet{&restored.unfreeSmall, &restored.unfreeHuge} {
+				for seg := set.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+					if got := seg.Value().refs; got != 0 {
+						t.Errorf("remaining refs %d for %v", got, seg.Range())
+					}
+				}
+			}
+		})
+	}
 }
 
 func TestDemandFilestoreSnapshot(t *testing.T) {
@@ -327,6 +451,51 @@ func TestDecommitDuringDemandRead(t *testing.T) {
 				t.Error("read overwrote decommitted pages")
 			}
 		})
+	}
+}
+
+func TestTrackedSaveRejectsFailedColdRead(t *testing.T) {
+	fr, metadata, pages := saveDemandPages(t, 2*hostarch.PageSize)
+	// Truncate the source after the hot page. Reading the inherited second
+	// page then permanently fails the loader.
+	src := stateio.NewIOReader(bytes.NewReader(pages.Bytes()[:hostarch.PageSize]), hostarch.PageSize, 1, 1)
+	loaded := make(chan error, 1)
+	pf, err := StartAsyncPagesFileLoadWithOptions(src, func(err error) { loaded <- err }, nil, AsyncPagesFileLoadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mf := newTestMemoryFile(t, filepath.Join(t.TempDir(), "target"), false)
+	defer mf.Destroy()
+	mf.EnableDirtyTracking()
+	mf.SetRestoreGeneration("parent")
+	if err := mf.LoadFrom(context.Background(), metadata, &LoadOpts{PagesFile: pf}); err != nil {
+		t.Fatal(err)
+	}
+	pf.MemoryFilesDone()
+	defer mf.DecRef(fr)
+	first := memmap.FileRange{Start: fr.Start, End: fr.Start + hostarch.PageSize}
+	readTestRange(t, mf, first)
+	mf.MarkDirty(first)
+	if err := mf.AwaitLoadAll(); err == nil {
+		t.Fatal("truncated cold page loaded")
+	}
+	if err := <-loaded; err == nil {
+		t.Fatal("loader reported success")
+	}
+	saved := make(chan error, 1)
+	ps, err := StartAsyncPagesFileSave(stateio.NewIOWriter(io.Discard, hostarch.PageSize, 1, 1), func(err error) { saved <- err })
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = mf.SaveTo(context.Background(), io.Discard, &SaveOpts{
+		PagesFile: ps, MemoryDelta: &MemoryDelta{Parent: "parent", Generation: "child"}, SkipColdPages: true,
+	})
+	ps.MemoryFilesDone()
+	if saveErr := <-saved; saveErr != nil {
+		t.Fatal(saveErr)
+	}
+	if err == nil || !strings.Contains(err.Error(), "previous async page loading failed") {
+		t.Fatalf("SaveTo = %v, want previous async page loading failure", err)
 	}
 }
 

@@ -161,6 +161,7 @@ go_library(
         "apl_unloaded_set.go",
         "context.go",
         "debug.go",
+        "dirty_track.go",
         "evictable_range.go",
         "evictable_range_set.go",
         "filestore_cas_baseline.go",
@@ -210,6 +211,7 @@ go_test(
     name = "pgalloc_test",
     size = "small",
     srcs = [
+        "lazy_demand_dirty_test.go",
         "lazy_filestore_test.go",
         "pgalloc_64k_test.go",
         "pgalloc_test.go",

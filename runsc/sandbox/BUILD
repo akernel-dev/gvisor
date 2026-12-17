@@ -77,6 +77,7 @@ go_test(
     deps = [
         "//pkg/control/server",
         "//pkg/prometheus",
+        "//pkg/sentry/checkpoint",
         "//pkg/sentry/control",
         "//runsc/boot",
         "//runsc/cgroup",

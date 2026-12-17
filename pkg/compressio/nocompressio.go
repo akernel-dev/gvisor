@@ -462,25 +462,19 @@ func (w *SimpleWriter) Close() error {
 	}
 	w.closed = true
 
-	// Flush buffers.
+	var err error
 	if w.bufOut != nil {
-		if err := w.bufOut.Flush(); err != nil {
-			return err
-		}
+		err = w.bufOut.Flush()
 	} else {
-		if err := w.flush(); err != nil {
-			return err
+		err = w.flush()
+	}
+	if closer, ok := w.base.(io.Closer); ok {
+		if closeErr := closer.Close(); err == nil {
+			err = closeErr
 		}
 	}
-
-	// Close the underlying writer (if necessary).
-	if closer, ok := w.base.(io.Closer); ok {
-		return closer.Close()
-	}
-
 	w.bufOut = nil
 	w.base = nil
 	w.buf = nil
-
-	return nil
+	return err
 }

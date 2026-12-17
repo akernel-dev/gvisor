@@ -15,7 +15,7 @@ import random
 import tempfile
 import unittest
 
-from extent_publish import LAST, SHARED, UNWRITTEN, LocalSnapshot, plan, publish
+from extent_publish import LAST, SHARED, UNWRITTEN, LocalSnapshot, capture_digests, plan, publish
 from publish import fingerprint, punch
 
 PAGE = 4096
@@ -90,6 +90,18 @@ class Generations(unittest.TestCase):
             json.dumps(dict(snapshot_id="1", images=hashes))
         )
         return origin, origin, None, first, images, self.root / "g1", self.root
+
+    def test_capture_contract(self):
+        marker = self.root / "capture.json"
+        images = {"checkpoint.img": "state"}
+        for extra in ({}, {"pages.img": "data", "pages_meta.img": "meta"}):
+            images.update(extra)
+            marker.write_text(json.dumps(dict(snapshot_id="g", images=images)))
+            self.assertEqual(capture_digests(self.root, "g"), images)
+        images["memory-delta.json"] = "delta"
+        marker.write_text(json.dumps(dict(snapshot_id="g", images=images)))
+        with self.assertRaisesRegex(ValueError, "external publisher"):
+            capture_digests(self.root, "g")
 
     def test_publish_and_retry(self):
         args = self.publication()

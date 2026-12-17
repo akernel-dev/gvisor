@@ -566,6 +566,7 @@ func (cm *containerManager) PortForward(opts *PortForwardOpts, _ *struct{}) erro
 
 // RestoreOpts contains options related to restoring a container's file system.
 type RestoreOpts struct {
+	MemoryGeneration string `json:"memory_generation,omitempty"`
 	// FilePayload contains, in order:
 	// 1. checkpoint state file.
 	// 2. optional checkpoint pages metadata file.
@@ -609,8 +610,8 @@ type RestoreOpts struct {
 // validate checks the wire layout before transferring any descriptors.
 func (o *RestoreOpts) validate(conf *config.Config) error {
 	baseline := o.FilestoreCAS || o.FilestoreBaselineFile
-	if o.UseCheckpointGofer && (baseline || o.IndexedPages) {
-		return fmt.Errorf("a checkpoint gofer cannot supply local indexes or baselines")
+	if o.UseCheckpointGofer && (baseline || o.IndexedPages || o.MemoryGeneration != "") {
+		return fmt.Errorf("a checkpoint gofer cannot supply local indexes, baselines or memory generations")
 	}
 	if baseline && conf.Platform != "systrap" {
 		return fmt.Errorf("a donated filestore baseline requires systrap")
@@ -620,6 +621,9 @@ func (o *RestoreOpts) validate(conf *config.Config) error {
 	}
 	if o.FilestoreCAS && o.FilestoreBaselineFile {
 		return fmt.Errorf("cannot specify both CAS and complete filestore baselines")
+	}
+	if o.MemoryGeneration != "" && (!o.HavePagesFile || conf.MemoryDirtyTracking != "write-protect") {
+		return fmt.Errorf("a restore memory generation requires tracked split pages")
 	}
 	if o.IndexedPages && !o.HavePagesFile {
 		return fmt.Errorf("indexed restore requires split pages")
@@ -744,6 +748,10 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error) 
 	if err != nil {
 		return fmt.Errorf("creating memory file: %v", err)
 	}
+	if cm.l.root.conf.MemoryDirtyTracking == "write-protect" {
+		cm.restorer.mainMF.EnableDirtyTracking()
+		cm.restorer.mainMF.SetRestoreGeneration(o.MemoryGeneration)
+	}
 	timer.Reached("created MemoryFile")
 
 	if o.HavePagesFile {
@@ -848,11 +856,8 @@ func getRestoreReadersForLocalCheckpointFiles(o *RestoreOpts, conf *config.Confi
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	maxReadBytes, maxParallel := conf.RestorePageReadParams()
 	if o.IndexedPages {
-		if o.PagesPackCount < 0 {
-			pagesFile.Close()
-			return nil, nil, nil, fmt.Errorf("invalid PagesPackCount: %d", o.PagesPackCount)
-		}
 		packFiles := make([]*fd.FD, 0, o.PagesPackCount)
 		closePacks := func() {
 			pagesFile.Close()
@@ -872,7 +877,7 @@ func getRestoreReadersForLocalCheckpointFiles(o *RestoreOpts, conf *config.Confi
 		for i, pf := range packFiles {
 			packFDs[i] = int32(pf.Release())
 		}
-		idxReader, err := stateio.NewPagesFileIndexedReaderDefault(int32(pagesFile.Release()), packFDs)
+		idxReader, err := stateio.NewPagesFileIndexedReader(int32(pagesFile.Release()), packFDs, maxReadBytes, maxParallel)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("creating indexed pages reader: %w", err)
 		}
@@ -887,7 +892,6 @@ func getRestoreReadersForLocalCheckpointFiles(o *RestoreOpts, conf *config.Confi
 	// pagesMetadataFile to avoid making one syscall per read. For the state
 	// file, this buffering is handled by statefile.NewReader() =>
 	// compressio.Reader or compressio.NewSimpleReader().
-	maxReadBytes, maxParallel := conf.RestorePageReadParams()
 	return stateFile,
 		stateio.NewBufioReadCloser(pagesMetadataFile),
 		stateio.NewPagesFileFDReader(int32(pagesFile.Release()), maxReadBytes, maxParallel),
@@ -954,6 +958,7 @@ func (cm *containerManager) onRestoreFailed(err error) {
 		r.abort()
 	}
 	cm.l.restoreDone.Broadcast()
+
 }
 
 func (cm *containerManager) onRestoreDone(s Savings) {

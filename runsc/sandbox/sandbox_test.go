@@ -20,11 +20,15 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/runsc/boot"
 	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/config"
@@ -269,20 +273,115 @@ func TestCalculateCPUNum(t *testing.T) {
 	}
 }
 
+func TestCheckpointCleansSnapshotBeforeRPC(t *testing.T) {
+	for _, existing := range []string{"checkpoint.img", "memory-delta.json"} {
+		t.Run(existing, func(t *testing.T) {
+			image, dir := t.TempDir(), t.TempDir()
+			blocker := filepath.Join(image, existing)
+			if err := os.WriteFile(blocker, []byte("keep"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			create := func(name string) *os.File {
+				f, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return f
+			}
+			data, side := create("filestore-0"), create("filestores.json.tmp")
+			opts := CheckpointOpts{
+				Compression: "none", MemoryGeneration: "child", SkipFilestorePages: true,
+				FilestoreSnapshotDir: dir, FilestoreSnapshotTargets: make([]checkpoint.ResourceID, 1),
+				FilestoreSnapshotFiles: []*os.File{data}, FilestoreSidecarFile: side,
+			}
+			err := (&Sandbox{}).Checkpoint(&config.Config{MemoryDirtyTracking: "write-protect"}, "test", image, opts)
+			if !errors.Is(err, os.ErrExist) {
+				t.Fatalf("Checkpoint = %v, want file exists", err)
+			}
+			for _, f := range []*os.File{data, side} {
+				if _, err := f.Stat(); !errors.Is(err, os.ErrClosed) {
+					t.Errorf("descriptor %q still open: %v", f.Name(), err)
+				}
+				if _, err := os.Stat(f.Name()); !os.IsNotExist(err) {
+					t.Errorf("left snapshot artifact %q: %v", f.Name(), err)
+				}
+			}
+			if b, err := os.ReadFile(blocker); err != nil || string(b) != "keep" {
+				t.Errorf("preexisting file modified: %q, %v", b, err)
+			}
+		})
+	}
+}
+
+func TestExtentImageManifestWriteFailure(t *testing.T) {
+	const childDir = "RUNSC_TEST_CAPTURE_DIR"
+	if dir := os.Getenv(childDir); dir != "" {
+		// Limit only the subprocess. The marker is created, but writing
+		// the JSON fails after the first byte.
+		signal.Ignore(syscall.SIGXFSZ)
+		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: 1, Max: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeExtentImageManifest(dir, dir, "partial", false, false); !errors.Is(err, syscall.EFBIG) {
+			t.Fatalf("manifest write = %v, want EFBIG", err)
+		}
+		return
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "checkpoint.img"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestExtentImageManifestWriteFailure$")
+	cmd.Env = append(os.Environ(), childDir+"="+dir)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("manifest writer: %v: %s", err, out)
+	}
+	if err := writeExtentImageManifest(dir, dir, "retry", false, false); err != nil {
+		t.Fatalf("same-directory retry failed: %v", err)
+	}
+}
+
+func TestExtentPublisher(t *testing.T) {
+	s := &Sandbox{FlatFilestoreOrigin: true}
+	opts := CheckpointOpts{ExtentSnapshot: true, ExtentPublisher: "standalone", SkipFilestorePages: true, FilestoreSnapshotDir: t.TempDir(), FilestoreSnapshotFiles: make([]*os.File, 1), FilestoreSnapshotTargets: []checkpoint.ResourceID{{Path: "/"}}}
+	if err := s.validateExtentPublisher(opts); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&Sandbox{}).validateExtentPublisher(opts); err == nil {
+		t.Fatal("accepted missing or indexed origin")
+	}
+	for _, parent := range []string{"", "G0"} {
+		opts.MemoryParent = parent
+		opts.MemoryGeneration = "G1"
+		opts.ExtentPublisher = "standalone"
+		if err := s.validateExtentPublisher(opts); err == nil {
+			t.Fatal("accepted tracked standalone capture")
+		}
+		opts.ExtentPublisher = "external"
+		if err := (&Sandbox{}).validateExtentPublisher(opts); err != nil {
+			t.Fatalf("sandboxd capture: %v", err)
+		}
+	}
+}
+
 func TestExtentImageManifest(t *testing.T) {
-	for _, external := range []bool{false, true} {
-		t.Run(fmt.Sprintf("externalPages=%t", external), func(t *testing.T) {
+	for _, mode := range []string{"compressed", "split", "tracked-G0", "tracked-G1"} {
+		external, tracked := mode != "compressed", strings.HasPrefix(mode, "tracked")
+		t.Run(mode, func(t *testing.T) {
 			image, snapshot := t.TempDir(), t.TempDir()
 			names := []string{"checkpoint.img"}
 			if external {
 				names = append(names, "pages_meta.img", "pages.img")
+			}
+			if tracked {
+				names = append(names, "memory-delta.json")
 			}
 			for _, name := range names {
 				if err := os.WriteFile(filepath.Join(image, name), []byte(name), 0600); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if err := writeExtentImageManifest(snapshot, image, "capture-1", external); err != nil {
+			if err := writeExtentImageManifest(snapshot, image, "capture-1", external, tracked); err != nil {
 				t.Fatal(err)
 			}
 			data, err := os.ReadFile(filepath.Join(snapshot, "capture.json"))
@@ -304,9 +403,34 @@ func TestExtentImageManifest(t *testing.T) {
 					t.Errorf("%s digest %q, want %q", name, got, want)
 				}
 			}
-			if err := writeExtentImageManifest(snapshot, image, "capture-2", external); !errors.Is(err, os.ErrExist) {
+			if err := writeExtentImageManifest(snapshot, image, "capture-2", external, tracked); !errors.Is(err, os.ErrExist) {
 				t.Errorf("overwrite capture: %v", err)
 			}
 		})
+	}
+}
+
+func TestRestoreFilesDescriptorOrder(t *testing.T) {
+	d := t.TempDir()
+	paths := []string{"checkpoint.img", "pages_meta.img", "index", "p1", "p0", "fs-index", "f1", "f0"}
+	for i := range paths {
+		paths[i] = filepath.Join(d, paths[i])
+		if err := os.WriteFile(paths[i], nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := RestoreFiles{PagesIndex: paths[2], PagesPacks: paths[3:5], FilestoreIndex: paths[5], FilestorePacks: paths[6:]}
+	var opt boot.RestoreOpts
+	defer opt.Close()
+	if err := (&Sandbox{}).setRestoreOptsForLocalCheckpointFiles(&config.Config{Platform: "systrap"}, d, true, files, &opt); err != nil {
+		t.Fatal(err)
+	}
+	if !opt.HavePagesFile || !opt.IndexedPages || !opt.FilestoreCAS || opt.PagesPackCount != 2 || opt.FilestoreCASPackCount != 2 || len(opt.Files) != len(paths) {
+		t.Fatalf("incorrect restore layout: %+v", opt)
+	}
+	for i, f := range opt.Files {
+		if f.Name() != paths[i] {
+			t.Errorf("FD %d = %s, want %s", i, f.Name(), paths[i])
+		}
 	}
 }

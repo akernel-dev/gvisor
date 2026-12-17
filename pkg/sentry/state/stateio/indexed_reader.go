@@ -256,10 +256,11 @@ func newIndexedPagesReader(indexFD int32, packFDs []int32, maxReadBytes uint64, 
 				closeAll()
 				return nil, fmt.Errorf("pages index entry %d invalid raw stored length %d", i, e.storedLen)
 			}
-			if e.packOffset < PackFileHeaderSize || e.packOffset > packSizes[e.packIdx] || uint64(e.storedLen) > packSizes[e.packIdx]-e.packOffset {
+			size := packSizes[e.packIdx]
+			if e.packOffset < PackFileHeaderSize || e.packOffset > size || uint64(e.storedLen) > size-e.packOffset {
 				closeAll()
-				return nil, fmt.Errorf("pages index entry %d out of pack %d bounds: [%d, %d) > %d",
-					i, e.packIdx, e.packOffset, e.packOffset+uint64(e.storedLen), packSizes[e.packIdx])
+				return nil, fmt.Errorf("pages index entry %d out of pack %d bounds: offset %d length %d exceeds size %d",
+					i, e.packIdx, e.packOffset, e.storedLen, size)
 			}
 		}
 		entries[i] = e

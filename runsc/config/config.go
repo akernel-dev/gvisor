@@ -400,6 +400,9 @@ type Config struct {
 	// exists, but is mostly idle. Not supported in rootless mode.
 	DirectFS bool `flag:"directfs"`
 
+	// MemoryDirtyTracking enables Systrap application memory write tracking.
+	MemoryDirtyTracking string `flag:"memory-dirty-tracking"`
+
 	// AppHugePages enables support for application huge pages.
 	AppHugePages bool `flag:"app-huge-pages"`
 
@@ -487,8 +490,8 @@ type Config struct {
 	// Zero preserves the historical defaults of 12 reads and 4 MiB per read.
 	RestoreIOParallelism int    `flag:"restore-io-parallelism"`
 	RestoreIOReadSize    uint64 `flag:"restore-io-read-size"`
-	// RestoreMapUnit bounds asynchronous restore overmapping. Zero preserves
-	// the historical 32 MiB granularity.
+	// RestoreMapUnit bounds asynchronous restore overmapping. Zero selects
+	// one page in demand mode and 32 MiB during prefetch.
 	RestoreMapUnit uint64 `flag:"restore-map-unit"`
 
 	// GVisorMarkerFile enables the /proc/gvisor/kernel_is_gvisor marker file.
@@ -611,6 +614,18 @@ func (c *Config) Validate() error {
 	}
 	if size := c.RestoreIOReadSize; size != 0 && (size < uint64(hostarch.PageSize) || size > 64<<20 || size%uint64(hostarch.PageSize) != 0) {
 		return fmt.Errorf("restore-io-read-size must be zero or a page-aligned size between %d and 67108864 bytes", hostarch.PageSize)
+	}
+	if c.FilestoreLazyRestore == RestoreLazy && (c.Platform != "systrap" || c.FilestoreAdoptDir == "") {
+		return fmt.Errorf("lazy filestore adoption requires systrap and --filestore-adopt-dir")
+	}
+	if c.MemoryDirtyTracking != "" && c.MemoryDirtyTracking != "off" && c.MemoryDirtyTracking != "write-protect" {
+		return fmt.Errorf("unknown memory-dirty-tracking mode %q", c.MemoryDirtyTracking)
+	}
+	if c.MemoryDirtyTracking == "write-protect" && (c.NVProxy || c.TPUProxy || c.RDMAProxy) {
+		return fmt.Errorf("memory dirty tracking does not cover device DMA")
+	}
+	if c.MemoryDirtyTracking == "write-protect" && c.Platform != "systrap" {
+		return fmt.Errorf("memory dirty tracking requires systrap")
 	}
 	if _, err := parsePlatformDevicePaths(c.PlatformDevicePath); err != nil {
 		return err

@@ -257,6 +257,10 @@ type Sandbox struct {
 	// Restored will be true when the sandbox has been restored.
 	Restored bool `json:"restored"`
 
+	// FlatFilestoreOrigin records the restore-time baseline, which may
+	// differ from the configuration of a subsequent checkpoint command.
+	FlatFilestoreOrigin bool `json:"flatFilestoreOrigin,omitempty"`
+
 	// savingsMu protects the cached time saved by restoration.
 	savingsMu sync.Mutex `nojson:"true"`
 
@@ -569,6 +573,7 @@ func (s *Sandbox) StartSubcontainer(spec *specs.Spec, conf *config.Config, cid s
 // RestoreFiles identifies the immutable published artifacts used by a local
 // restore. Pack paths are ordered by the pack numbers in their index.
 type RestoreFiles struct {
+	MemoryGeneration  string
 	PagesIndex        string
 	PagesPacks        []string
 	FilestoreBaseline string
@@ -594,8 +599,9 @@ func (s *Sandbox) RestoreWithFiles(conf *config.Config, spec *specs.Spec, cid st
 	}
 
 	opt := boot.RestoreOpts{
-		Background:     background,
-		SplitFSRestore: s.FSRestore,
+		Background:       background,
+		MemoryGeneration: files.MemoryGeneration,
+		SplitFSRestore:   s.FSRestore,
 	}
 	defer func() {
 		for _, f := range opt.FilePayload.Files {
@@ -650,6 +656,7 @@ func (s *Sandbox) RestoreWithFiles(conf *config.Config, spec *specs.Spec, cid st
 		}
 		return fmt.Errorf("restoring container %q: %w", cid, err)
 	}
+	s.FlatFilestoreOrigin = opt.FilestoreBaselineFile || (!opt.FilestoreCAS && conf.FilestoreLazyRestore == config.RestoreLazy)
 	s.Restored = true
 	return nil
 }
@@ -665,13 +672,19 @@ func (s *Sandbox) setRestoreOpts(conf *config.Config, imagePath string, direct b
 	log.Infof("Restoring from GCS via checkpoint gofer")
 	opt.FilePayload.Files = append(opt.FilePayload.Files, clientSockFile)
 	opt.UseCheckpointGofer = true
-	if files.PagesIndex != "" || files.FilestoreIndex != "" || files.FilestoreBaseline != "" || len(files.PagesPacks)+len(files.FilestorePacks) != 0 {
-		return fmt.Errorf("indexed restore and filestore baselines require a local image")
+	if files.PagesIndex != "" || files.FilestoreIndex != "" || files.FilestoreBaseline != "" || files.MemoryGeneration != "" || len(files.PagesPacks)+len(files.FilestorePacks) != 0 {
+		return fmt.Errorf("indexed restore, filestore baselines and memory generations require a local image")
 	}
 	return nil
 }
 
 func (s *Sandbox) setRestoreOptsForLocalCheckpointFiles(conf *config.Config, imagePath string, direct bool, files RestoreFiles, opt *boot.RestoreOpts) error {
+	if _, err := os.Stat(filepath.Join(imagePath, "memory-delta.json")); err == nil {
+		return fmt.Errorf("tracked memory capture must be published before restore")
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+
 	if len(files.PagesPacks) != 0 && files.PagesIndex == "" || len(files.FilestorePacks) != 0 && files.FilestoreIndex == "" {
 		return fmt.Errorf("pack paths require their corresponding index")
 	}
@@ -714,8 +727,8 @@ func (s *Sandbox) setRestoreOptsForLocalCheckpointFiles(conf *config.Config, ima
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("opening pages metadata file %q failed: %w", pagesMetadataFileName, err)
 	} else {
-		if files.PagesIndex != "" {
-			return fmt.Errorf("indexed pages require pages metadata")
+		if files.PagesIndex != "" || files.MemoryGeneration != "" {
+			return fmt.Errorf("indexed pages and memory generations require pages metadata")
 		}
 		log.Infof("Using single checkpoint file for sandbox %q", s.ID)
 	}
@@ -1877,12 +1890,14 @@ func (s *Sandbox) SignalProcessGroup(cid string, pgid int32, sig unix.Signal) er
 
 // CheckpointOpts contains the options for checkpointing a sandbox.
 type CheckpointOpts struct {
-	Compression               statefile.CompressionLevel
-	Resume                    bool
-	Direct                    bool
-	ExcludeCommittedZeroPages bool
-	CudaCheckpointPath        string
-	CudaCheckpointSequential  bool
+	MemoryGeneration, MemoryParent string
+	SkipColdPages                  bool
+	Compression                    statefile.CompressionLevel
+	Resume                         bool
+	Direct                         bool
+	ExcludeCommittedZeroPages      bool
+	CudaCheckpointPath             string
+	CudaCheckpointSequential       bool
 
 	// SkipFilestorePages causes private (disk-backed) MemoryFiles to save
 	// only segment metadata; their backing host files (gofer filestore files)
@@ -1896,6 +1911,7 @@ type CheckpointOpts struct {
 	// written to FilestoreSidecarFile and renamed into place on success.
 	// Requires SkipFilestorePages.
 	ExtentSnapshot           bool
+	ExtentPublisher          string
 	FilestoreSnapshotDir     string
 	FilestoreSnapshotTargets []checkpoint.ResourceID
 	FilestoreSnapshotFiles   []*os.File
@@ -1910,8 +1926,32 @@ type CheckpointOpts struct {
 
 // Checkpoint sends the checkpoint call for a container in the sandbox.
 // The statefile will be written to f.
-func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, opts CheckpointOpts) error {
+func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, opts CheckpointOpts) (retErr error) {
 	log.Debugf("Checkpoint sandbox %q, imagePath %q, opts %+v", s.ID, imagePath, opts)
+
+	// The container creates these files with O_EXCL before calling us.
+	// Until the RPC succeeds, failures must leave the directory reusable.
+	var snapshotInPayload bool
+	snapshotCleanup := cleanup.Make(func() {
+		remove := func(f *os.File) {
+			if !snapshotInPayload {
+				_ = f.Close()
+			}
+			if err := os.Remove(f.Name()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				retErr = errors.Join(retErr, err)
+			}
+		}
+		for _, f := range opts.FilestoreSnapshotFiles {
+			remove(f)
+		}
+		if opts.FilestoreSidecarFile != nil {
+			remove(opts.FilestoreSidecarFile)
+		}
+	})
+	defer snapshotCleanup.Clean()
+	if err := s.validateExtentPublisher(opts); err != nil {
+		return err
+	}
 
 	bundles, err := fscheckpoint.ParseBundles(opts.SplitFSCheckpointPaths)
 	if err != nil {
@@ -1949,9 +1989,21 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		return err
 	}
 
-	if opts.ExtentSnapshot && (len(opts.FilestoreSnapshotFiles) != 1 || len(bundles) != 0) {
-		return fmt.Errorf("extent publication requires one filestore and a local process image")
+	// These files were created with O_EXCL by this capture. Remove them on
+	// failure so a retry can use the same directory. Remove checkpoint.img
+	// last so another capture cannot claim the directory during cleanup.
+	var uncommitted []*os.File
+	if opts.MemoryGeneration != "" && !opt.UseCheckpointGofer {
+		uncommitted = slices.Clone(opt.Files)
+		defer func() {
+			for i := len(uncommitted) - 1; i >= 0; i-- {
+				if err := os.Remove(uncommitted[i].Name()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+					retErr = errors.Join(retErr, err)
+				}
+			}
+		}()
 	}
+
 	if opts.FilestoreSnapshotDir != "" {
 		if !opts.SkipFilestorePages {
 			return fmt.Errorf("--filestore-snapshot-dir requires --skip-filestore-pages")
@@ -1978,19 +2030,24 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		}
 		opt.FilestoreSidecarFDIndex = base + len(opts.FilestoreSnapshotFiles)
 		opt.FilePayload.Files = append(opt.FilePayload.Files, opts.FilestoreSidecarFile)
+		snapshotInPayload = true // FilePayload.Close now owns the descriptors.
 	}
 
-	if err := s.call(boot.ContMgrCheckpoint, &opt, nil); err != nil {
-		// Remove the partial snapshot artifacts: without the sidecar rename,
-		// the directory is not a valid adoption target anyway.
-		if opts.FilestoreSnapshotDir != "" {
-			for _, f := range opts.FilestoreSnapshotFiles {
-				f.Close()
-				os.Remove(f.Name())
-			}
-			opts.FilestoreSidecarFile.Close()
-			os.Remove(opts.FilestoreSidecarFile.Name())
+	if opts.MemoryGeneration != "" {
+		if conf.MemoryDirtyTracking != "write-protect" || opt.UseCheckpointGofer || !opt.HavePagesFile || opts.MemoryGeneration == opts.MemoryParent {
+			return fmt.Errorf("tracked capture requires a new generation ID and local split pages")
 		}
+		side, err := os.OpenFile(filepath.Join(imagePath, "memory-delta.json"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return err
+		}
+		opt.MemoryGeneration = opts.MemoryGeneration
+		opt.MemoryParent = opts.MemoryParent
+		opt.SkipColdPages = opts.SkipColdPages
+		opt.FilePayload.Files = append(opt.FilePayload.Files, side)
+		uncommitted = append(uncommitted, side)
+	}
+	if err := s.call(boot.ContMgrCheckpoint, &opt, nil); err != nil {
 		if opt.UseCheckpointGofer {
 			if target := getGCSURIFromImagePath(imagePath); target != "" {
 				return fmt.Errorf("checkpointing container %q to %s: %w", cid, target, err)
@@ -1998,6 +2055,8 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		}
 		return fmt.Errorf("checkpointing container %q: %w", cid, err)
 	}
+	uncommitted = nil // The Sentry committed the capture.
+	snapshotCleanup.Release()
 	if opts.FilestoreSnapshotDir != "" {
 		// The sentry wrote the sidecar manifest during the freeze window;
 		// make it durable and visible atomically (tmp+rename). With zero
@@ -2017,7 +2076,7 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		// The RPC has finished. With --leave-running the guest can write again.
 		// Bind the actual memory image bytes before exposing the frozen manifest.
 		if opts.ExtentSnapshot {
-			if err := writeExtentImageManifest(opts.FilestoreSnapshotDir, imagePath, opt.FilestoreSnapshot[0].SnapshotID, opt.HavePagesFile); err != nil {
+			if err := writeExtentImageManifest(opts.FilestoreSnapshotDir, imagePath, opt.FilestoreSnapshot[0].SnapshotID, opt.HavePagesFile, opt.MemoryGeneration != ""); err != nil {
 				return fmt.Errorf("binding process image to filestore snapshot: %w", err)
 			}
 		}
@@ -2043,12 +2102,36 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 	return nil
 }
 
+// validateExtentPublisher distinguishes the standalone flat-image tool from
+// external consumers (including sandboxd) that compose tracked generations.
+func (s *Sandbox) validateExtentPublisher(opts CheckpointOpts) error {
+	switch opts.ExtentPublisher {
+	case "", "external":
+	case "standalone":
+		if !opts.ExtentSnapshot || !s.FlatFilestoreOrigin {
+			return fmt.Errorf("standalone extent publication requires --filestore-extent-snapshot and a lazy flat filestore origin")
+		}
+		if opts.MemoryGeneration != "" || opts.MemoryParent != "" {
+			return fmt.Errorf("standalone extent publication requires a complete process image without memory tracking metadata")
+		}
+	default:
+		return fmt.Errorf("unknown filestore extent publisher %q", opts.ExtentPublisher)
+	}
+	if opts.ExtentSnapshot && (opts.FilestoreSnapshotDir == "" || !opts.SkipFilestorePages || len(opts.FilestoreSnapshotFiles) != 1 || len(opts.FilestoreSnapshotTargets) != 1 || opts.FilestoreSnapshotTargets[0].Path != "/" || len(opts.SplitFSCheckpointPaths) != 0) {
+		return fmt.Errorf("extent publication requires one root filestore snapshot and a local process image")
+	}
+	return nil
+}
+
 // writeExtentImageManifest runs outside the sentry freeze window. The final
 // filestores.json rename and directory fsync commit both local manifests.
-func writeExtentImageManifest(snapshotDir, imageDir, id string, externalPages bool) error {
+func writeExtentImageManifest(snapshotDir, imageDir, id string, externalPages, tracked bool) error {
 	names := []string{checkpointfiles.StateFileName}
 	if externalPages {
 		names = append(names, checkpointfiles.PagesMetadataFileName, checkpointfiles.PagesFileName)
+	}
+	if tracked {
+		names = append(names, "memory-delta.json")
 	}
 	digests := make(map[string]string, len(names))
 	for _, name := range names {
@@ -2068,6 +2151,8 @@ func writeExtentImageManifest(snapshotDir, imageDir, id string, externalPages bo
 	if err != nil {
 		return err
 	}
+	removeMarker := cleanup.Make(func() { _ = os.Remove(marker.Name()) })
+	defer removeMarker.Clean()
 	defer marker.Close()
 	if err := json.NewEncoder(marker).Encode(struct {
 		SnapshotID string            `json:"snapshot_id"`
@@ -2075,7 +2160,11 @@ func writeExtentImageManifest(snapshotDir, imageDir, id string, externalPages bo
 	}{id, digests}); err != nil {
 		return err
 	}
-	return marker.Sync()
+	if err := marker.Sync(); err != nil {
+		return err
+	}
+	removeMarker.Release()
+	return nil
 }
 
 func (s *Sandbox) setCheckpointOptsFiles(conf *config.Config, imagePath string, opts CheckpointOpts, bundles []fscheckpoint.Bundle, opt *control.SaveOpts) error {

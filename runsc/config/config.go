@@ -490,6 +490,10 @@ type Config struct {
 	// Zero preserves the historical defaults of 12 reads and 4 MiB per read.
 	RestoreIOParallelism int    `flag:"restore-io-parallelism"`
 	RestoreIOReadSize    uint64 `flag:"restore-io-read-size"`
+	// RestoreParentPages permits read-only Systrap mappings of immutable
+	// published split pages. The operator guarantees inode immutability.
+	RestoreParentPages string `flag:"restore-parent-pages"`
+
 	// RestoreMapUnit bounds asynchronous restore overmapping. Zero selects
 	// one page in demand mode and 32 MiB during prefetch.
 	RestoreMapUnit uint64 `flag:"restore-map-unit"`
@@ -603,6 +607,11 @@ func (c *Config) PlatformDeviceFor(platform string) string {
 // Config.Override does not validate, so callers must call Validate once they
 // are done overriding.
 func (c *Config) Validate() error {
+	switch c.RestoreParentPages {
+	case "", "off", "immutable":
+	default:
+		return fmt.Errorf("restore-parent-pages must be off or immutable")
+	}
 	if unit := c.RestoreMapUnit; unit != 0 && (unit < uint64(hostarch.PageSize) || unit > 1<<30 || unit&(unit-1) != 0) {
 		return fmt.Errorf("restore-map-unit must be zero or a power of two between %d and 1073741824 bytes", hostarch.PageSize)
 	}

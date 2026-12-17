@@ -751,6 +751,13 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error) 
 	if cm.l.root.conf.MemoryDirtyTracking == "write-protect" {
 		cm.restorer.mainMF.EnableDirtyTracking()
 		cm.restorer.mainMF.SetRestoreGeneration(o.MemoryGeneration)
+		if cm.l.root.conf.RestoreParentPages == "immutable" && o.MemoryGeneration != "" && !o.IndexedPages && o.Background && cm.l.root.conf.RestorePagePrefetch == "none" {
+			if reader, ok := pagesFile.(*stateio.FDReader); ok {
+				if err := reader.EnableParentMapping(); err != nil {
+					return fmt.Errorf("enable parent mappings: %w", err)
+				}
+			}
+		}
 	}
 	timer.Reached("created MemoryFile")
 

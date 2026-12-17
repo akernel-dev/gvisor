@@ -1147,6 +1147,11 @@ func (k *Kernel) ResetFilestoreMappings() error {
 	return k.visitMemoryManagers((*mm.MemoryManager).ResetFilestoreMappings)
 }
 
+// ArmParentCOW protects private restore PMAs before starting tasks.
+func (k *Kernel) ArmParentCOW() error {
+	return k.visitMemoryManagers((*mm.MemoryManager).ArmParentCOW)
+}
+
 // The caller must keep the kernel paused.
 func (k *Kernel) visitMemoryManagers(visit func(*mm.MemoryManager) error) error {
 	visited := make(map[*mm.MemoryManager]struct{})

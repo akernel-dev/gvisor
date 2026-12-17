@@ -783,6 +783,52 @@ type restoreTestReader struct{ *os.File }
 
 func (*restoreTestReader) Verify() error { return nil }
 
+func TestRestoreFailureBeforeKernel(t *testing.T) {
+	for _, parent := range []bool{false, true} {
+		l := &Loader{}
+		l.root.conf = &config.Config{Platform: "systrap", MemoryDirtyTracking: "write-protect", RestorePagePrefetch: "none"}
+		o := RestoreOpts{HavePagesFile: true, Background: true, MemoryGeneration: "G0"}
+		want := "creating statefile reader"
+		if parent {
+			l.root.conf.RestoreParentPages = "immutable"
+			want = "enable parent mappings"
+		}
+		for i := 0; i < 3; i++ {
+			f, err := os.CreateTemp(t.TempDir(), "image")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			if _, err := f.WriteAt([]byte{1}, 0); err != nil {
+				t.Fatal(err)
+			}
+			o.Files = append(o.Files, f)
+		}
+		count := func() int {
+			files, err := os.ReadDir("/proc/self/fd")
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := 0
+			for _, f := range files {
+				target, _ := os.Readlink("/proc/self/fd/" + f.Name())
+				if strings.Contains(target, "runsc-memory") || strings.Contains(target, "/image") {
+					n++
+				}
+			}
+			return n
+		}
+		before := count()
+		cm := containerManager{l: l}
+		if err := cm.Restore(&o, nil); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("restore got %v, want %s", err, want)
+		}
+		if after := count(); after != before {
+			t.Fatalf("restore descriptors %d -> %d", before, after)
+		}
+	}
+}
+
 func TestRestoreRollbackOwnership(t *testing.T) {
 	open := func() *os.File {
 		f, err := os.CreateTemp(t.TempDir(), "restore")

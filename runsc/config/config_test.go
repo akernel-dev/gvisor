@@ -1281,3 +1281,34 @@ func TestFilestoreRestoreModes(t *testing.T) {
 		t.Fatal("invalid mode accepted")
 	}
 }
+
+func TestRestoreParentPages(t *testing.T) {
+	for _, policy := range []string{"off", "immutable", "writable"} {
+		flags := flag.NewFlagSet("restore", flag.ContinueOnError)
+		RegisterFlags(flags)
+		if got := flags.Lookup("restore-parent-pages").Value.String(); got != "off" {
+			t.Fatalf("unexpected default: %q", got)
+		}
+		if err := flags.Parse([]string{"--restore-parent-pages=" + policy}); err != nil {
+			t.Fatal(err)
+		}
+		c, err := NewFromFlags(flags)
+		if policy == "writable" {
+			if err == nil {
+				t.Fatal("accepted writable parent mappings")
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		child := flag.NewFlagSet("child", flag.ContinueOnError)
+		RegisterFlags(child)
+		if err := child.Parse(c.ToFlags()); err != nil {
+			t.Fatal(err)
+		}
+		if got := child.Lookup("restore-parent-pages").Value.String(); got != policy {
+			t.Fatalf("got %q, want %q", got, policy)
+		}
+	}
+}

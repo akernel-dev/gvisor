@@ -67,6 +67,30 @@ func (mm *MemoryManager) ResetFilestoreMappings() error {
 	return nil
 }
 
+// ArmParentCOW is called after loading metadata, before tasks can run.
+// Use the same protection as fork so that CopyOut, atomic operations,
+// writable faults and even read pins must acquire private backing first.
+// Exclude existing aliases and any potentially pinned address space.
+func (mm *MemoryManager) ArmParentCOW() error {
+	mm.activeMu.Lock()
+	defer mm.activeMu.Unlock()
+	if mm.hasPinned || !mm.mf.HasParentMapping() {
+		return nil
+	}
+	for seg := mm.pmas.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		p := seg.ValuePtr()
+		if !p.private || p.file != mm.mf || !p.internalMappings.IsEmpty() || !mm.mf.HasUniqueRef(seg.fileRange()) {
+			continue
+		}
+		mm.unmapASLocked(seg.Range())
+		p.needCOW = true
+		p.parentCOW = true
+		p.effectivePerms.Write = false
+		p.maxPerms.Write = false
+	}
+	return nil
+}
+
 // WriteProtectForDirtyTracking invalidates writable AddressSpace PTEs for
 // main-MemoryFile PMAs so the next guest write after a leave-running checkpoint
 // traps into mm fault handling and marks the written page in MemoryFile.dirty.

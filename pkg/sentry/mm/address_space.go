@@ -58,6 +58,11 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
 	return mm.mapASForAccessLocked(ctx, pseg, ar, platformEffect, hostarch.NoAccess)
 }
 
+// parentMapper is supported by Systrap, which shares the Sentry FD table.
+type parentMapper interface {
+	MapReadOnlyParent(addr hostarch.Addr, fd int, off, length uint64) error
+}
+
 // mapASForAccessLocked distinguishes faults from speculative population.
 // +checklocksread:mm.activeMu
 func (mm *MemoryManager) mapASForAccessLocked(ctx context.Context, pseg pmaIterator, ar hostarch.AddrRange, platformEffect memmap.MMapPlatformEffect, access hostarch.AccessType) error {
@@ -112,6 +117,24 @@ func (mm *MemoryManager) mapASForAccessLocked(ctx context.Context, pseg pmaItera
 			if perms.Write {
 				pmaMapAR = pmaAR.Intersect(ar)
 				mm.mf.MarkDirty(pseg.fileRangeOf(pmaMapAR))
+			}
+		}
+		if pma.parentCOW && perms == hostarch.Read && platformEffect == memmap.PlatformEffectDefault {
+			if mapper, ok := mm.as.(parentMapper); ok {
+				fr := pseg.fileRangeOf(pmaMapAR)
+				mapped, err := mm.mf.WithParentMapping(fr, func(fd int, off uint64) error {
+					return mapper.MapReadOnlyParent(pmaMapAR.Start, fd, off, fr.Length())
+				})
+				if err != nil {
+					return err
+				}
+				if mapped {
+					if ctx.Killed() {
+						return linuxerr.EINTR
+					}
+					pseg = pseg.NextSegment()
+					continue
+				}
 			}
 		}
 		if perms.Any() { // MapFile precondition

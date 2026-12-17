@@ -623,6 +623,12 @@ func (r *restorer) restore(l *Loader) error {
 		}
 	}
 
+	if r.mainMF.HasParentMapping() {
+		if err := l.k.ArmParentCOW(); err != nil {
+			return fmt.Errorf("protect parent pages: %w", err)
+		}
+	}
+
 	for _, mf := range restoreMnts.mfmap {
 		if mf.UsesLazyFilestore() {
 			if err := l.k.ResetFilestoreMappings(); err != nil {

@@ -65,14 +65,14 @@ func (r *countingReader) Wait(cs []stateio.Completion, n int) ([]stateio.Complet
 	return cs, err
 }
 
-func restoreHugeMapping(t *testing.T, ctx context.Context) (*MemoryManager, hostarch.Addr) {
-	mm, addr, _ := restoreCountedMapping(t, ctx)
+func restoreHugeMapping(t *testing.T, ctx context.Context, parent bool) (*MemoryManager, hostarch.Addr) {
+	mm, addr, _ := restoreCountedMapping(t, ctx, parent)
 	return mm, addr
 }
 
 // restoreCountedMapping checkpoints a real anonymous huge PMA, then reconnects
 // the PMA to a fresh demand-loaded MemoryFile at its original file offset.
-func restoreCountedMapping(t *testing.T, ctx context.Context) (*MemoryManager, hostarch.Addr, *countingReader) {
+func restoreCountedMapping(t *testing.T, ctx context.Context, parent bool) (*MemoryManager, hostarch.Addr, *countingReader) {
 	t.Helper()
 	if hostarch.HugePageSize != 2<<20 {
 		t.Skip("requires 2 MiB huge pages")
@@ -114,9 +114,19 @@ func restoreCountedMapping(t *testing.T, ctx context.Context) (*MemoryManager, h
 	if err != nil {
 		t.Fatal(err)
 	}
-	reader := &countingReader{AsyncReader: stateio.NewPagesFileFDReaderDefault(int32(fd))}
+	reader := stateio.NewPagesFileFDReaderDefault(int32(fd))
+	if parent {
+		if err := reader.EnableParentMapping(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	counted := &countingReader{AsyncReader: reader}
+	var input stateio.AsyncReader = counted
+	if parent {
+		input = reader
+	}
 	done := make(chan error, 1)
-	loader, err := pgalloc.StartAsyncPagesFileLoadWithOptions(reader, func(err error) { done <- err }, nil, pgalloc.AsyncPagesFileLoadOptions{Prefetch: false})
+	loader, err := pgalloc.StartAsyncPagesFileLoadWithOptions(input, func(err error) { done <- err }, nil, pgalloc.AsyncPagesFileLoadOptions{Prefetch: false})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,12 +157,20 @@ func restoreCountedMapping(t *testing.T, ctx context.Context) (*MemoryManager, h
 	seg.ValuePtr().file = dst
 	seg.ValuePtr().internalMappings = safemem.BlockSeq{}
 	mm.activeMu.Unlock()
-	return mm, addr, reader
+	if parent {
+		if err := mm.ArmParentCOW(); err != nil {
+			t.Fatal(err)
+		}
+		if _, cow := pmaAt(t, mm, addr); !cow {
+			t.Fatal("parent protection was not armed")
+		}
+	}
+	return mm, addr, counted
 }
 
 func TestDemandInternalReadBounds(t *testing.T) {
 	ctx := contexttest.Context(t)
-	mm, a, r := restoreCountedMapping(t, ctx)
+	mm, a, r := restoreCountedMapping(t, ctx, false)
 	var b [2]byte
 	if _, err := mm.CopyIn(ctx, a+1, b[:1], usermem.IOOpts{}); err != nil || b[0] != 0xab || r.bytes.Load() != hostarch.PageSize {
 		t.Fatalf("scalar read %x, %v fetched %d", b, err, r.bytes.Load())
@@ -168,14 +186,143 @@ func TestDemandInternalReadBounds(t *testing.T) {
 	}
 }
 
+func TestParentCOWVMABoundary(t *testing.T) {
+	for _, op := range []string{"pinFirst", "writeFirst", "multiVMA", "fork", "move"} {
+		t.Run(op, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			parent, addr := restoreHugeMapping(t, ctx, true)
+			mm := parent
+			var err error
+			switch op {
+			case "fork":
+				mm, err = parent.Fork(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer mm.DecUsers(ctx)
+			case "move":
+				addr, err = mm.MRemap(ctx, addr, hostarch.HugePageSize, hostarch.HugePageSize, MRemapOpts{Move: MRemapMustMove, NewAddr: 64 << 20})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			const page = hostarch.PageSize
+			if err := mm.MProtect(addr, page, hostarch.Read, false); err != nil {
+				t.Fatal(err)
+			}
+			neighbor := addr + page
+			if op == "pinFirst" || op == "multiVMA" {
+				end := neighbor
+				if op == "multiVMA" {
+					end += page
+				}
+				pins, err := mm.Pin(ctx, hostarch.AddrRange{addr, end}, hostarch.Read, false)
+				defer Unpin(pins)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := mm.HandleUserFault(ctx, neighbor, hostarch.Write, 0); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if _, err := mm.CopyOut(ctx, neighbor, []byte{7}, usermem.IOOpts{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mm.activeMu.RLock()
+			ro := mm.pmas.FindSegment(addr).ValuePtr().effectivePerms
+			rw := mm.pmas.FindSegment(neighbor).ValuePtr().effectivePerms
+			mm.activeMu.RUnlock()
+			if ro.Write || !rw.Write {
+				t.Fatalf("permissions across mprotect: %v / %v", ro, rw)
+			}
+			// Exercise cached scalar and vector copies after takeover.
+			if err := mm.mf.AwaitLoadAll(); err != nil {
+				t.Fatal(err)
+			}
+			var b [1]byte
+			if _, err := mm.CopyIn(ctx, addr, b[:], usermem.IOOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := mm.CopyOut(ctx, addr, []byte{1}, usermem.IOOpts{}); n != 0 || err == nil {
+				t.Fatalf("protected CopyOut: %d, %v", n, err)
+			}
+			ars := hostarch.AddrRangeSeqFromSlice([]hostarch.AddrRange{{neighbor, neighbor + 1}, {addr, addr + 1}})
+			src := safemem.BlockSeqReader{Blocks: safemem.BlockSeqOf(safemem.BlockFromSafeSlice([]byte{2, 3}))}
+			if n, err := mm.CopyOutFrom(ctx, ars, &src, usermem.IOOpts{}); n != 1 || err == nil {
+				t.Fatalf("vector write: %d, %v", n, err)
+			}
+			if _, err := mm.CopyIn(ctx, addr, b[:], usermem.IOOpts{}); err != nil || b[0] != 0xab {
+				t.Fatalf("protected byte: %x, %v", b, err)
+			}
+			if _, err := mm.CopyIn(ctx, neighbor, b[:], usermem.IOOpts{}); err != nil || b[0] != 2 {
+				t.Fatalf("neighbor: %x, %v", b, err)
+			}
+			if mm != parent {
+				if _, err := parent.CopyIn(ctx, neighbor, b[:], usermem.IOOpts{}); err != nil || b[0] != 0xab {
+					t.Fatalf("parent changed: %x, %v", b, err)
+				}
+			}
+		})
+	}
+}
+
 func TestDecommitDemandHugePage(t *testing.T) {
 	ctx := contexttest.Context(t)
-	mm, addr := restoreHugeMapping(t, ctx)
+	mm, addr := restoreHugeMapping(t, ctx, false)
 	target := addr + hostarch.HugePageSize/2
 	if err := mm.Decommit(target, hostarch.PageSize); err != nil {
 		t.Fatal(err)
 	}
 	checkDecommittedPage(t, ctx, mm, target)
+}
+
+func TestDecommitParentHugePage(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm, addr := restoreHugeMapping(t, ctx, true)
+	target := addr + hostarch.HugePageSize/2
+	if err := mm.Decommit(target, hostarch.PageSize); err != nil {
+		t.Fatal(err)
+	}
+	// Check both neighbors before CopyIn materializes their local backing.
+	for _, neighbor := range []hostarch.Addr{target - hostarch.PageSize, target + hostarch.PageSize} {
+		mm.activeMu.RLock()
+		seg := mm.pmas.FindSegment(neighbor)
+		if !seg.Ok() || !seg.ValuePtr().parentCOW || !seg.ValuePtr().needCOW {
+			mm.activeMu.RUnlock()
+			t.Fatalf("lost parent sharing at %#x", neighbor)
+		}
+		fr := seg.fileRangeOf(hostarch.AddrRange{Start: neighbor, End: neighbor + hostarch.PageSize})
+		var b [1]byte
+		mapped, err := mm.mf.WithParentMapping(fr, func(fd int, off uint64) error {
+			_, err := unix.Pread(fd, b[:], int64(off))
+			return err
+		})
+		mm.activeMu.RUnlock()
+		if err != nil || !mapped || b[0] != 0xab {
+			t.Fatalf("parent page at %#x: mapped=%t byte=%#x err=%v", neighbor, mapped, b[0], err)
+		}
+	}
+	checkDecommittedPage(t, ctx, mm, target)
+}
+
+func TestEagerForkOfParentMapping(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm, addr := restoreHugeMapping(t, ctx, true)
+	mm.mappingMu.Lock()
+	mm.vmas.FindSegment(addr).ValuePtr().eagerForkCopy = true
+	mm.mappingMu.Unlock()
+	child, err := mm.Fork(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.DecUsers(ctx)
+	child.activeMu.RLock()
+	defer child.activeMu.RUnlock()
+	p := child.pmas.FindSegment(addr).ValuePtr()
+	if p.needCOW || p.parentCOW || p.effectivePerms != hostarch.ReadWrite || p.maxPerms != hostarch.AnyAccess {
+		t.Fatalf("unexpected eager copy permissions: needCOW=%t parentCOW=%t effective=%v max=%v", p.needCOW, p.parentCOW, p.effectivePerms, p.maxPerms)
+	}
 }
 
 func checkDecommittedPage(t *testing.T, ctx context.Context, mm *MemoryManager, target hostarch.Addr) {
@@ -226,7 +373,7 @@ func (as *demandAddressSpace) MapFile(_ hostarch.Addr, f memmap.File, fr memmap.
 
 func TestMapUnitAcrossPMAs(t *testing.T) {
 	ctx := contexttest.Context(t)
-	mm, addr := restoreHugeMapping(t, ctx)
+	mm, addr := restoreHugeMapping(t, ctx, false)
 	// The first PMA has no load policy. The second must still limit the
 	// mapped and awaited range to the single requested page.
 	first, err := mm.MMap(ctx, memmap.MMapOpts{

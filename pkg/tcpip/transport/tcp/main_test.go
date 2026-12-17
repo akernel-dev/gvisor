@@ -17,6 +17,7 @@ package tcp
 import (
 	"bytes"
 	"context"
+	"net/netip"
 	"os"
 	"testing"
 	"time"
@@ -98,7 +99,7 @@ func TestTimeWaitDoesNotExpireWhileStackPaused(t *testing.T) {
 	s := stack.New(stack.Options{Clock: clock, NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
 	defer s.Destroy()
 	ep := newEndpoint(s, s.TransportProtocolInstance(ProtocolNumber).(*protocol), header.IPv4ProtocolNumber, &waiter.Queue{})
-	ep.ID = stack.TransportEndpointID{LocalPort: 1234}
+	ep.ID = stack.TransportEndpointID{Local: netip.AddrPortFrom(netip.Addr{}, 1234)}
 	if err := s.RegisterTransportEndpoint([]tcpip.NetworkProtocolNumber{header.IPv4ProtocolNumber}, ProtocolNumber, ep.ID, ep, ports.Flags{}, 0); err != nil {
 		t.Fatal(err)
 	}

@@ -420,10 +420,12 @@ func TestCreateSysmsgThreadDeadClone(t *testing.T) {
 	}
 	go func() {
 		req := (<-s.requests).(requestThread)
-		req.thread <- &thread{
-			tgid:          1 << 30,
-			tid:           1 << 30,
-			sysmsgStackID: id,
+		req.result <- threadResult{
+			thread: &thread{
+				tgid:          1 << 30,
+				tid:           1 << 30,
+				sysmsgStackID: id,
+			},
 		}
 	}()
 
@@ -451,10 +453,10 @@ func TestSyscallThreadKillMarksSubprocessDead(t *testing.T) {
 	if err := s.createSysmsgThread(); !errors.Is(err, errDeadSubprocess) {
 		t.Fatalf("createSysmsgThread got error %v, want %v", err, errDeadSubprocess)
 	}
-	req := requestThread{thread: make(chan *thread, 1)}
+	req := requestThread{result: make(chan threadResult, 1)}
 	s.handlePtraceSyscallRequest(req)
-	if got := <-req.thread; got != nil {
-		t.Fatalf("handlePtraceSyscallRequest got %v, want nil when subprocess is dead", got)
+	if got := <-req.result; got.thread != nil || got.err != nil {
+		t.Fatalf("handlePtraceSyscallRequest got %+v, want zero result when subprocess is dead", got)
 	}
 }
 

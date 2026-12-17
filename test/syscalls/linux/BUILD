@@ -5472,6 +5472,7 @@ cc_binary(
         "//test/util:mount_util",
         "//test/util:posix_error",
         "//test/util:temp_path",
+        "//test/util:temp_umask",
         "//test/util:test_main",
         "//test/util:test_util",
         "//test/util:thread_util",

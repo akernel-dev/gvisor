@@ -1238,6 +1238,19 @@ func (fs *Filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	return nil
 }
 
+// setStat takes a write reference on the mount used for this operation. The
+// same inode may be reachable through both writable and read-only mounts.
+func (d *Dentry) setStat(ctx context.Context, mnt *vfs.Mount, creds *auth.Credentials, opts vfs.SetStatOptions) error {
+	if opts.Stat.Mask == 0 {
+		return nil
+	}
+	if err := mnt.CheckBeginWrite(); err != nil {
+		return err
+	}
+	defer mnt.EndWrite()
+	return d.inode.SetStat(ctx, mnt.Filesystem(), creds, opts)
+}
+
 // SetStatAt implements vfs.FilesystemImpl.SetStatAt.
 func (fs *Filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.SetStatOptions) error {
 	fs.mu.RLock()
@@ -1251,7 +1264,6 @@ func (fs *Filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts
 		fs.mu.RUnlock()
 		return nil
 	}
-	var mnt *vfs.Mount
 	if opts.Stat.Mask&linux.STATX_SIZE != 0 {
 		if d.isDir() {
 			fs.mu.RUnlock()
@@ -1272,11 +1284,13 @@ func (fs *Filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts
 				return err
 			}
 		}
-		mnt = rp.Mount()
-		if err := mnt.CheckBeginWrite(); err != nil {
-			fs.mu.RUnlock()
-			return err
-		}
+	}
+	mnt := rp.Mount()
+	if err := mnt.CheckBeginWrite(); err != nil {
+		fs.mu.RUnlock()
+		return err
+	}
+	if opts.Stat.Mask&linux.STATX_SIZE != 0 {
 		if err := rp.CheckLandlockSetStat(ctx, d.VFSDentry(), linux.ModeRegular, &opts); err != nil {
 			mnt.EndWrite()
 			fs.mu.RUnlock()
@@ -1284,9 +1298,7 @@ func (fs *Filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts
 		}
 	}
 	err = d.inode.SetStat(ctx, fs.VFSFilesystem(), rp.Credentials(), opts)
-	if mnt != nil {
-		mnt.EndWrite()
-	}
+	mnt.EndWrite()
 	fs.mu.RUnlock()
 	if err != nil {
 		return err

@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"strconv"
 	"sync"
@@ -292,8 +293,12 @@ type containerManager struct {
 	// l is the loader that creates containers and sandboxes.
 	l *Loader
 
-	// restorer is set when the sandbox in being restored. It stores the state
-	// of all containers and perform all actions required by restore.
+	// restoreMu serializes root and subcontainer admission through validation,
+	// registration and rollback. It precedes Loader.mu in lock order.
+	restoreMu sync.Mutex
+
+	// restorer is set when the sandbox is being restored. It stores the state
+	// of all containers and performs all actions required by restore.
 	restorer *restorer
 }
 
@@ -563,12 +568,30 @@ type RestoreOpts struct {
 	// FilePayload contains, in order:
 	// 1. checkpoint state file.
 	// 2. optional checkpoint pages metadata file.
-	// 3. optional checkpoint pages file.
-	// 4. optional platform device file.
+	// 3. optional checkpoint pages file (or pages_index.bin when IndexedPages is true).
+	// 4. optional read-only CAS pack files (PagesPackCount entries when IndexedPages is true).
+	// 5. optional platform device file (always last when HaveDeviceFile is true).
 	urpc.FilePayload
 	HavePagesFile  bool
 	HaveDeviceFile bool
 	Background     bool
+
+	// IndexedPages indicates that FilePayload[2] is pages_index.bin and
+	// FilePayload[3 : 3+PagesPackCount] are immutable read-only pack FDs.
+	IndexedPages   bool `json:"indexed_pages"`
+	PagesPackCount int  `json:"pages_pack_count"`
+
+	// FilestoreCAS indicates that the root writable-layer filestore baseline is
+	// supplied via RestoreOpts.FilePayload as `filestore_index.bin` followed by
+	// FilestoreCASPackCount read-only CAS pack FDs (immediately after pages FDs).
+	FilestoreCAS          bool `json:"filestore_cas"`
+	FilestoreCASPackCount int  `json:"filestore_cas_pack_count"`
+
+	// FilestoreBaselineFile indicates that a single read-only complete
+	// filestore-0 baseline FD is supplied in RestoreOpts.FilePayload
+	// (immediately after pages FDs), enabling deferred baseline binding for
+	// pre-warmed sandboxes.
+	FilestoreBaselineFile bool `json:"filestore_baseline_file"`
 
 	// If UseCheckpointGofer is true, the first file in FilePayload is a Unix
 	// domain socket connected to a URPC server implementing
@@ -582,11 +605,51 @@ type RestoreOpts struct {
 	SplitFSRestore bool `json:"split_fsrestore"`
 }
 
+// validate checks the wire layout before transferring any descriptors.
+func (o *RestoreOpts) validate(conf *config.Config) error {
+	baseline := o.FilestoreCAS || o.FilestoreBaselineFile
+	if o.UseCheckpointGofer && (baseline || o.IndexedPages) {
+		return fmt.Errorf("a checkpoint gofer cannot supply local indexes or baselines")
+	}
+	if baseline && conf.Platform != "systrap" {
+		return fmt.Errorf("a donated filestore baseline requires systrap")
+	}
+	if baseline && (conf.FilestoreLazyRestore == config.RestoreLazy || conf.FilestoreAdoptDir != "") {
+		return fmt.Errorf("a donated root filestore baseline conflicts with a create-time baseline")
+	}
+	if o.FilestoreCAS && o.FilestoreBaselineFile {
+		return fmt.Errorf("cannot specify both CAS and complete filestore baselines")
+	}
+	if o.IndexedPages && !o.HavePagesFile {
+		return fmt.Errorf("indexed restore requires split pages")
+	}
+	if o.PagesPackCount < 0 || o.PagesPackCount > len(o.Files) || (o.PagesPackCount != 0 && !o.IndexedPages) ||
+		o.FilestoreCASPackCount < 0 || o.FilestoreCASPackCount > len(o.Files) || (o.FilestoreCASPackCount != 0 && !o.FilestoreCAS) {
+		return fmt.Errorf("invalid restore pack counts")
+	}
+	want := 1 + o.PagesPackCount + o.FilestoreCASPackCount
+	if o.HavePagesFile && !o.UseCheckpointGofer {
+		want += 2
+	}
+	if baseline {
+		want++
+	}
+	if o.HaveDeviceFile {
+		want++
+	}
+	if len(o.Files) != want {
+		return fmt.Errorf("got %d restore descriptors, want %d", len(o.Files), want)
+	}
+	return nil
+}
+
 // Restore loads a container from a statefile.
 // The container's current kernel is destroyed, a restore environment is
 // created, and the kernel is recreated with the restore state file. The
 // container then sends the signal to start.
 func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error) {
+	cm.restoreMu.Lock()
+	defer cm.restoreMu.Unlock()
 	timer := starttime.Timer("Restore")
 	timer.Reached("cm.Restore RPC")
 	log.Debugf("containerManager.Restore")
@@ -598,6 +661,7 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error) 
 	if cm.l.state != created {
 		return fmt.Errorf("cannot restore a container in state=%s", cm.l.state)
 	}
+	cm.l.restoreDone = sync.NewCond(&cm.l.mu)
 	defer func() {
 		if retErr != nil {
 			cu.Clean() // Release `cm.l.mu` as onRestoreFailed will acquire it.
@@ -615,8 +679,8 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error) 
 		return fmt.Errorf("filesystem restore files were donated during sandbox creation, but split filesystem restore was not requested")
 	}
 
-	if len(o.Files) == 0 {
-		return fmt.Errorf("at least one file must be passed to Restore")
+	if err := o.validate(cm.l.root.conf); err != nil {
+		return err
 	}
 
 	stateFile, pagesMetadata, pagesFile, err := getRestoreReaders(o)
@@ -642,6 +706,38 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error) 
 		timer:      timer,
 	}
 
+	if o.FilestoreCAS || o.FilestoreBaselineFile {
+		nextFDIdx := 1
+		if o.HavePagesFile {
+			nextFDIdx = 3
+			if o.IndexedPages {
+				nextFDIdx += o.PagesPackCount
+			}
+		}
+		if o.FilestoreCAS {
+			idxFD, err := o.ReleaseFD(nextFDIdx)
+			if err != nil {
+				return fmt.Errorf("releasing filestore CAS index FD: %w", err)
+			}
+			cm.restorer.filestoreCASIndex = idxFD.ReleaseToFile("filestore-cas-index")
+			nextFDIdx++
+			cm.restorer.filestoreCASPacks = make([]*os.File, 0, o.FilestoreCASPackCount)
+			for i := 0; i < o.FilestoreCASPackCount; i++ {
+				pf, err := o.ReleaseFD(nextFDIdx + i)
+				if err != nil {
+					return fmt.Errorf("releasing filestore CAS pack FD %d: %w", i, err)
+				}
+				cm.restorer.filestoreCASPacks = append(cm.restorer.filestoreCASPacks, pf.ReleaseToFile(fmt.Sprintf("filestore-cas-pack-%d", i)))
+			}
+		} else {
+			baseFD, err := o.ReleaseFD(nextFDIdx)
+			if err != nil {
+				return fmt.Errorf("releasing filestore baseline FD: %w", err)
+			}
+			cm.restorer.filestoreBaselineFile = baseFD.ReleaseToFile("filestore-baseline")
+		}
+	}
+
 	// Create the main MemoryFile.
 	cm.restorer.mainMF, err = createMemoryFile(cm.l.root.conf.AppHugePages, cm.l.hostTHP)
 	if err != nil {
@@ -650,7 +746,6 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error) 
 	timer.Reached("created MemoryFile")
 
 	if o.HavePagesFile {
-		// This immediately starts loading the main MemoryFile asynchronously.
 		cm.restorer.asyncMFLoader = kernel.NewAsyncMFLoader(pagesMetadata, pagesFile, cm.restorer.mainMF, timer.Fork("PagesFileLoader")) // transfers ownership
 		pagesMetadata = nil
 		pagesFile = nil
@@ -663,12 +758,6 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error) 
 	}
 	stateFile = nil
 	timer.Reached("created statefile reader")
-
-	cm.l.restoreDone = sync.NewCond(&cm.l.mu)
-	cm.l.state = restoringUnstarted
-
-	// Release `cm.l.mu`.
-	cu.Clean()
 
 	if o.HaveDeviceFile {
 		cm.restorer.deviceFile, err = o.ReleaseFD(len(o.Files) - 1)
@@ -710,7 +799,13 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error) 
 		return fmt.Errorf("runsc version does not match across checkpoint restore, checkpoint: %v current: %v", checkpointVersion, currentVersion)
 	}
 	timer.Reached("restorer initialized")
-	return cm.restorer.restoreContainerInfo(cm.l, &cm.l.root)
+	r := cm.restorer
+	r.registerRoot(cm.l)
+	cu.Clean()
+	if r.totalContainers == 1 {
+		return r.restore(cm.l)
+	}
+	return nil
 }
 
 func getRestoreReaders(o *RestoreOpts) (io.ReadCloser, io.ReadCloser, stateio.AsyncReader, error) {
@@ -747,6 +842,40 @@ func getRestoreReadersForLocalCheckpointFiles(o *RestoreOpts) (io.ReadCloser, io
 	pagesFile, err := o.ReleaseFD(2)
 	if err != nil {
 		return nil, nil, nil, err
+	}
+	if o.IndexedPages {
+		if o.PagesPackCount < 0 {
+			pagesFile.Close()
+			return nil, nil, nil, fmt.Errorf("invalid PagesPackCount: %d", o.PagesPackCount)
+		}
+		packFiles := make([]*fd.FD, 0, o.PagesPackCount)
+		closePacks := func() {
+			pagesFile.Close()
+			for _, pf := range packFiles {
+				pf.Close()
+			}
+		}
+		for i := 0; i < o.PagesPackCount; i++ {
+			pf, err := o.ReleaseFD(3 + i)
+			if err != nil {
+				closePacks()
+				return nil, nil, nil, fmt.Errorf("release CAS pack FD %d: %w", i, err)
+			}
+			packFiles = append(packFiles, pf)
+		}
+		packFDs := make([]int32, len(packFiles))
+		for i, pf := range packFiles {
+			packFDs[i] = int32(pf.Release())
+		}
+		idxReader, err := stateio.NewPagesFileIndexedReaderDefault(int32(pagesFile.Release()), packFDs)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("creating indexed pages reader: %w", err)
+		}
+		cu.Release()
+		return stateFile,
+			stateio.NewBufioReadCloser(pagesMetadataFile),
+			idxReader,
+			nil
 	}
 	cu.Release()
 	// //pkg/state/wire reads one byte at a time; buffer reads from
@@ -812,26 +941,32 @@ func (cm *containerManager) onRestoreFailed(err error) {
 	cm.l.mu.Lock()
 	cm.l.state = restoreFailed
 	cm.l.restoreErr = err
+	r := cm.restorer
+	if r != nil {
+		r.closeFilestoreBaselines()
+	}
+	cm.restorer = nil
 	cm.l.mu.Unlock()
 	cm.l.restoreDone.Broadcast()
-	cm.restorer = nil
 }
 
 func (cm *containerManager) onRestoreDone(s Savings) {
 	cm.l.mu.Lock()
 	cm.l.state = restored
 	cm.l.savings = s
+	cm.restorer = nil
 	cm.l.mu.Unlock()
 	cm.l.restoreDone.Broadcast()
-	cm.restorer = nil
 }
 
 func (cm *containerManager) RestoreSubcontainer(args *StartArgs, _ *struct{}) (retErr error) {
 	log.Debugf("containerManager.RestoreSubcontainer, cid: %s, args: %+v", args.CID, args)
+	cm.restoreMu.Lock()
+	defer cm.restoreMu.Unlock()
 	cm.l.mu.Lock()
-	state := cm.l.state
+	state, r := cm.l.state, cm.restorer
 	cm.l.mu.Unlock()
-	if state != restoringUnstarted {
+	if state != restoringUnstarted || r == nil {
 		return fmt.Errorf("sandbox is not being restored, cannot restore subcontainer: state=%s", state)
 	}
 	defer func() {
@@ -906,7 +1041,7 @@ func (cm *containerManager) RestoreSubcontainer(args *StartArgs, _ *struct{}) (r
 		return fmt.Errorf("error dup'ing gofer files: %w", err)
 	}
 
-	err = cm.restorer.restoreSubcontainer(args.Spec, args.Conf, cm.l, args.CID, stdios, goferFDs, goferFilestoreFDs, devGoferFD, args.GoferMountConfs)
+	err = r.restoreSubcontainer(args.Spec, args.Conf, cm.l, args.CID, stdios, goferFDs, goferFilestoreFDs, devGoferFD, args.GoferMountConfs)
 	if err != nil {
 		log.Debugf("containerManager.RestoreSubcontainer failed, cid: %s, args: %+v, err: %v", args.CID, args, err)
 		return err

@@ -42,7 +42,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sentry/watchdog"
 	"gvisor.dev/gvisor/pkg/state/statefile"
-	"gvisor.dev/gvisor/pkg/sync"
+
 	"gvisor.dev/gvisor/pkg/timing"
 	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/boot/pprof"
@@ -235,7 +235,6 @@ func newProcInternalData(conf *config.Config, spec *specs.Spec) *proc.InternalDa
 // all containers and triggers the full sandbox restore after the last
 // container is restored.
 type restorer struct {
-	mu sync.Mutex
 
 	// totalContainers is the number of containers expected to be restored in
 	// the sandbox. Sandbox restore can only happen, after all containers have
@@ -285,6 +284,37 @@ type restorer struct {
 
 	// rootFsOutputTar is the file to write the rootfs upper layer tar archive to.
 	rootFsOutputTar *os.File
+
+	// Optional deferred filestore baseline FDs donated at Restore time (M3 CAS
+	// extent packs or M5 pre-warmed sandbox deferred baseline binding).
+	filestoreCASIndex     *os.File
+	filestoreCASPacks     []*os.File
+	filestoreBaselineFile *os.File
+}
+
+func (r *restorer) closeFilestoreBaselines() {
+	if r.filestoreCASIndex != nil {
+		_ = r.filestoreCASIndex.Close()
+		r.filestoreCASIndex = nil
+	}
+	for _, pf := range r.filestoreCASPacks {
+		if pf != nil {
+			_ = pf.Close()
+		}
+	}
+	r.filestoreCASPacks = nil
+	if r.filestoreBaselineFile != nil {
+		_ = r.filestoreBaselineFile.Close()
+		r.filestoreBaselineFile = nil
+	}
+}
+
+// registerRoot publishes admission only after the metadata and root are ready.
+// The caller holds cm.restoreMu and l.mu.
+// +checklocks:l.mu
+func (r *restorer) registerRoot(l *Loader) {
+	r.containers = append(r.containers, &l.root)
+	l.state = restoringUnstarted
 }
 
 // restoreSubcontainer restores a subcontainer.
@@ -306,9 +336,6 @@ func (r *restorer) restoreSubcontainer(spec *specs.Spec, conf *config.Config, l 
 
 // restoreContainerInfo restores a container.
 func (r *restorer) restoreContainerInfo(l *Loader, info *containerInfo) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	for _, container := range r.containers {
 		if container.containerName == info.containerName {
 			return fmt.Errorf("container %q already restored", info.containerName)
@@ -471,7 +498,20 @@ func (r *restorer) restore(l *Loader) error {
 	for _, cont := range r.containers {
 		// TODO(b/298078576): Need to process hints here probably
 		mntr := l.newContainerMounter(cont)
-		if err = mntr.configureRestore(&restoreMnts); err != nil {
+		var (
+			deferredBase *os.File
+			casIdx       *os.File
+			casPacks     []*os.File
+		)
+		if cont == &l.root {
+			deferredBase = r.filestoreBaselineFile
+			casIdx = r.filestoreCASIndex
+			casPacks = r.filestoreCASPacks
+			r.filestoreBaselineFile = nil
+			r.filestoreCASIndex = nil
+			r.filestoreCASPacks = nil
+		}
+		if err = mntr.configureRestore(&restoreMnts, deferredBase, casIdx, casPacks); err != nil {
 			return fmt.Errorf("configuring filesystem restore: %v", err)
 		}
 
@@ -546,6 +586,15 @@ func (r *restorer) restore(l *Loader) error {
 				return err
 			}
 			r.timer.Reached("MFs loaded")
+		}
+	}
+
+	for _, mf := range restoreMnts.mfmap {
+		if mf.UsesLazyFilestore() {
+			if err := l.k.ResetFilestoreMappings(); err != nil {
+				return fmt.Errorf("reset filestore mappings: %w", err)
+			}
+			break
 		}
 	}
 

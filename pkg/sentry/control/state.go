@@ -71,6 +71,7 @@ type State struct {
 // FilestoreSnapshotTarget identifies one filestore snapshot destination for
 // the Save RPC's FilePayload.
 type FilestoreSnapshotTarget struct {
+	SnapshotID string                `json:"snapshot_id,omitempty"`
 	ResourceID checkpoint.ResourceID `json:"resource_id"`
 	// Name is the artifact file name the destination will get in the
 	// snapshot directory (e.g. "filestore-0"); it is recorded in the
@@ -178,8 +179,7 @@ func ConvertToStateSaveOpts(o *SaveOpts) (*state.SaveOpts, error) {
 		CudaCheckpointSequential:       o.CudaCheckpointSequential,
 	}
 	if err := setSaveOpts(o, saveOpts); err != nil {
-		saveOpts.Close()
-		return nil, err
+		return nil, errors.Join(err, saveOpts.Close())
 	}
 	return saveOpts, nil
 }
@@ -277,9 +277,10 @@ func setSaveOptsForLocalCheckpointFiles(o *SaveOpts, saveOpts *state.SaveOpts) e
 			return err
 		}
 		saveOpts.FilestoreSnapshots = append(saveOpts.FilestoreSnapshots, checkpoint.FilestoreSnapshot{
-			ID:   t.ResourceID,
-			Name: t.Name,
-			Dest: dest.ReleaseToFile("filestore snapshot dest"),
+			SnapshotID: t.SnapshotID,
+			ID:         t.ResourceID,
+			Name:       t.Name,
+			Dest:       saveOpts.OwnFilestoreFile(dest.ReleaseToFile("filestore snapshot dest")),
 		})
 	}
 	if haveFilestoreSidecar {
@@ -287,7 +288,7 @@ func setSaveOptsForLocalCheckpointFiles(o *SaveOpts, saveOpts *state.SaveOpts) e
 		if err != nil {
 			return err
 		}
-		saveOpts.FilestoreSidecar = sidecar.ReleaseToFile("filestore sidecar")
+		saveOpts.FilestoreSidecar = saveOpts.OwnFilestoreFile(sidecar.ReleaseToFile("filestore sidecar"))
 	}
 	return nil
 }

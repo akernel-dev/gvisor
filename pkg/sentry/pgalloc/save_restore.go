@@ -168,6 +168,8 @@ func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) 
 
 // SaveOpts provides options to MemoryFile.SaveTo().
 type SaveOpts struct {
+	// MemoryDelta enables tracked, packed page capture for the main MemoryFile.
+	MemoryDelta *MemoryDelta
 	// If PagesFile is not nil, then page contents will be written to PagesFile
 	// rather than to w.
 	PagesFile *AsyncPagesFileSave
@@ -192,6 +194,17 @@ type SaveOpts struct {
 	// out-of-band (e.g. by snapshotting the host file) instead of being
 	// serialized into the checkpoint.
 	ExternalContent bool
+
+	// SkipColdPages controls input I/O. A tracked MemoryDelta always
+	// inherits clean runs from the matching generation, including resident
+	// pages. When false, await all input even for those inherited runs.
+	SkipColdPages bool
+
+	// ColdPassthrough is the standalone, untracked split-stream mapping
+	// used by pgalloc tests. With SkipColdPages it forwards only unstarted
+	// demand reads at their original input offsets. Tracked captures use
+	// MemoryDelta.Inherited and the generation layout instead.
+	ColdPassthrough *[]ColdPassthroughRange
 }
 
 // externalContentInfoLocked returns the exact size and sampled fingerprint to
@@ -248,27 +261,51 @@ func (f *MemoryFile) BeginSaveWindow() {
 // SaveTo(ExternalContent) is called on the same MemoryFile afterwards. Both
 // the backing file and dst must be on a filesystem supporting reflink
 // (e.g. XFS/btrfs); otherwise this fails loudly (EOPNOTSUPP/EXDEV).
-func (f *MemoryFile) SnapshotToFd(dst *os.File) (size uint64, fingerprint string, err error) {
+func (f *MemoryFile) SnapshotToFd(dst *os.File, snapshotID string) (size uint64, fingerprint string, delta *checkpoint.FilestoreDelta, err error) {
 	if f.file == nil {
-		return 0, "", fmt.Errorf("MemoryFile %p has no backing file to snapshot", f)
+		return 0, "", nil, fmt.Errorf("MemoryFile %p has no backing file to snapshot", f)
 	}
+	// An embedded restore can leave holes in the live inode until demanded.
+	// A lazy external baseline instead records unmaterialized ranges in its layer.
+	if f.lazy == nil {
+		if snapshotID != "" {
+			return 0, "", nil, fmt.Errorf("extent snapshot requires a lazy filestore origin")
+		}
+		defer f.pausePrefetch()()
+		if err := f.AwaitLoadAll(); err != nil {
+			return 0, "", nil, fmt.Errorf("loading filestore before snapshot: %w", err)
+		}
+	}
+	started := time.Now()
 	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, dst.Fd(), unix.FICLONE, f.file.Fd()); errno != 0 {
-		return 0, "", fmt.Errorf("FICLONE of filestore backing file to snapshot failed (%w); --filestore-snapshot-dir requires a reflink-capable filesystem (e.g. XFS) for both the backing filestore and the snapshot directory", errno)
+		return 0, "", nil, fmt.Errorf("FICLONE of filestore backing file to snapshot failed (%w); --filestore-snapshot-dir requires a reflink-capable filesystem (e.g. XFS) for both the backing filestore and the snapshot directory", errno)
 	}
+	cloned := time.Now()
 	if err := dst.Sync(); err != nil {
-		return 0, "", fmt.Errorf("failed to fsync filestore snapshot: %w", err)
+		return 0, "", nil, fmt.Errorf("failed to fsync filestore snapshot: %w", err)
 	}
+	synced := time.Now()
 	fi, err := dst.Stat()
 	if err != nil {
-		return 0, "", fmt.Errorf("failed to stat filestore snapshot: %w", err)
+		return 0, "", nil, fmt.Errorf("failed to stat filestore snapshot: %w", err)
 	}
-	fp, err := checkpoint.FingerprintFile(dst)
+	var fp string
+	if f.lazy != nil && snapshotID != "" {
+		delta, fp, err = f.lazy.freezeLayer(dst, fi.Size(), snapshotID)
+	} else if f.lazy != nil {
+		// The live inode and clone still have identical contents. Publish the
+		// durable clone, but reuse cached live pages when classifying the delta.
+		delta, fp, err = f.lazy.snapshotDelta(f.file, fi.Size())
+	} else {
+		fp, err = checkpoint.FingerprintFile(dst)
+	}
 	if err != nil {
-		return 0, "", fmt.Errorf("failed to fingerprint filestore snapshot: %w", err)
+		return 0, "", nil, fmt.Errorf("failed to fingerprint filestore snapshot: %w", err)
 	}
+	log.Infof("Filestore snapshot timing: clone_us=%d sync_us=%d scan_and_fingerprint_us=%d", cloned.Sub(started).Microseconds(), synced.Sub(cloned).Microseconds(), time.Since(synced).Microseconds())
 	f.externalSavedSize = uint64(fi.Size())
 	f.externalSavedFingerprint = fp
-	return f.externalSavedSize, f.externalSavedFingerprint, nil
+	return f.externalSavedSize, f.externalSavedFingerprint, delta, nil
 }
 
 // ChunkCount returns the number of chunks currently tracked by f. It is used
@@ -279,10 +316,93 @@ func (f *MemoryFile) ChunkCount() int {
 	return len(f.chunksLoad())
 }
 
+// pausePrefetch prevents speculative reads (including a concurrent PrefetchAll)
+// from changing allocator ownership during a save. Priority reads remain enabled.
+// Save windows for a given MemoryFile are serialized by the caller.
+func (f *MemoryFile) pausePrefetch() func() {
+	f.mu.Lock()
+	f.saving = true
+	f.mu.Unlock()
+	// The loader takes f.mu before adding references, and drops them after
+	// retiring I/O and releasing its locks. Neither lock may be held here.
+	f.prefetchRefs.Wait()
+	return func() {
+		f.mu.Lock()
+		f.saving = false
+		f.mu.Unlock()
+		if amfl := f.asyncPageLoad.Load(); amfl != nil && amfl.pf.prefetch.Load() {
+			amfl.pf.lfStatus.Notify(aplLFPending)
+		}
+	}
+}
+
 // SaveTo writes f's state to the given stream.
 func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) error {
-	if err := f.AwaitLoadAll(); err != nil {
-		return fmt.Errorf("previous async page loading failed: %w", err)
+	defer f.pausePrefetch()()
+	var inheritedRuns, cleanZeros []dirtyPageRun
+	if delta := opts.MemoryDelta; delta != nil {
+		if opts.PagesFile == nil || !f.DirtyTrackingEnabled() {
+			return fmt.Errorf("memory delta requires tracked split pages")
+		}
+		inheritedRuns, cleanZeros = f.dirty.inheritedRuns(delta)
+	}
+	if opts.SkipColdPages && opts.MemoryDelta == nil {
+		if opts.PagesFile == nil || opts.ColdPassthrough == nil {
+			return fmt.Errorf("cold passthrough requires split pages and an output mapping")
+		}
+		if amfl := f.asyncPageLoad.Load(); amfl != nil && !amfl.pf.prefetch.Load() {
+			// Forward only pages that have no read in progress.
+			apfl := amfl.pf
+			apfl.mu.Lock()
+			if err := apfl.err(); err != nil {
+				apfl.mu.Unlock()
+				return fmt.Errorf("previous async page loading failed: %w", err)
+			}
+			for ulseg := amfl.unloaded.FirstSegment(); ulseg.Ok(); ulseg = ulseg.NextSegment() {
+				ul := ulseg.ValuePtr()
+				if !ul.started {
+					inheritedRuns = append(inheritedRuns, dirtyPageRun{
+						start:     ulseg.Start(),
+						end:       ulseg.End(),
+						parentOff: ul.off,
+					})
+				}
+			}
+			apfl.mu.Unlock()
+		}
+	}
+	if opts.SkipColdPages && len(inheritedRuns) > 0 {
+		// Only drain ranges we will actually inspect or copy. The loader may
+		// already have queued an inherited page; its bytes aren't consulted.
+		if amfl := f.asyncPageLoad.Load(); amfl != nil {
+			// Already-loaded ranges can satisfy awaitLoad even if an
+			// inherited page has permanently failed to load.
+			if err := amfl.pf.err(); err != nil {
+				return fmt.Errorf("previous async page loading failed: %w", err)
+			}
+			var lo uint64
+			for _, r := range inheritedRuns {
+				if lo < r.start {
+					if err := amfl.awaitLoad(memmap.FileRange{lo, r.start}); err != nil {
+						return err
+					}
+				}
+				lo = r.end
+			}
+			if err := amfl.awaitLoad(memmap.FileRange{lo, hostarch.PageRoundDown(uint64(math.MaxUint64))}); err != nil {
+				return err
+			}
+		}
+	} else {
+		if err := f.AwaitLoadAll(); err != nil {
+			return fmt.Errorf("previous async page loading failed: %w", err)
+		}
+	}
+
+	// A required read may have observed an already-loaded prefix even
+	// though another read failed during the drain.
+	if amfl := f.asyncPageLoad.Load(); amfl != nil && amfl.pf.err() != nil {
+		return fmt.Errorf("async page loading failed during save: %w", amfl.pf.err())
 	}
 
 	// Wait for memory release.
@@ -299,6 +419,9 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		panic(fmt.Sprintf("evictions still pending for %d users; call StartEvictions and WaitForEvictions before SaveTo", len(f.evictable)))
 	}
 
+	if f.lazy != nil && (!opts.ExternalContent || f.externalSavedFingerprint == "") {
+		return fmt.Errorf("lazy filestore checkpoint requires --skip-filestore-pages and --filestore-snapshot-dir")
+	}
 	if opts.ExternalContent {
 		// Only save segment metadata; page contents are expected to be
 		// captured out-of-band (the backing host file is preserved or
@@ -384,18 +507,89 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		alreadyUncommittedBytes uint64
 		newUncommittedBytes     uint64
 	)
+	var logicalCommittedOff uint64
+	lookupInheritedPage := func(off uint64) (parentOff uint64, segEnd uint64, isInherited bool) {
+		if len(inheritedRuns) == 0 {
+			return 0, 0, false
+		}
+		lo, hi := 0, len(inheritedRuns)
+		for lo < hi {
+			mid := (lo + hi) / 2
+			if inheritedRuns[mid].end <= off {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < len(inheritedRuns) && off >= inheritedRuns[lo].start && off < inheritedRuns[lo].end {
+			return inheritedRuns[lo].parentOff + (off - inheritedRuns[lo].start), inheritedRuns[lo].end, true
+		}
+		if lo < len(inheritedRuns) {
+			return 0, inheritedRuns[lo].start, false
+		}
+		return 0, math.MaxUint64, false
+	}
+	inherited := opts.ColdPassthrough
+	if opts.MemoryDelta != nil {
+		inherited = &opts.MemoryDelta.Inherited
+	}
+	emitInherited := func(parentOff, length uint64) {
+		if inherited != nil {
+			s := *inherited
+			if n := len(s); n > 0 && s[n-1].OutLogicalOff+s[n-1].Length == logicalCommittedOff && s[n-1].ParentPagesOff+s[n-1].Length == parentOff {
+				s[n-1].Length += length
+				*inherited = s
+			} else {
+				*inherited = append(s, ColdPassthroughRange{
+					OutLogicalOff:  logicalCommittedOff,
+					ParentPagesOff: parentOff,
+					Length:         length,
+				})
+			}
+		}
+		logicalCommittedOff += length
+	}
 	asyncWritePages := func(fr memmap.FileRange) {}
 	if amfs != nil {
 		asyncWritePages = func(fr memmap.FileRange) {
-			amount := fr.Length()
-			amfs.pf.mu.Lock()
-			amfs.pf.unsaved.PushBack(apsRange{
-				amfs:      amfs,
-				FileRange: fr,
-			})
-			amfs.pf.saveOff += amount
-			amfs.pf.mu.Unlock()
-			amfs.pf.stStatus.Notify(apsSTPending)
+			if len(inheritedRuns) == 0 {
+				amount := fr.Length()
+				amfs.pf.mu.Lock()
+				amfs.pf.unsaved.PushBack(apsRange{
+					amfs:      amfs,
+					FileRange: fr,
+				})
+				amfs.pf.saveOff += amount
+				amfs.pf.mu.Unlock()
+				amfs.pf.stStatus.Notify(apsSTPending)
+				logicalCommittedOff += amount
+				return
+			}
+			// Write changed runs to pages.img. Inherited runs refer to the
+			// parent stream regardless of local residency.
+			cur := fr.Start
+			for cur < fr.End {
+				parentOff, boundary, isInherited := lookupInheritedPage(cur)
+				if isInherited {
+					end := min(fr.End, boundary)
+					emitInherited(parentOff, end-cur)
+					cur = end
+					continue
+				}
+				nextInherited := min(fr.End, boundary)
+				hotFR := memmap.FileRange{Start: cur, End: nextInherited}
+				amount := hotFR.Length()
+				amfs.pf.mu.Lock()
+				amfs.pf.unsaved.PushBack(apsRange{
+					amfs:      amfs,
+					FileRange: hotFR,
+				})
+				amfs.pf.saveOff += amount
+				amfs.pf.mu.Unlock()
+				amfs.pf.stStatus.Notify(apsSTPending)
+				logicalCommittedOff += amount
+				cur = nextInherited
+			}
 		}
 	}
 
@@ -554,8 +748,26 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
 			bs := chunk.sliceAt(chunkFR)
 			for pgoff := 0; pgoff < len(bs); pgoff += hostarch.PageSize {
-				pg := bs[pgoff : pgoff+hostarch.PageSize]
 				off := chunkFR.Start + uint64(pgoff)
+				for len(cleanZeros) > 0 && cleanZeros[0].end <= off {
+					cleanZeros = cleanZeros[1:]
+				}
+				if !wasCommitted && len(cleanZeros) > 0 && cleanZeros[0].start <= off {
+					end := min(chunkFR.End, cleanZeros[0].end)
+					alreadyUncommittedBytes += end - off
+					maseg = updateAddRange(maseg, memmap.FileRange{off, end}, false, false)
+					pgoff += int(end-off) - hostarch.PageSize
+					continue
+				}
+				if len(inheritedRuns) > 0 {
+					if _, _, isInherited := lookupInheritedPage(off); isInherited {
+						// Inherited bytes may still be absent from this mapping.
+						alreadyCommittedBytes += hostarch.PageSize
+						maseg = updateAddRange(maseg, memmap.FileRange{off, off + hostarch.PageSize}, wasCommitted, true)
+						continue
+					}
+				}
+				pg := bs[pgoff : pgoff+hostarch.PageSize]
 				isZeroed := bytes.Equal(pg, zeroPage)
 				if isZeroed {
 					if !wasCommitted {
@@ -656,6 +868,29 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		}
 		durPages := time.Duration(gohacks.Nanotime() - timePagesStart)
 		log.Infof("MemoryFile(%p): saved pages in %s (%d bytes, %.3f MB/s)", f, durPages, bytesSaved, float64(bytesSaved)*1e-6/durPages.Seconds())
+	}
+
+	if d := opts.MemoryDelta; d != nil {
+		d.LogicalBytes = logicalCommittedOff
+		var off uint64
+		for it := f.memAcct.FirstSegment(); it.Ok(); it = it.NextSegment() {
+			if !it.ValuePtr().knownCommitted {
+				if it.ValuePtr().kind == usage.Anonymous {
+					d.zeroLayout = append(d.zeroLayout, dirtyPageRun{start: it.Start(), end: it.End()})
+				}
+				continue
+			}
+			fr := it.Range()
+			// Platform/device/kernel buffers may have writers outside the
+			// application MM. Preserve them in full until audited.
+			if it.ValuePtr().kind == usage.Anonymous {
+				d.layout = append(d.layout, dirtyPageRun{fr.Start, fr.End, off})
+			}
+			off += fr.Length()
+		}
+		if off != d.LogicalBytes {
+			return fmt.Errorf("dirty page layout length %d, saved %d", off, d.LogicalBytes)
+		}
 	}
 
 	return nil
@@ -952,9 +1187,9 @@ func (apfs *AsyncPagesFileSave) main() {
 			log.Warningf("Async page saving failed: %v", apfs.err)
 		}
 		if err := apfs.aw.Close(); err != nil {
-			// Saving success is independent of err, so log it rather than
-			// propagating it.
-			log.Warningf("Async page saving: stateio.AsyncWriter.Close failed: %v", err)
+			if apfs.err == nil {
+				apfs.err = fmt.Errorf("closing checkpoint pages: %w", err)
+			}
 		}
 		if apfs.doneCallback != nil {
 			apfs.doneCallback(apfs.err)
@@ -1185,38 +1420,50 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 	log.Infof("MemoryFile(%p): loaded metadata in %s", f, time.Duration(gohacks.Nanotime()-timeMetadataStart))
 
 	fileSize := uint64(len(chunks)) * chunkSize
+	if f.lazy != nil && !pb.ContentExternal {
+		return fmt.Errorf("lazy filestore restore requires a checkpoint with external filestore contents")
+	}
 	if pb.ContentExternal {
-		// Contents are expected to already be present in the backing file.
-		// Require that the MemoryFile adopted an existing host file (i.e.
-		// was not created empty) and that the file is at least as large as
-		// the saved chunk table requires; otherwise restore would silently
-		// produce zero-filled holes instead of the original contents.
-		if !f.opts.AdoptExistingFile {
+		// Contents are expected to already be present in the backing file or
+		// lazy baseline. Require that the MemoryFile adopted an existing host
+		// file or has a lazy baseline, and that its size matches the saved
+		// chunk table; otherwise restore would silently produce zero-filled holes.
+		if !f.opts.AdoptExistingFile && f.lazy == nil {
 			return fmt.Errorf("cannot restore externally-contented MemoryFile: backing file was not adopted")
 		}
-		fi, err := f.file.Stat()
-		if err != nil {
-			return fmt.Errorf("failed to stat adopted MemoryFile file: %w", err)
+		var (
+			artifactSize   int64
+			artifactReader io.ReaderAt
+		)
+		if f.lazy != nil {
+			artifactSize = f.lazy.size
+			artifactReader = f.lazy.baseline
+		} else {
+			fi, err := f.file.Stat()
+			if err != nil {
+				return fmt.Errorf("failed to stat adopted MemoryFile file: %w", err)
+			}
+			artifactSize = fi.Size()
+			artifactReader = f.file
 		}
-		if uint64(fi.Size()) < fileSize {
-			return fmt.Errorf("adopted MemoryFile file size %d is smaller than required %d (state checkpoint and filestore artifact mismatch?)", fi.Size(), fileSize)
+		if uint64(artifactSize) < fileSize {
+			return fmt.Errorf("adopted MemoryFile file size %d is smaller than required %d (state checkpoint and filestore artifact mismatch?)", artifactSize, fileSize)
 		}
 		if pb.ContentExternalFileSize != 0 || pb.ContentExternalFingerprint != "" {
-			// Exact size match: an artifact with a different size cannot be
-			// the file that was checkpointed, even if it is large enough.
-			// A fingerprint also identifies a recorded zero size; only
-			// legacy metadata without either field uses the lower bound alone.
-			if uint64(fi.Size()) != pb.ContentExternalFileSize {
-				return fmt.Errorf("adopted MemoryFile file size %d != checkpointed filestore size %d (wrong or diverged filestore artifact)", fi.Size(), pb.ContentExternalFileSize)
+			if uint64(artifactSize) != pb.ContentExternalFileSize {
+				return fmt.Errorf("adopted MemoryFile file size %d != checkpointed filestore size %d (wrong or diverged filestore artifact)", artifactSize, pb.ContentExternalFileSize)
 			}
 		}
-		if pb.ContentExternalFingerprint != "" {
-			fp, err := checkpoint.FingerprintFile(f.file)
+		if pb.ContentExternalFingerprint != "" || f.lazy != nil {
+			fp, err := checkpoint.FingerprintReaderAt(artifactReader, artifactSize)
 			if err != nil {
 				return fmt.Errorf("failed to fingerprint adopted MemoryFile file: %w", err)
 			}
-			if fp != pb.ContentExternalFingerprint {
+			if pb.ContentExternalFingerprint != "" && fp != pb.ContentExternalFingerprint {
 				return fmt.Errorf("adopted MemoryFile file fingerprint mismatch: got %.16s, checkpoint expects %.16s (artifact contents differ from the checkpointed filestore, e.g. the original filestore diverged after a leave-running checkpoint)", fp, pb.ContentExternalFingerprint)
+			}
+			if f.lazy != nil {
+				f.lazy.baseHash = fp
 			}
 		}
 	}
@@ -1323,6 +1570,9 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 	minUnloadedInit := false
 	for maseg := f.memAcct.FirstSegment(); maseg.Ok(); maseg = maseg.NextSegment() {
 		if !maseg.ValuePtr().knownCommitted {
+			if f.DirtyTrackingEnabled() && f.dirty.generation != "" && maseg.ValuePtr().kind == usage.Anonymous {
+				f.dirty.zeroLayout = append(f.dirty.zeroLayout, dirtyPageRun{start: maseg.Start(), end: maseg.End()})
+			}
 			continue
 		}
 		maFR := maseg.Range()
@@ -1334,6 +1584,9 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 			}
 		}
 		if amfl != nil {
+			if f.DirtyTrackingEnabled() && f.dirty.generation != "" && maseg.ValuePtr().kind == usage.Anonymous {
+				f.dirty.layout = append(f.dirty.layout, dirtyPageRun{maFR.Start, maFR.End, opts.PagesFileOffset})
+			}
 			// Record where to read data.
 			if !minUnloadedInit {
 				minUnloadedInit = true
@@ -1393,7 +1646,18 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 
 // AsyncPagesFileLoad holds async page loading state for a single pages file.
 type AsyncPagesFileLoad struct {
+	abort atomicbitops.Bool
+
 	mu apflMutex
+
+	// drained closes after the reader and all pending waiters have stopped
+	// using unloaded ranges. An error can be visible before this point.
+	drained chan struct{}
+
+	// parentMu pins the optional flat reader across platform mmap calls.
+	// Never hold mu while entering the platform or waiting for parentMu.
+	parentMu sync.RWMutex
+	parent   *stateio.FDReader
 
 	// If errVal is not nil, it is an error that has terminated asynchronous
 	// page loading. errVal can only be set by the async page loader goroutine,
@@ -1454,6 +1718,13 @@ type AsyncPagesFileLoad struct {
 	// avoid interface method calls and recomputation. maxReadBytes is
 	// immutable.
 	maxReadBytes uint64
+
+	// prefetch permits loading ranges without current waiters. An explicit
+	// restore completion wait can enable it after demand-only loading starts.
+	prefetch atomic.Bool
+	// mapUnit is the mapping granularity while source pages remain unloaded.
+	// It is immutable.
+	mapUnit uint64
 
 	// qavail is unused capacity in ar.
 	qavail int
@@ -1591,6 +1862,31 @@ func (op *aplOp) off() int64 {
 // StartAsyncPagesFileLoad constructs asynchronous loading state for the pages
 // file ar. It takes ownership of ar, even if it returns a non-nil error.
 func StartAsyncPagesFileLoad(ar stateio.AsyncReader, doneCallback func(error), timeline *timing.Timeline) (*AsyncPagesFileLoad, error) {
+	return StartAsyncPagesFileLoadWithOptions(ar, doneCallback, timeline, AsyncPagesFileLoadOptions{Prefetch: true})
+}
+
+// AsyncPagesFileLoadOptions controls optional loading of unawaited ranges.
+type AsyncPagesFileLoadOptions struct {
+	Prefetch bool
+	// MapUnit bounds platform overmapping, which also awaits the mapped range.
+	// Zero selects one page for demand loading and 32 MiB for prefetch.
+	MapUnit uint64
+}
+
+// StartAsyncPagesFileLoadWithOptions is StartAsyncPagesFileLoad with an explicit
+// loading policy. Waiters are always served, including AwaitLoadAll for saves.
+func StartAsyncPagesFileLoadWithOptions(ar stateio.AsyncReader, doneCallback func(error), timeline *timing.Timeline, options AsyncPagesFileLoadOptions) (*AsyncPagesFileLoad, error) {
+	mapUnit := options.MapUnit
+	if mapUnit == 0 && !options.Prefetch {
+		mapUnit = hostarch.PageSize
+	}
+	if mapUnit == 0 {
+		mapUnit = 32 << 20
+	}
+	if mapUnit < hostarch.PageSize || mapUnit&(mapUnit-1) != 0 {
+		ar.Close()
+		return nil, fmt.Errorf("async page load mapping granularity (%d) must be a power of two at least one page", mapUnit)
+	}
 	maxReadBytes := hostarch.PageRoundDown(ar.MaxReadBytes())
 	if maxReadBytes <= 0 {
 		ar.Close()
@@ -1599,15 +1895,23 @@ func StartAsyncPagesFileLoad(ar stateio.AsyncReader, doneCallback func(error), t
 	// Cap maxParallel due to the uint32 range of bitmap.Bitmap.
 	maxParallel := min(ar.MaxParallel(), 1<<30)
 	apfl := &AsyncPagesFileLoad{
+		drained:          make(chan struct{}),
 		timeStartWaiters: math.MaxInt64,
 		timeline:         timeline.Fork("async page loading"),
 		doneCallback:     doneCallback,
 		ar:               ar,
 		maxReadBytes:     maxReadBytes,
+		mapUnit:          mapUnit,
 		qavail:           maxParallel,
 		opsBusy:          bitmap.New(uint32(maxParallel)),
 		ops:              make([]aplOp, maxParallel),
 	}
+	if reader, ok := ar.(*stateio.FDReader); ok && !options.Prefetch {
+		if _, size := reader.ParentMapping(); size != 0 {
+			apfl.parent = reader
+		}
+	}
+	apfl.prefetch.Store(options.Prefetch)
 	// Mark ops in opsBusy that don't actually exist as permanently busy.
 	for i, n := maxParallel, apfl.opsBusy.Size(); i < n; i++ {
 		apfl.opsBusy.Add(uint32(i))
@@ -1631,17 +1935,85 @@ func (apfl *AsyncPagesFileLoad) MemoryFilesDone() {
 	apfl.lfStatus.Notify(aplLFDone)
 }
 
+// Abort stops this loader after in-flight I/O completes. The caller must have
+// finished registering MemoryFiles. Waiters for missing pages receive EIO.
+func (apfl *AsyncPagesFileLoad) Abort() {
+	apfl.abort.Store(true)
+	apfl.lfStatus.Notify(aplLFPending)
+}
+
+// PrefetchAll enables loading all remaining pages, including MemoryFiles whose
+// metadata has not arrived yet. It is idempotent and does not wait for I/O.
+func (apfl *AsyncPagesFileLoad) PrefetchAll() {
+	apfl.prefetch.Store(true)
+	apfl.lfStatus.Notify(aplLFPending)
+}
+
 // IsAsyncLoading returns true if async page loading is in progress or has
 // failed permanently.
 func (f *MemoryFile) IsAsyncLoading() bool {
 	return f.asyncPageLoad.Load() != nil
 }
 
+// HasParentMapping reports whether read-only mappings can be attempted.
+// It is only a hint. WithParentMapping rechecks availability under lock.
+func (f *MemoryFile) HasParentMapping() bool {
+	if amfl := f.asyncPageLoad.Load(); amfl != nil {
+		amfl.pf.parentMu.RLock()
+		defer amfl.pf.parentMu.RUnlock()
+		return amfl.pf.parent != nil
+	}
+	return false
+}
+
+// WithParentMapping borrows an immutable flat pages FD only for a range
+// wholly covered by one still-unloaded extent. Never infer offsets from
+// MemoryFile offsets or a previous dirty epoch. A concurrent internal read
+// can materialize identical data. The caller holds private COW PMAs stable
+// throughout, excluding writes and reuse, and maps the FD read-only.
+func (f *MemoryFile) WithParentMapping(fr memmap.FileRange, mapReadOnly func(int, uint64) error) (bool, error) {
+	amfl := f.asyncPageLoad.Load()
+	if amfl == nil || !fr.WellFormed() || fr.Length() == 0 || (fr.Start|fr.End)%hostarch.PageSize != 0 {
+		return false, nil
+	}
+	pf := amfl.pf
+	pf.parentMu.RLock()
+	defer pf.parentMu.RUnlock()
+	if pf.parent == nil || pf.abort.Load() || pf.err() != nil {
+		return false, nil
+	}
+	fd, size := pf.parent.ParentMapping()
+	pf.mu.Lock()
+	seg := amfl.unloaded.FindSegment(fr.Start)
+	if !seg.Ok() || seg.End() < fr.End || seg.ValuePtr().started {
+		pf.mu.Unlock()
+		return false, nil
+	}
+	base, delta := seg.ValuePtr().off, fr.Start-seg.Start()
+	pf.mu.Unlock()
+	if base > size || delta > size-base || fr.Length() > size-base-delta || base%hostarch.PageSize != 0 {
+		return false, io.ErrUnexpectedEOF
+	}
+	return true, mapReadOnly(fd, base+delta)
+}
+
+// AsyncLoadMapUnit returns the platform mapping granularity while loading, or
+// zero if no loading state remains. Overmapping also waits for the entire range.
+func (f *MemoryFile) AsyncLoadMapUnit() uint64 {
+	if amfl := f.asyncPageLoad.Load(); amfl != nil {
+		return amfl.pf.mapUnit
+	}
+	return 0
+}
+
 // AwaitLoadAll blocks until async page loading has completed. If async page
 // loading is not in progress, AwaitLoadAll returns immediately.
 func (f *MemoryFile) AwaitLoadAll() error {
 	if amfl := f.asyncPageLoad.Load(); amfl != nil {
-		return amfl.awaitLoad(memmap.FileRange{0, hostarch.PageRoundDown(uint64(math.MaxUint64))})
+		if err := amfl.awaitLoad(memmap.FileRange{0, hostarch.PageRoundDown(uint64(math.MaxUint64))}); err != nil {
+			return err
+		}
+		return amfl.pf.err()
 	}
 	return nil
 }
@@ -1705,6 +2077,8 @@ func (amfl *asyncMemoryFileLoad) awaitLoad(fr memmap.FileRange) error {
 	}
 	apfl.mu.Unlock()
 	if pending {
+		// Demand loading may be asleep with no reads in flight.
+		apfl.lfStatus.Notify(aplLFPending)
 		if logAwaitedLoads {
 			log.Infof("MemoryFile(%p): awaitLoad goid %d start: %v (%d bytes)", amfl.f, goid.Get(), fr, fr.Length())
 		}
@@ -1856,12 +2230,19 @@ func (apfl *AsyncPagesFileLoad) combine(amfl *asyncMemoryFileLoad, fr memmap.Fil
 		op.frs[len(op.frs)-1].End = fr.End
 	} else {
 		op.frs = append(op.frs, fr)
+		if tempRef {
+			amfl.f.prefetchRefs.Add(1)
+		}
 	}
 	return n
 }
 
 func (apfl *AsyncPagesFileLoad) main() {
 	defer func() {
+		// Drain borrowers before Close. Mappings hold their own inode refs.
+		apfl.parentMu.Lock()
+		apfl.parent = nil
+		apfl.parentMu.Unlock()
 		// Close ar first since this synchronously stops inflight I/O.
 		if err := apfl.ar.Close(); err != nil {
 			// Completed reads are complete irrespective of err, so log err
@@ -1895,6 +2276,21 @@ func (apfl *AsyncPagesFileLoad) main() {
 		}
 		apfl.mu.Unlock()
 		apfl.amflsMu.Unlock()
+		close(apfl.drained)
+		if apfl.err() != nil {
+			// On failure, abandoned prefetch operations still own their
+			// references. Only drop them after Close and clearing started.
+			apfl.opsBusy.ForEach(0, uint32(len(apfl.ops)), func(id uint32) bool {
+				op := &apfl.ops[id]
+				if op.tempRef {
+					for _, fr := range op.frs {
+						op.amfl.f.DecRef(fr)
+						op.amfl.f.prefetchRefs.Done()
+					}
+				}
+				return true
+			})
+		}
 		if apfl.doneCallback != nil {
 			apfl.doneCallback(apfl.err())
 		}
@@ -1910,6 +2306,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 		if len(decRefs) != 0 {
 			for _, fr := range decRefs {
 				fr.amfl.f.DecRef(fr.FileRange)
+				fr.amfl.f.prefetchRefs.Done()
 			}
 			decRefs = decRefs[:0]
 		}
@@ -1963,14 +2360,20 @@ func (apfl *AsyncPagesFileLoad) main() {
 		}()
 	}
 
+	memoryFilesDone := false
 	for {
+		abort := apfl.abort.Load()
+		if abort && apfl.qavail == maxParallel {
+			apfl.errVal.Store(linuxerr.EIO)
+			return
+		}
 		// Enqueue as many reads as possible.
 		if !apfl.canEnqueue() {
 			panic("main loop invariant failed")
 		}
 		// Prioritize reading pages with waiters.
 		apfl.mu.Lock()
-		for apfl.canEnqueue() && !apfl.priority.Empty() {
+		for !abort && apfl.canEnqueue() && !apfl.priority.Empty() {
 			fr := apfl.priority.PopFront()
 			// All pages in apfl.priority have non-zero waiters and were split
 			// around fr by fr.amfl.awaitLoad(), and fr.amfl.unloaded never
@@ -2013,7 +2416,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 		}
 		apfl.mu.Unlock()
 		// Fill remaining queue with reads for pages with no waiters.
-		if apfl.canEnqueue() {
+		if !abort && apfl.prefetch.Load() && apfl.canEnqueue() {
 			apfl.amflsMu.Lock()
 			// Unawaited loads from earlier MemoryFiles are prioritized over
 			// unawaited loads from later MemoryFiles. Callers of
@@ -2028,6 +2431,10 @@ func (apfl *AsyncPagesFileLoad) main() {
 		amflsLoop:
 			for amfl := apfl.amfls.Front(); amfl != nil; amfl = amfl.Next() {
 				amfl.f.mu.Lock()
+				if amfl.f.saving {
+					amfl.f.mu.Unlock()
+					continue
+				}
 				apfl.mu.Lock()
 				ulseg := amfl.unloaded.LowerBoundSegment(amfl.minUnstarted)
 				for ulseg.Ok() {
@@ -2070,21 +2477,48 @@ func (apfl *AsyncPagesFileLoad) main() {
 		}
 
 		if apfl.qavail == maxParallel {
-			// We are out of work to do.
-			ev := apfl.lfStatus.Wait()
-			if ev&aplLFPending != 0 {
-				// We may have raced with MemoryFile.LoadFrom() inserting into
-				// asyncMemoryFileLoad.unloaded.
-				apfl.lfStatus.Ack(aplLFPending)
-				continue
+			// A demand-loaded MemoryFile can become empty through dropping
+			// the last references, without producing a read completion.
+			apfl.amflsMu.Lock()
+			apfl.mu.Lock()
+			for amfl := apfl.amfls.Front(); amfl != nil; {
+				next := amfl.Next()
+				if amfl.lfDone && amfl.unloaded.IsEmpty() {
+					amfl.minUnloaded.Store(math.MaxUint64)
+					apfl.amfls.Remove(amfl)
+					amfl.f.asyncPageLoad.Store(nil)
+					amfl.timeline.End()
+					if amfl.doneCallback != nil {
+						amfl.doneCallback(nil)
+						amfl.doneCallback = nil
+					}
+				}
+				amfl = next
 			}
-			if ev&aplLFDone != 0 {
-				// Successfully completed all loading for all MemoryFiles.
+			complete := memoryFilesDone && apfl.amfls.Empty()
+			apfl.mu.Unlock()
+			apfl.amflsMu.Unlock()
+			if complete {
 				durTotal := time.Duration(gohacks.Nanotime() - timeStart)
 				apfl.mu.Lock()
 				log.Infof("Async page loading completed in %s (%d bytes, %.3f MB/s); %d waiters waited %v~%v for %d bytes", durTotal.Round(time.Millisecond), apfl.bytesLoaded, float64(apfl.bytesLoaded)*1e-6/durTotal.Seconds(), apfl.totalWaiters, apfl.durWaitedOne.Round(time.Millisecond), apfl.durWaitedTotal.Round(time.Millisecond), apfl.bytesWaited)
 				apfl.mu.Unlock()
 				return
+			}
+			// Metadata completion does not imply that demand-loaded pages
+			// have been read. Keep the source alive for future waiters.
+			ev := apfl.lfStatus.Wait()
+			if ev&aplLFDone != 0 {
+				apfl.lfStatus.Ack(aplLFDone)
+				memoryFilesDone = true
+			}
+			if ev&aplLFPending != 0 {
+				// We may have raced with MemoryFile.LoadFrom() inserting into
+				// asyncMemoryFileLoad.unloaded.
+				apfl.lfStatus.Ack(aplLFPending)
+			}
+			if ev&(aplLFDone|aplLFPending) != 0 {
+				continue
 			}
 			panic(fmt.Sprintf("unknown events in lfStatus: %#x", ev))
 		}
@@ -2103,6 +2537,19 @@ func (apfl *AsyncPagesFileLoad) main() {
 		// Process completions.
 		apfl.amflsMu.Lock()
 		apfl.mu.Lock()
+		// Validate the batch before retiring any operations. Otherwise a
+		// later failure could strand earlier wakeups or release temporary
+		// references while the corresponding segments are still started.
+		for _, c := range completions {
+			op := &apfl.ops[c.ID]
+			if c.N != op.total {
+				log.Warningf("Async page loading failed: read for MemoryFile(%p) pages %v (total %d bytes) returned %d bytes, error: %v", op.amfl.f, op.frs, op.total, c.N, c.Err)
+				apfl.errVal.Store(linuxerr.EIO)
+				apfl.mu.Unlock()
+				apfl.amflsMu.Unlock()
+				return
+			}
+		}
 		for _, c := range completions {
 			op := &apfl.ops[c.ID]
 			apfl.opsBusy.Remove(uint32(c.ID))
@@ -2115,13 +2562,6 @@ func (apfl *AsyncPagesFileLoad) main() {
 				for _, fr := range op.frs {
 					decRefs = append(decRefs, aplFileRange{op.amfl, fr})
 				}
-			}
-			if c.N != op.total {
-				log.Warningf("Async page loading failed: read for MemoryFile(%p) pages %v (total %d bytes) returned %d bytes, error: %v", op.amfl.f, op.frs, op.total, c.N, c.Err)
-				apfl.errVal.Store(linuxerr.EIO)
-				apfl.mu.Unlock()
-				apfl.amflsMu.Unlock()
-				return
 			}
 			apfl.bytesLoaded += op.total
 			amfl := op.amfl
@@ -2190,6 +2630,54 @@ func (apfl *AsyncPagesFileLoad) main() {
 	}
 }
 
+// prepareDecommit cancels unrequested loads and drains reads that already
+// own the destination. The caller holds a reference on all pages in fr.
+func (amfl *asyncMemoryFileLoad) prepareDecommit(fr memmap.FileRange) {
+	if fr.End <= amfl.minUnloaded.Load() {
+		return
+	}
+	pf := amfl.pf
+	pf.mu.Lock()
+	wait := false
+	for seg := amfl.unloaded.LowerBoundSegment(fr.Start); seg.Ok() && seg.Start() < fr.End; {
+		if ul := seg.ValuePtr(); ul.started || len(ul.waiters) != 0 {
+			wait = true
+			seg = seg.NextSegment()
+			continue
+		}
+		seg = amfl.unloaded.Remove(amfl.unloaded.Isolate(seg, fr)).NextSegment()
+	}
+	amfl.updateMinUnloadedLocked()
+	pf.mu.Unlock()
+	if wait {
+		if err := amfl.awaitLoad(fr); err != nil {
+			// A failed load won't be retried, but another outstanding
+			// read can still write until AsyncReader.Close returns. Once
+			// drained, these pages have a known replacement (zeroes).
+			<-pf.drained
+			pf.mu.Lock()
+			amfl.unloaded.RemoveRange(fr)
+			amfl.updateMinUnloadedLocked()
+			pf.mu.Unlock()
+		}
+	}
+}
+
+// updateMinUnloadedLocked refreshes the fast path after cancellation.
+// Requires amfl.pf.mu.
+func (amfl *asyncMemoryFileLoad) updateMinUnloadedLocked() {
+	if !amfl.lfDone {
+		return
+	}
+	if seg := amfl.unloaded.FirstSegment(); seg.Ok() {
+		amfl.minUnloaded.Store(seg.Start())
+	} else {
+		amfl.minUnloaded.Store(math.MaxUint64)
+		// There may be no read completion to wake the demand loader.
+		amfl.pf.lfStatus.Notify(aplLFPending)
+	}
+}
+
 // Preconditions:
 // - All pages in fr must be becoming waste pages.
 // - fr must be page-aligned.
@@ -2214,6 +2702,7 @@ func (amfl *asyncMemoryFileLoad) cancelWasteLoad(fr memmap.FileRange) {
 			panic(fmt.Sprintf("pages %v becoming waste with %d async load waiters", ulseg.Range(), n))
 		}
 	})
+	amfl.updateMinUnloadedLocked()
 }
 
 type aplUnloadedSetFunctions struct{}

@@ -15,6 +15,7 @@
 package boot
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
 	"net"
@@ -34,8 +35,10 @@ import (
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -55,6 +58,88 @@ func init() {
 	log.SetLevel(log.Debug)
 	if err := fsgofer.OpenProcSelfFD("/proc/self/fd"); err != nil {
 		panic(err)
+	}
+}
+
+func TestRestoreBaselineRequiresSystrap(t *testing.T) {
+	for _, cas := range []bool{false, true} {
+		o := RestoreOpts{FilestoreCAS: cas, FilestoreBaselineFile: !cas}
+		o.Files = make([]*os.File, 2)
+		if err := o.validate(&config.Config{Platform: "systrap"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := o.validate(&config.Config{Platform: "kvm"}); err == nil {
+			t.Errorf("accepted donated baseline on kvm (CAS=%t)", cas)
+		}
+	}
+}
+
+// waitObserver signals when Cond.Wait has registered a waiter. This avoids
+// relying on scheduling delays to race container startup with the waiters.
+type waitObserver struct {
+	sync.Locker
+	waiting chan struct{}
+}
+
+// +checklocksrelease:o.Locker
+func (o *waitObserver) Unlock() {
+	o.Locker.Unlock()
+	o.waiting <- struct{}{}
+}
+
+func TestWaitContainerDuringBackgroundRestore(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fail=%t", fail), func(t *testing.T) {
+			l := &Loader{state: restoringUnstarted}
+			waiting := make(chan struct{}, 3)
+			l.restoreDone = sync.NewCond(&waitObserver{&l.mu, waiting})
+			container, restore := make(chan error, 1), make(chan error, 1)
+			// A missing container returns a lookup error as soon as startup
+			// completes, without requiring a running kernel.
+			go func() { container <- l.waitContainer("missing", new(uint32)) }()
+			go func() { restore <- l.waitRestore() }()
+			deadline := time.After(5 * time.Second)
+			awaitWait := func() {
+				t.Helper()
+				select {
+				case <-waiting:
+				case err := <-restore:
+					t.Fatalf("waitRestore returned early: %v", err)
+				case <-deadline:
+					t.Fatal("waiter did not block")
+				}
+			}
+			awaitWait()
+			awaitWait()
+			l.mu.Lock()
+			l.markStartedLocked()
+			l.mu.Unlock()
+			select {
+			case err := <-container:
+				if err == nil {
+					t.Fatal("missing container unexpectedly found")
+				}
+			case <-deadline:
+				t.Fatal("waitContainer blocked after startup")
+			}
+			awaitWait()
+			cm := &containerManager{l: l}
+			var want error
+			if fail {
+				want = fmt.Errorf("background restore failed")
+				cm.onRestoreFailed(want)
+			} else {
+				cm.onRestoreDone(Savings{})
+			}
+			select {
+			case err := <-restore:
+				if err != want {
+					t.Fatalf("waitRestore = %v, want %v", err, want)
+				}
+			case <-deadline:
+				t.Fatal("waitRestore blocked after completion")
+			}
+		})
 	}
 }
 
@@ -694,6 +779,135 @@ func TestNetworkConfig(t *testing.T) {
 	}
 }
 
+type restoreTestReader struct{ *os.File }
+
+func (*restoreTestReader) Verify() error { return nil }
+
+func TestRestoreFailureBeforeKernel(t *testing.T) {
+	for _, parent := range []bool{false, true} {
+		l := &Loader{}
+		l.root.conf = &config.Config{Platform: "systrap", MemoryDirtyTracking: "write-protect", RestorePagePrefetch: "none"}
+		o := RestoreOpts{HavePagesFile: true, Background: true, MemoryGeneration: "G0"}
+		want := "creating statefile reader"
+		if parent {
+			l.root.conf.RestoreParentPages = "immutable"
+			want = "enable parent mappings"
+		}
+		for i := 0; i < 3; i++ {
+			f, err := os.CreateTemp(t.TempDir(), "image")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			if _, err := f.WriteAt([]byte{1}, 0); err != nil {
+				t.Fatal(err)
+			}
+			o.Files = append(o.Files, f)
+		}
+		count := func() int {
+			files, err := os.ReadDir("/proc/self/fd")
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := 0
+			for _, f := range files {
+				target, _ := os.Readlink("/proc/self/fd/" + f.Name())
+				if strings.Contains(target, "runsc-memory") || strings.Contains(target, "/image") {
+					n++
+				}
+			}
+			return n
+		}
+		before := count()
+		cm := containerManager{l: l}
+		if err := cm.Restore(&o, nil); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("restore got %v, want %s", err, want)
+		}
+		if after := count(); after != before {
+			t.Fatalf("restore descriptors %d -> %d", before, after)
+		}
+	}
+}
+
+func TestRestoreRollbackOwnership(t *testing.T) {
+	open := func() *os.File {
+		f, err := os.CreateTemp(t.TempDir(), "restore")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	newMF := func() *pgalloc.MemoryFile {
+		mf, err := pgalloc.NewMemoryFile(open(), pgalloc.MemoryFileOpts{DisableMemoryAccounting: true, DisableIMAWorkAround: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return mf
+	}
+	a, b := checkpoint.ResourceID{Path: "/"}, checkpoint.ResourceID{Path: "/data"}
+	main, private, adopted := newMF(), newMF(), newMF()
+	defer adopted.Destroy()
+	state := open()
+	raw, err := unix.Dup(int(state.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &restorer{mainMF: main, stateFile: &restoreTestReader{state}, mounts: &restoreMounts{
+		mfmap: map[checkpoint.ResourceID]*pgalloc.MemoryFile{a: private, b: adopted},
+		fdmap: map[checkpoint.ResourceID]int{a: raw, b: int(adopted.File().Fd())},
+	}, adoptedMFs: make(map[*pgalloc.MemoryFile]bool), adoptedFDs: make(map[int]bool)}
+	ctx := context.WithValue(context.Background(), pgalloc.CtxAdoptedMemoryFiles, r.adoptedMFs)
+	ctx = context.WithValue(ctx, vfs.CtxAdoptedFDs, r.adoptedFDs)
+	pgalloc.AdoptRestoreMemoryFile(ctx, adopted)
+	vfs.AdoptRestoreFD(ctx, r.mounts.fdmap[b])
+	l := &Loader{}
+	l.restoreDone = sync.NewCond(&l.mu)
+	cm := containerManager{l: l, restorer: r}
+	files := []*os.File{main.File(), private.File(), state}
+	cm.onRestoreFailed(fmt.Errorf("invalid metadata"))
+	for _, f := range files {
+		if _, err := f.Stat(); err == nil {
+			t.Errorf("orphan %q remains open", f.Name())
+		}
+	}
+	if _, err := unix.FcntlInt(uintptr(raw), unix.F_GETFD, 0); err != unix.EBADF {
+		t.Errorf("orphan raw FD: %v", err)
+	}
+	if _, err := adopted.File().Stat(); err != nil {
+		t.Fatalf("adopted file closed: %v", err)
+	}
+}
+
+func TestRestoreAdmission(t *testing.T) {
+	l := &Loader{}
+	l.restoreDone = sync.NewCond(&l.mu)
+	r := &restorer{totalContainers: 3}
+	cm := containerManager{l: l, restorer: r}
+	cm.restoreMu.Lock()
+	results := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() { results <- cm.RestoreSubcontainer(&StartArgs{}, nil) }()
+	}
+	l.mu.Lock()
+	r.registerRoot(l)
+	l.mu.Unlock()
+	waiter := make(chan error, 1)
+	go func() { waiter <- l.waitRestore() }()
+	cm.restoreMu.Unlock()
+	a, b := <-results, <-results
+	if a == nil || b == nil || a.Error() == b.Error() {
+		t.Fatalf("expected one validation failure and one rejection, got %v and %v", a, b)
+	}
+	if err := <-waiter; err == nil || !strings.Contains(err.Error(), "missing spec") {
+		t.Fatalf("waitRestore = %v", err)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(r.containers) != 1 || r.containers[0] != &l.root || cm.restorer != nil || l.state != restoreFailed {
+		t.Fatal("incorrect root or terminal state")
+	}
+}
+
 func TestSignalUnkillablePolicyMapping(t *testing.T) {
 	for _, tc := range []struct {
 		confPolicy   config.SignalUnkillablePolicy
@@ -706,5 +920,54 @@ func TestSignalUnkillablePolicyMapping(t *testing.T) {
 		if got := signalUnkillablePolicy(tc.confPolicy); got != tc.kernelPolicy {
 			t.Errorf("signalUnkillablePolicy(%v) = %v, want %v", tc.confPolicy, got, tc.kernelPolicy)
 		}
+	}
+}
+
+func TestRestoreFailureClosesDonatedBaselines(t *testing.T) {
+	open := func() *os.File {
+		f, err := os.CreateTemp(t.TempDir(), "baseline")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	for _, cas := range []bool{false, true} {
+		r := &restorer{}
+		files := []*os.File{open()}
+		if cas {
+			r.filestoreCASIndex = files[0]
+			r.filestoreCASPacks = []*os.File{open(), open()}
+			files = append(files, r.filestoreCASPacks...)
+		} else {
+			r.filestoreBaselineFile = files[0]
+		}
+		l := &Loader{}
+		l.restoreDone = sync.NewCond(&l.mu)
+		cm := containerManager{l: l, restorer: r}
+		cm.onRestoreFailed(fmt.Errorf("invalid state file"))
+		for _, f := range files {
+			if _, err := f.Stat(); err == nil {
+				t.Errorf("restore failure left %s open", f.Name())
+			}
+		}
+	}
+}
+
+func TestRestoreRejectsConflictingBaselineSources(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		gofer bool
+		conf  config.Config
+	}{
+		{"checkpoint-gofer", true, config.Config{}},
+		{"lazy-adopt", false, config.Config{Platform: "systrap", FilestoreLazyRestore: config.RestoreLazy}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := RestoreOpts{UseCheckpointGofer: tc.gofer, FilestoreCAS: true}
+			o.Files = make([]*os.File, 2)
+			if err := o.validate(&tc.conf); err == nil {
+				t.Fatal("accepted conflicting restore sources")
+			}
+		})
 	}
 }

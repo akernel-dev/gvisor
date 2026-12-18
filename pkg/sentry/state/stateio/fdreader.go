@@ -15,6 +15,7 @@
 package stateio
 
 import (
+	"fmt"
 	"io"
 
 	"golang.org/x/sys/unix"
@@ -28,6 +29,8 @@ import (
 type FDReader struct {
 	NoRegisterClientFD
 
+	// parentSize is positive only for explicitly enabled immutable inputs.
+	parentSize   uint64
 	fd           int32
 	maxReadBytes uint32
 	maxRanges    uint32
@@ -73,6 +76,31 @@ func NewFDReader(fd int32, maxReadBytes uint64, maxRanges, maxParallel int) *FDR
 		inflight:     make([]fdRead, maxParallel),
 		cs:           make([]aio.Completion, 0, maxParallel),
 	}
+}
+
+// EnableParentMapping allows borrowing the FD for clean read-only mappings.
+// Called before publishing the reader. The provider guarantees immutability
+// for the lifetime of all mappings (which may outlive this reader).
+func (r *FDReader) EnableParentMapping() error {
+	flags, err := unix.FcntlInt(uintptr(r.fd), unix.F_GETFL, 0)
+	if err != nil {
+		return err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(int(r.fd), &st); err != nil {
+		return err
+	}
+	if flags&unix.O_ACCMODE != unix.O_RDONLY || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size < 0 {
+		return fmt.Errorf("parent pages require a read-only regular file")
+	}
+	r.parentSize = uint64(st.Size)
+	return nil
+}
+
+// ParentMapping returns a borrowed FD and its validated length. The caller
+// must exclude Close while using the descriptor.
+func (r *FDReader) ParentMapping() (int, uint64) {
+	return int(r.fd), r.parentSize
 }
 
 // Close implements AsyncReader.Close.

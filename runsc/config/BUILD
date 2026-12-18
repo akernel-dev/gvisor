@@ -18,6 +18,7 @@ go_library(
     importpath = "gvisor.dev/gvisor/runsc/config",
     visibility = ["//:sandbox"],
     deps = [
+        "//pkg/hostarch",
         "//pkg/log",
         "//pkg/refs",
         "//pkg/sentry/devices/nvproxy/nvconf",
@@ -36,6 +37,7 @@ go_test(
     ],
     embed = [":config"],
     deps = [
+        "//pkg/hostarch",
         "//runsc/flag",
         "@com_github_google_go_cmp//cmp:go_default_library",
     ],

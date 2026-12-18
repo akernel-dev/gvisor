@@ -517,13 +517,19 @@ func (c *Container) Start(conf *config.Config) error {
 // Restore takes a container and replaces its kernel and file system
 // to restore a container from its state file.
 func (c *Container) Restore(conf *config.Config, imagePath string, direct, background bool, networkArgs *boot.CreateLinksAndRoutesArgs) error {
+	return c.RestoreWithFiles(conf, imagePath, direct, background, networkArgs, sandbox.RestoreFiles{})
+}
+
+// RestoreWithFiles accepts explicit local artifacts and the generation of the
+// published logical pages stream.
+func (c *Container) RestoreWithFiles(conf *config.Config, imagePath string, direct, background bool, networkArgs *boot.CreateLinksAndRoutesArgs, files sandbox.RestoreFiles) error {
 	log.Debugf("Restore container, cid: %s", c.ID)
 	if err := c.checkpointRestoreSupported("restore"); err != nil {
 		return err
 	}
 
 	restore := func(conf *config.Config, spec *specs.Spec) error {
-		return c.Sandbox.Restore(conf, spec, c.ID, imagePath, direct, background, networkArgs)
+		return c.Sandbox.RestoreWithFiles(conf, spec, c.ID, imagePath, direct, background, networkArgs, files)
 	}
 	return c.startImpl(conf, "restore", restore, c.Sandbox.RestoreSubcontainer)
 }
@@ -1311,6 +1317,28 @@ func (c *Container) createGoferFilestores(conf *config.Config, ovlConf config.Ov
 
 	// Handle rootfs first.
 	rootfsConf := c.GoferMountConfs[0]
+	if conf.FilestoreLazyRestore == config.RestoreLazy {
+		if adopter == nil || rootfsConf.Upper != specutils.AnonOverlay {
+			return nil, fmt.Errorf("--filestore-lazy-restore requires --filestore-adopt-dir and a root overlay2 dir")
+		}
+		for _, mountConf := range c.GoferMountConfs[1:] {
+			if mountConf.IsFilestorePresent() {
+				return nil, fmt.Errorf("--filestore-lazy-restore supports only a root filestore")
+			}
+		}
+		base, err := adopter.adopt(c, "/")
+		if err != nil {
+			return nil, err
+		}
+		local, err := c.createGoferFilestore(goferRootfs, ovlConf, rootfsConf, c.Spec.Root.Path, "/", mountHints, nil, conf.FilestoreParentMountNS)
+		if err != nil {
+			base.Close()
+			return nil, err
+		}
+		hostmm.IMAWorkAroundForMemFile(local.Fd())
+		// Keep the base next to the root backing file on the existing FD channel.
+		return []*os.File{local, base}, nil
+	}
 	filestore, err := c.createGoferFilestore(goferRootfs, ovlConf, rootfsConf, c.Spec.Root.Path, "/", mountHints, adopter, conf.FilestoreParentMountNS)
 	if err != nil {
 		return nil, err

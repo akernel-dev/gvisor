@@ -428,19 +428,22 @@ func (fd *regularFileFD) ensureMappable(ctx context.Context, opts *memmap.MMapOp
 	if err := wrappedFD.ConfigureMMap(ctx, opts); err != nil {
 		return err
 	}
-	if opts.MappingIdentity != nil {
-		opts.MappingIdentity.DecRef(ctx)
-		opts.MappingIdentity = nil
-	}
-	// Use this Mappable for all mappings of this layer (unless we raced with
-	// another call to ensureMappable).
+	// Transfer the reference to the dentry only if we win the race.
+	// The caller will install the overlay file as the mapping identity.
+	identity := opts.MappingIdentity
+	opts.MappingIdentity = nil
 	d.mapsMu.Lock()
-	defer d.mapsMu.Unlock()
 	d.dataMu.Lock()
-	defer d.dataMu.Unlock()
 	if d.wrappedMappable == nil {
 		d.wrappedMappable = opts.Mappable
+		d.wrappedIdentity = identity
+		identity = nil
 		d.isMappable.Store(1)
+	}
+	d.dataMu.Unlock()
+	d.mapsMu.Unlock()
+	if identity != nil {
+		identity.DecRef(ctx)
 	}
 	return nil
 }

@@ -652,6 +652,11 @@ type dentry struct {
 	lowerMappings   memmap.MappingSet
 	dataMu          dataRWMutex `state:"nosave"`
 	wrappedMappable memmap.Mappable
+	// wrappedIdentity owns the reference returned by the underlying
+	// ConfigureMMap. A Mappable may be tied to a particular open file
+	// description (e.g. gofer with file handle sharing disabled). Keep
+	// it alive for as long as we can reuse it. Protected as wrappedMappable.
+	wrappedIdentity memmap.MappingIdentity
 	isMappable      atomicbitops.Uint32
 
 	locks vfs.FileLocks
@@ -788,6 +793,9 @@ func (d *dentry) destroyLocked(ctx context.Context) {
 		panic("overlay.dentry.destroyLocked() called with references on the dentry")
 	}
 
+	if d.wrappedIdentity != nil {
+		d.wrappedIdentity.DecRef(ctx)
+	}
 	if d.upperVD.Ok() {
 		d.upperVD.DecRef(ctx)
 	}

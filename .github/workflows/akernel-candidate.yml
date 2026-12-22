@@ -73,6 +73,7 @@ jobs:
       shell: bash
       env:
         ARCH: ${{ matrix.arch }}
+        RELEASE_TAG: ${{ inputs.release_tag }}
       run: |
         set -euo pipefail
         bash tools/akernel-release-archive.sh build "${ARCH}" "${RUNNER_TEMP}/gvisor-candidate"
@@ -122,7 +123,11 @@ jobs:
           asset_dir="${candidate_dir}/gvisor-candidate-${GITHUB_RUN_ID}-${arch}"
           archive="${asset_dir}/gvisor-${arch}.tar.bz2"
           test -f "${archive}"
-          bash tools/akernel-release-archive.sh verify "${arch}" "${archive}"
+          if [[ "${arch}" == amd64 ]]; then
+            bash tools/akernel-release-archive.sh verify "${arch}" "${archive}" --run
+          else
+            bash tools/akernel-release-archive.sh verify "${arch}" "${archive}"
+          fi
         done
         upstream_tag="${RELEASE_TAG%-akernel.*}"
         git fetch --force --no-tags https://github.com/google/gvisor.git \

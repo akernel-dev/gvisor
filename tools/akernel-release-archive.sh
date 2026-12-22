@@ -69,7 +69,19 @@ verify_archive() {
     fi
   done
   if [[ "${run_binary}" == true || "${run_binary}" == --run ]]; then
-    "${verify_dir}/runsc" --version
+    local version_output actual_version_line expected_release_tag
+    version_output="$("${verify_dir}/runsc" --version)"
+    printf '%s\n' "${version_output}"
+    expected_release_tag="${RELEASE_TAG:-}"
+    expected_release_tag="${expected_release_tag#"${expected_release_tag%%[![:space:]]*}"}"
+    expected_release_tag="${expected_release_tag%"${expected_release_tag##*[![:space:]]}"}"
+    if [[ -n "${expected_release_tag}" ]]; then
+      actual_version_line="${version_output%%$'\n'*}"
+      if [[ "${actual_version_line}" != "runsc version ${expected_release_tag}" ]]; then
+        echo "unexpected runsc version for ${arch}: got '${actual_version_line}', want 'runsc version ${expected_release_tag}'" >&2
+        exit 1
+      fi
+    fi
   fi
   rm -rf "${verify_dir}"
   trap - EXIT
@@ -88,7 +100,8 @@ case "${command}" in
     fi
     mkdir -p "${target}"
     make release-tarball DESTINATION="${target}" \
-      BAZEL_OPTIONS="--config=${bazel_config}"
+      BAZEL_OPTIONS="--config=${bazel_config}" \
+      RELEASE_TAG="${RELEASE_TAG:-}"
     archive="${target}/gvisor-${arch}.tar.bz2"
     mv "${target}/gvisor.tar.bz2" "${archive}"
     (cd "${target}" && sha512sum "gvisor-${arch}.tar.bz2" \

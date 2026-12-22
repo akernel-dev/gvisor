@@ -14,5 +14,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+set -euo pipefail
+
 # The STABLE_ prefix will trigger a re-link if it changes.
+release_tag="${RELEASE_TAG:-}"
+release_tag="${release_tag#"${release_tag%%[![:space:]]*}"}"
+release_tag="${release_tag%"${release_tag##*[![:space:]]}"}"
+if [[ -n "${release_tag}" ]]; then
+  if [[ "${release_tag}" =~ [[:space:][:cntrl:]] ]]; then
+    echo "invalid RELEASE_TAG: must not contain whitespace or control characters" >&2
+    exit 1
+  fi
+  printf 'STABLE_VERSION %s\n' "${release_tag}"
+  exit 0
+fi
+
 echo STABLE_VERSION "$(git describe --always --tags --exclude 'release-*-staging' --abbrev=12 --dirty 2>/dev/null || echo 0.0.0)"

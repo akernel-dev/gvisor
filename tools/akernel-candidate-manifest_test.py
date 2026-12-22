@@ -20,7 +20,9 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -129,6 +131,79 @@ class CandidateManifestTest(unittest.TestCase):
         return cls.artifact_listing(
             f"gvisor-candidate-{RUN_ID}-{arch}" for arch in ("amd64", "arm64")
         )
+
+
+class WorkspaceStatusTest(unittest.TestCase):
+    REPO_ROOT = Path(__file__).resolve().parent.parent
+    SCRIPT = REPO_ROOT / "tools" / "workspace_status.sh"
+
+    def run_workspace_status(self, release_tag):
+        env = os.environ.copy()
+        if release_tag is None:
+            env.pop("RELEASE_TAG", None)
+        else:
+            env["RELEASE_TAG"] = release_tag
+        return subprocess.run(
+            ["bash", str(self.SCRIPT)],
+            cwd=self.REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    def git_describe_version(self):
+        result = subprocess.run(
+            [
+                "git",
+                "describe",
+                "--always",
+                "--tags",
+                "--exclude",
+                "release-*-staging",
+                "--abbrev=12",
+                "--dirty",
+            ],
+            cwd=self.REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            return result.stdout.strip()
+        return "0.0.0"
+
+    def test_uses_release_tag_when_set(self):
+        result = self.run_workspace_status("release-20261222.0-akernel.1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout, "STABLE_VERSION release-20261222.0-akernel.1\n"
+        )
+
+    def test_trims_surrounding_whitespace_on_release_tag(self):
+        result = self.run_workspace_status("  release-20261222.0-akernel.1 \t ")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout, "STABLE_VERSION release-20261222.0-akernel.1\n"
+        )
+
+    def test_falls_back_to_git_describe_when_release_tag_empty_or_unset(self):
+        expected = f"STABLE_VERSION {self.git_describe_version()}\n"
+        for value in (None, "", "   \t  "):
+            with self.subTest(release_tag=value):
+                result = self.run_workspace_status(value)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, expected)
+
+    def test_rejects_release_tag_with_internal_whitespace_or_control_chars(self):
+        for bad in (
+            "release-20261222.0 akernel.1",
+            "release-20261222.0\takernel.1",
+            "release-20261222.0\nSTABLE_OTHER injected",
+            "release-20261222.0\rakernel.1",
+        ):
+            with self.subTest(release_tag=bad):
+                result = self.run_workspace_status(bad)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("RELEASE_TAG", result.stderr)
 
 
 if __name__ == "__main__":

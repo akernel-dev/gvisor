@@ -102,6 +102,8 @@ GO_REPOSITORY_USE_HOST_CACHE ?=
 GOPATH ?=
 GOCACHE ?=
 GOMODCACHE ?=
+# Optional release tag passed through to tools/workspace_status.sh.
+RELEASE_TAG ?=
 
 ##
 ## Bazel helpers.
@@ -178,6 +180,10 @@ DOCKER_RUN_OPTIONS  += -e GOMODCACHE=$(GOMODCACHE)
 DOCKER_EXEC_OPTIONS += -e GOMODCACHE=$(GOMODCACHE)
 DOCKER_RUN_OPTIONS  += -v "$(shell $(REALPATH_M) $(GOMODCACHE)):$(GOMODCACHE)"
 endif
+endif
+ifneq ($(strip $(RELEASE_TAG)),)
+export RELEASE_TAG
+DOCKER_EXEC_OPTIONS += -e RELEASE_TAG
 endif
 DOCKER_RUN_OPTIONS += -v "$(shell $(REALPATH_M) $(GCLOUD_CONFIG)):$(GCLOUD_CONFIG)"
 DOCKER_RUN_OPTIONS += -v "/tmp:/tmp"

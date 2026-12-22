@@ -105,8 +105,8 @@ func runLiveSaveTCPOutputChild(t *testing.T, output bool) {
 			header.IPv4(pkt.NetworkHeader().Push(header.IPv4MinimumSize)).Encode(&header.IPv4Fields{
 				TotalLength: header.IPv4MinimumSize + header.TCPMinimumSize,
 				TTL:         64, Protocol: uint8(header.TCPProtocolNumber),
-				SrcAddr: tcpip.AddrFrom4([4]byte{192, 0, 2, 1}),
-				DstAddr: tcpip.AddrFrom4([4]byte{198, 51, 100, 2}),
+				SrcAddr: netip.AddrFrom4([4]byte{192, 0, 2, 1}),
+				DstAddr: netip.AddrFrom4([4]byte{198, 51, 100, 2}),
 			})
 			pkt.NetworkProtocolNumber = header.IPv4ProtocolNumber
 			tables.CheckOutput(pkt, nil, "") // Requests actual C.RLock under E.
@@ -236,8 +236,8 @@ func TestResumeAcrossStacks(t *testing.T) {
 		header.IPv4(pkt.NetworkHeader().Push(header.IPv4MinimumSize)).Encode(&header.IPv4Fields{
 			TotalLength: header.IPv4MinimumSize + header.TCPMinimumSize,
 			TTL:         64, Protocol: uint8(header.TCPProtocolNumber),
-			SrcAddr: tcpip.AddrFrom4([4]byte{192, 0, 2, 1}),
-			DstAddr: tcpip.AddrFrom4([4]byte{198, 51, 100, 2}),
+			SrcAddr: netip.AddrFrom4([4]byte{192, 0, 2, 1}),
+			DstAddr: netip.AddrFrom4([4]byte{198, 51, 100, 2}),
 		})
 		pkt.NetworkProtocolNumber = header.IPv4ProtocolNumber
 		stacks[1].IPTables().CheckOutput(pkt, nil, "")

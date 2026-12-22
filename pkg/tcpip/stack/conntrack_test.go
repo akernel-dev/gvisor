@@ -435,7 +435,7 @@ func TestRelatedICMPConnectionTrackingState(t *testing.T) {
 	errorPacket.NetworkProtocolNumber = header.IPv4ProtocolNumber
 	errorPacket.TransportProtocolNumber = header.ICMPv4ProtocolNumber
 	header.ICMPv4(errorPacket.TransportHeader().Push(header.ICMPv4MinimumSize)).SetType(header.ICMPv4DstUnreachable)
-	header.IPv4(errorPacket.NetworkHeader().Push(header.IPv4MinimumSize)).Encode(&header.IPv4Fields{TotalLength: uint16(header.IPv4MinimumSize + header.ICMPv4MinimumSize + len(quoted)), Protocol: uint8(header.ICMPv4ProtocolNumber), SrcAddr: testutil.MustParse4("1.0.0.2"), DstAddr: testutil.MustParse4("1.0.0.1")})
+	header.IPv4(errorPacket.NetworkHeader().Push(header.IPv4MinimumSize)).Encode(&header.IPv4Fields{TotalLength: uint16(header.IPv4MinimumSize + header.ICMPv4MinimumSize + len(quoted)), Protocol: uint8(header.ICMPv4ProtocolNumber), SrcAddr: netip.AddrFrom4([4]byte{1, 0, 0, 2}), DstAddr: netip.AddrFrom4([4]byte{1, 0, 0, 1})})
 	if got := errorPacket.ConnectionTrackingState(); got != ConnTrackStateInvalid {
 		t.Fatalf("unassociated ICMP = %v", got)
 	}

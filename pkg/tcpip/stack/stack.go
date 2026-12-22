@@ -3218,7 +3218,7 @@ func (s *Stack) EnableAllNonLoopbackNICs() {
 // restricts the lookup to that interface. Unlike CheckLocalAddress, this
 // checks actual assigned addresses even when spoofing is enabled. The
 // subnet's lowest address is not implicitly broadcast (Linux 5.14 and later).
-func (s *Stack) ClassifyLocalIPv4Address(addr tcpip.Address, iface string) (local, broadcast bool) {
+func (s *Stack) ClassifyLocalIPv4Address(addr netip.Addr, iface string) (local, broadcast bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, nic := range s.nics {

@@ -914,7 +914,9 @@ func TestEntryRestoresReachableTimer(t *testing.T) {
 	e.mu.Unlock()
 	n := e.cache.nic
 	n.linkResQueue.init(n)
+	n.stack.mu.Lock()
 	n.stack.nics = map[tcpip.NICID]*nic{n.id: n}
+	n.stack.mu.Unlock()
 	n.stack.RestoreEndpoints()
 	e.handleUpperLevelConfirmation()
 

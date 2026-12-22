@@ -1062,6 +1062,28 @@ TEST_F(MMapFileTest, Read) {
               EqualsMemory(std::string(kFileContents)));
 }
 
+// Overlay may cache a lower-layer Mappable across independent opens. The
+// second mapping must survive release of the first open file description.
+TEST_F(MMapFileTest, RemapAfterClosingFirstOpen) {
+  SKIP_IF(!FSSupportsMap());
+  const size_t len = strlen(kFileContents);
+  ASSERT_EQ(len, Write(kFileContents, len));
+  auto other = ASSERT_NO_ERRNO_AND_VALUE(Open(filename_, O_RDONLY));
+
+  uintptr_t addr;
+  ASSERT_THAT(addr = Map(0, kPageSize, PROT_READ, MAP_PRIVATE, fd_.get(), 0),
+              SyscallSucceeds());
+  ASSERT_THAT(reinterpret_cast<char*>(addr),
+              EqualsMemory(std::string(kFileContents)));
+  ASSERT_THAT(Unmap(), SyscallSucceeds());
+  fd_.reset();
+
+  ASSERT_THAT(addr = Map(0, kPageSize, PROT_READ, MAP_PRIVATE, other.get(), 0),
+              SyscallSucceeds());
+  EXPECT_THAT(reinterpret_cast<char*>(addr),
+              EqualsMemory(std::string(kFileContents)));
+}
+
 // Map at an offset.
 TEST_F(MMapFileTest, MapOffset) {
   SKIP_IF(!FSSupportsMap());

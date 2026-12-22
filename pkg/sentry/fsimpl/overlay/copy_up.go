@@ -205,9 +205,13 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 				cleanupUndoCopyUp()
 				return err
 			}
-			if mmapOpts.MappingIdentity != nil {
-				mmapOpts.MappingIdentity.DecRef(ctx)
-			}
+			// Release the new identity on rollback, or the old one after
+			// switching layers and removing all lower mappings.
+			defer func() {
+				if mmapOpts.MappingIdentity != nil {
+					mmapOpts.MappingIdentity.DecRef(ctx)
+				}
+			}()
 			// Don't actually switch Mappables until the end of copy-up; see
 			// below for why.
 		}
@@ -451,6 +455,7 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 		d.dataMu.NestedLock(dataIdx)
 		lowerMappable := d.wrappedMappable
 		d.wrappedMappable = upperMappable
+		d.wrappedIdentity, mmapOpts.MappingIdentity = mmapOpts.MappingIdentity, d.wrappedIdentity
 		d.dataMu.NestedUnlock(dataIdx)
 		// Without data, the upper file is already empty, so the open's
 		// truncation won't invalidate private copies of lower pages.

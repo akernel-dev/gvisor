@@ -421,7 +421,7 @@ func (cm *containerManager) StartSubcontainer(args *StartArgs, _ *struct{}) erro
 	cm.l.mu.Lock()
 	state := cm.l.state
 	cm.l.mu.Unlock()
-	if state != started && state != restored {
+	if !state.canStartNewSubcontainer() {
 		if state == restoringUnstarted {
 			// Translate the `runsc start` to `runsc restore`.
 			// TODO(b/441106898): Move this to the shim once single-shim-per-pod is implemented.
@@ -429,6 +429,9 @@ func (cm *containerManager) StartSubcontainer(args *StartArgs, _ *struct{}) erro
 			return cm.RestoreSubcontainer(args, nil)
 		}
 		return fmt.Errorf("sandbox is not in started state, cannot start subcontainer: state=%s", state)
+	}
+	if args.NumGoferFilestoreFDs < 0 || args.NumGoferFilestoreFDs > len(args.Files) {
+		return errors.New("invalid gofer filestore FD count")
 	}
 	expectedFDs := 1 // At least one FD for the root filesystem.
 	expectedFDs += args.NumGoferFilestoreFDs
@@ -469,13 +472,9 @@ func (cm *containerManager) StartSubcontainer(args *StartArgs, _ *struct{}) erro
 		}
 	}()
 
-	var goferFilestoreFDs []*fd.FD
-	for i := 0; i < args.NumGoferFilestoreFDs; i++ {
-		goferFilestoreFD, err := fd.NewFromFile(goferFiles[i])
-		if err != nil {
-			return fmt.Errorf("error dup'ing gofer filestore file: %w", err)
-		}
-		goferFilestoreFDs = append(goferFilestoreFDs, goferFilestoreFD)
+	goferFilestoreFDs, err := fd.NewFromFiles(goferFiles[:args.NumGoferFilestoreFDs])
+	if err != nil {
+		return fmt.Errorf("error dup'ing gofer filestore files: %w", err)
 	}
 	goferFiles = goferFiles[args.NumGoferFilestoreFDs:]
 	defer func() {
@@ -978,6 +977,9 @@ func (cm *containerManager) RestoreSubcontainer(args *StartArgs, _ *struct{}) (r
 	}
 	if args.CID == "" {
 		return errors.New("start argument missing container ID")
+	}
+	if args.NumGoferFilestoreFDs < 0 || args.NumGoferFilestoreFDs > len(args.Files) {
+		return errors.New("invalid gofer filestore FD count")
 	}
 	expectedFDs := 1 // At least one FD for the root filesystem.
 	expectedFDs += args.NumGoferFilestoreFDs

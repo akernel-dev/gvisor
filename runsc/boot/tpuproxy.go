@@ -38,12 +38,12 @@ const (
 
 // setTPUDeviceRemapMetadata records the set of accessible TPUs for remapping
 // after restore.
-func (l *Loader) setTPUDeviceRemapMetadata(saveOpts *state.SaveOpts) error {
+func (l *Loader) setTPUDeviceRemapMetadata(saveOpts *state.SaveOpts, containerSpecs map[string]*specs.Spec) error {
 	if !vfio.AnyDevicesOpen(l.k.VFS()) {
 		return nil
 	}
 	ctx := l.k.SupervisorContext()
-	ids, err := getTPUDeviceRemapIDs(ctx, l.k, l.GetContainerSpecs())
+	ids, err := getTPUDeviceRemapIDs(ctx, l.k, containerSpecs)
 	if err != nil {
 		return fmt.Errorf("failed to get TPU device IDs: %w", err)
 	}

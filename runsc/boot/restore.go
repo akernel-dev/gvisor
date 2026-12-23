@@ -363,7 +363,10 @@ func (r *restorer) registerRoot(l *Loader) {
 
 // restoreSubcontainer restores a subcontainer.
 func (r *restorer) restoreSubcontainer(spec *specs.Spec, conf *config.Config, l *Loader, cid string, stdioFDs, goferFDs, goferFilestoreFDs []*fd.FD, devGoferFD *fd.FD, goferMountConfs []specutils.GoferMountConf) error {
-	containerName := l.registerContainer(spec, cid)
+	containerName, err := l.registerContainer(spec, cid)
+	if err != nil {
+		return err
+	}
 	info := &containerInfo{
 		cid:               cid,
 		containerName:     containerName,
@@ -846,7 +849,11 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *control.SaveRe
 	if saveOpts.Metadata == nil {
 		saveOpts.Metadata = make(map[string]string)
 	}
-	saveOpts.Metadata[ContainerCountKey] = strconv.Itoa(l.containerCount())
+	containerSpecs, err := l.checkpointSpecs()
+	if err != nil {
+		return err
+	}
+	saveOpts.Metadata[ContainerCountKey] = strconv.Itoa(len(containerSpecs))
 
 	// Save runsc version.
 	saveOpts.Metadata[VersionKey] = version.Version()
@@ -854,7 +861,7 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *control.SaveRe
 	saveOpts.Metadata[networkKey] = l.root.conf.Network.String()
 
 	// Save container specs.
-	specsStr, err := specutils.ConvertSpecsToString(l.GetContainerSpecs())
+	specsStr, err := specutils.ConvertSpecsToString(containerSpecs)
 	if err != nil {
 		return err
 	}
@@ -863,10 +870,10 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *control.SaveRe
 	// Save start time of the runsc process.
 	saveOpts.StartTime = starttime.Get()
 
-	if err := l.setNvproxyDeviceRemapMetadata(saveOpts); err != nil {
+	if err := l.setNvproxyDeviceRemapMetadata(saveOpts, containerSpecs); err != nil {
 		return err
 	}
-	if err := l.setTPUDeviceRemapMetadata(saveOpts); err != nil {
+	if err := l.setTPUDeviceRemapMetadata(saveOpts, containerSpecs); err != nil {
 		return err
 	}
 

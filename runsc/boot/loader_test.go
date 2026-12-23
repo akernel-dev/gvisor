@@ -20,6 +20,7 @@ import (
 	"math/rand"
 	"net"
 	"os"
+	"os/exec"
 	"runtime"
 	"strings"
 	"testing"
@@ -30,18 +31,31 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	gvisorctx "gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/control/server"
 	"gvisor.dev/gvisor/pkg/cpuid"
+	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/fspath"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/control"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/cgroup2fs"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/host"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/sched"
+	"gvisor.dev/gvisor/pkg/sentry/limits"
+	"gvisor.dev/gvisor/pkg/sentry/loader"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
 	"gvisor.dev/gvisor/pkg/sentry/state"
+	sentrytime "gvisor.dev/gvisor/pkg/sentry/time"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/unet"
@@ -784,6 +798,16 @@ type restoreTestReader struct{ *os.File }
 func (*restoreTestReader) Verify() error { return nil }
 
 func TestRestoreFailureBeforeKernel(t *testing.T) {
+	// Previous loaders can still be closing their runsc-memory descriptors.
+	// Count in a fresh process so an unrelated close cannot hide a leaked FD.
+	if os.Getenv("RUNSC_TEST_RESTORE_FD_COUNT") != "1" {
+		child := exec.Command(os.Args[0], "-test.run=^TestRestoreFailureBeforeKernel$")
+		child.Env = append(os.Environ(), "RUNSC_TEST_RESTORE_FD_COUNT=1")
+		if output, err := child.CombinedOutput(); err != nil {
+			t.Fatalf("restore FD check: %v\n%s", err, output)
+		}
+		return
+	}
 	for _, parent := range []bool{false, true} {
 		l := &Loader{}
 		l.root.conf = &config.Config{Platform: "systrap", MemoryDirtyTracking: "write-protect", RestorePagePrefetch: "none"}
@@ -1273,4 +1297,392 @@ func TestCheckpointPostCoreSaveErrorStructuredResult(t *testing.T) {
 	if resCoreFail.CoreSaved || resCoreFail.PostSaveError != "" {
 		t.Fatalf("core-fail SaveResult mutated: %+v", resCoreFail)
 	}
+}
+
+type testDummyPlatformContext struct {
+	platform.Context
+}
+
+func (testDummyPlatformContext) Release()     {}
+func (testDummyPlatformContext) Interrupt()   {}
+func (testDummyPlatformContext) PrepareStop() {}
+func (testDummyPlatformContext) PrepareExit() {}
+func (testDummyPlatformContext) PullFullState(platform.AddressSpace, *arch.Context64) error {
+	return nil
+}
+
+type testDummyPlatform struct {
+	platform.Platform
+}
+
+func (testDummyPlatform) HasCPUNumbers() bool           { return false }
+func (testDummyPlatform) DetectsCPUPreemption() bool    { return false }
+func (testDummyPlatform) SupportsAddressSpaceIO() bool  { return false }
+func (testDummyPlatform) HaveGlobalMemoryBarrier() bool { return false }
+func (testDummyPlatform) MapUnit() uint64               { return 0 }
+func (testDummyPlatform) ConcurrencyCount() int         { return 1 }
+func (testDummyPlatform) PreemptAllCPUs() error         { return nil }
+func (testDummyPlatform) MinUserAddress() hostarch.Addr { return 0x10000 }
+func (testDummyPlatform) MaxUserAddress() hostarch.Addr { return 0x7fffffffe000 }
+func (testDummyPlatform) NewAddressSpace(platform.AddressSpaceOptions) (platform.AddressSpace, error) {
+	return nil, nil
+}
+func (testDummyPlatform) NewContext(gvisorctx.Context) platform.Context {
+	return testDummyPlatformContext{}
+}
+
+func newTestInitializedKernel(t *testing.T) *kernel.Kernel {
+	t.Helper()
+	mfFile, err := os.CreateTemp(t.TempDir(), "test-mf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mf, err := pgalloc.NewMemoryFile(mfFile, pgalloc.MemoryFileOpts{
+		DisableMemoryAccounting: true,
+		DisableIMAWorkAround:    true,
+	})
+	if err != nil {
+		_ = mfFile.Close()
+		t.Fatal(err)
+	}
+	vdso, err := loader.PrepareVDSO(mf)
+	if err != nil {
+		mf.Destroy()
+		t.Fatalf("PrepareVDSO: %v", err)
+	}
+	userns := auth.NewRootUserNamespace()
+	tk := kernel.NewTimekeeper()
+	params := kernel.NewVDSOParamPage(mf, vdso.ParamPage.FileRange())
+	tk.SetClocks(sentrytime.NewCalibratedClocks(false), params)
+	k := &kernel.Kernel{Platform: testDummyPlatform{}}
+	k.SetMemoryFile(mf)
+	if err := k.Init(kernel.InitKernelArgs{
+		ApplicationCores:  1,
+		FeatureSet:        cpuid.HostFeatureSet(),
+		Timekeeper:        tk,
+		RootUserNamespace: userns,
+		Vdso:              vdso,
+		VdsoParams:        params,
+		RootUTSNamespace:  kernel.NewUTSNamespace("host", "domain", userns),
+		RootIPCNamespace:  kernel.NewIPCNamespace(userns),
+		RootPIDNamespace:  kernel.NewRootPIDNamespace(userns),
+		Cgroup2FSInit:     cgroup2fs.NewFilesystem,
+	}); err != nil {
+		tk.Destroy()
+		vdso.Release(k.SupervisorContext())
+		mf.Destroy()
+		t.Fatalf("k.Init: %v", err)
+	}
+	hostFS, err := host.NewFilesystem(k.VFS())
+	if err != nil {
+		ctx := k.SupervisorContext()
+		k.VFS().Release(ctx)
+		tk.Destroy()
+		vdso.Release(ctx)
+		mf.Destroy()
+		t.Fatalf("host.NewFilesystem: %v", err)
+	}
+	k.SetHostMount(k.VFS().NewDisconnectedMount(hostFS, nil, &vfs.MountOptions{}))
+	hostFS.DecRef(k.SupervisorContext())
+	k.VFS().MustRegisterFilesystemType(tmpfs.Name, &tmpfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+	t.Cleanup(func() {
+		ctx := k.SupervisorContext()
+		if hm := k.HostMount(); hm != nil {
+			hm.DecRef(ctx)
+		}
+		k.VFS().Release(ctx)
+		tk.Destroy()
+		vdso.Release(ctx)
+		mf.Destroy()
+	})
+	return k
+}
+
+func newTestKernelTask(t *testing.T, k *kernel.Kernel, cid string, origin kernel.TaskOrigin) *kernel.ThreadGroup {
+	t.Helper()
+	ctx := k.SupervisorContext()
+	creds := auth.NewRootCredentials(k.RootUserNamespace())
+	mntns, err := k.VFS().NewMountNamespace(ctx, creds, "", tmpfs.Name, &vfs.MountOptions{}, nil)
+	if err != nil {
+		t.Fatalf("NewMountNamespace: %v", err)
+	}
+	root := mntns.Root(ctx)
+	fsCtx := kernel.NewFSContext(root, root, 0)
+	root.DecRef(ctx)
+	fdTable := k.NewFDTable()
+	tg := k.NewThreadGroup(k.RootPIDNamespace(), kernel.NewSignalHandlers(), linux.SIGCHLD, limits.NewLimitSet())
+	utsns := k.RootUTSNamespace()
+	ipcns := k.RootIPCNamespace()
+	cgns := k.RootCgroupNamespace()
+	netns := k.RootNetworkNamespace()
+	utsns.IncRef()
+	ipcns.IncRef()
+	cgns.IncRef()
+	netns.IncRef()
+	creds.UserNamespace.IncRef()
+	taskMM, err := mm.NewMemoryManager(k.Platform, k.MemoryFile())
+	if err != nil {
+		t.Fatalf("NewMemoryManager: %v", err)
+	}
+	cfg := &kernel.TaskConfig{
+		Kernel:           k,
+		ThreadGroup:      tg,
+		TaskImage:        &kernel.TaskImage{Arch: arch.New(arch.Host), MemoryManager: taskMM},
+		FSContext:        fsCtx,
+		FDTable:          fdTable,
+		Credentials:      creds,
+		NetworkNamespace: netns,
+		AllowedCPUMask:   sched.NewFullCPUSet(1),
+		UTSNamespace:     utsns,
+		IPCNamespace:     ipcns,
+		CgroupNamespace:  cgns,
+		MountNamespace:   mntns,
+		ContainerID:      cid,
+		UserCounters:     k.GetUserCounters(creds.RealKUID),
+		Origin:           origin,
+	}
+	if _, err := k.TaskSet().NewTask(ctx, cfg); err != nil {
+		t.Fatalf("NewTask(%s): %v", cid, err)
+	}
+	return tg
+}
+
+func newMembershipLoader(t *testing.T) *Loader {
+	t.Helper()
+	k := newTestInitializedKernel(t)
+	l := &Loader{
+		k: k, state: restoringStarted, sandboxID: "root",
+		root:         containerInfo{conf: testConfig()},
+		processes:    make(map[execID]*execProcess),
+		containerIDs: make(map[string]string), containerSpecs: make(map[string]*specs.Spec),
+		failedToStart: make(map[string]struct{}),
+	}
+	t.Cleanup(func() {
+		// Drain the test tasks through normal kernel exit before releasing the mounts.
+		k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+		if err := k.Start(); err != nil {
+			t.Fatal(err)
+		}
+		k.WaitExited()
+		k.Pause()
+	})
+	return l
+}
+
+func registerTestInit(t *testing.T, l *Loader, cid, explicit string) string {
+	t.Helper()
+	spec := testSpec()
+	if explicit != "" {
+		spec.Annotations = map[string]string{"io.kubernetes.cri.container-name": explicit}
+	}
+	name, err := l.registerContainer(spec, cid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.k.RegisterContainerName(cid, name)
+	tg := newTestKernelTask(t, l.k, cid, kernel.OriginUnknown)
+	l.mu.Lock()
+	l.processes[execID{cid: cid}] = &execProcess{tg: tg}
+	l.mu.Unlock()
+	return name
+}
+
+func TestStartSubcontainerDuringBackgroundRestore(t *testing.T) {
+	for st, want := range map[loaderState]bool{
+		created: false, restoringUnstarted: false, restoreFailed: false,
+		started: true, restoringStarted: true, restored: true,
+	} {
+		if st.canStartNewSubcontainer() != want {
+			t.Errorf("unexpected readiness for %v", st)
+		}
+	}
+	l := &Loader{state: restoringUnstarted}
+	l.restoreDone = sync.NewCond(&l.mu)
+	cm := &containerManager{l: l, restorer: &restorer{}}
+	if err := l.destroySubcontainer("original"); err == nil || !strings.Contains(err.Error(), "kernel unavailable") {
+		t.Fatalf("destroy during kernel replacement: %v", err)
+	}
+	args := &StartArgs{CID: "original", Conf: testConfig(), Spec: testSpec()}
+	if err := cm.StartSubcontainer(args, nil); err == nil || !strings.Contains(err.Error(), "restore arguments must contain") {
+		t.Fatalf("original member was not forwarded to restore: %v", err)
+	}
+}
+
+func TestStartSubcontainerFDCount(t *testing.T) {
+	cm := &containerManager{l: &Loader{state: restoringStarted}}
+	args := &StartArgs{CID: "extra", Conf: testConfig(), Spec: testSpec()}
+	for _, n := range []int{-1, 1} {
+		args.NumGoferFilestoreFDs = n
+		if err := cm.StartSubcontainer(args, nil); err == nil || !strings.Contains(err.Error(), "FD count") {
+			t.Fatalf("accepted invalid FD count %d: %v", n, err)
+		}
+	}
+}
+
+func TestCheckpointMembership(t *testing.T) {
+	l := newMembershipLoader(t)
+	registerTestInit(t, l, "root", "root")
+	if err := l.createSubcontainer("extra", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.checkpointSpecs(); err == nil {
+		t.Fatal("accepted unstarted container")
+	}
+	bad := testSpec()
+	bad.Process.Terminal = true
+	if err := l.startSubcontainer(bad, testConfig(), "extra", []*fd.FD{nil}, nil, nil, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "using TTY") {
+		t.Fatalf("unexpected start error: %v", err)
+	}
+	m, err := l.checkpointSpecs()
+	if err != nil || len(m) != 1 || m["root"] == nil || l.k.ContainerName("extra") != "" {
+		t.Fatalf("failed registration leaked: %v %v", m, err)
+	}
+	if err := l.destroySubcontainer("extra"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.registerContainer(m["root"], "other"); err == nil {
+		t.Fatal("overwrote root")
+	}
+	registerTestInit(t, l, "extra", "extra")
+	delete(l.GetContainerSpecs(), "root")
+	newTestKernelTask(t, l.k, "extra", kernel.OriginExec)
+	if m, err := l.checkpointSpecs(); err != nil || len(m) != 2 {
+		t.Fatalf("expected root and extra with exec: %v %v", m, err)
+	}
+	newTestKernelTask(t, l.k, "extra", kernel.OriginUnknown)
+	if _, err := l.checkpointSpecs(); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("accepted second shared PID init candidate: %v", err)
+	}
+}
+
+func TestCheckpointAnonymousNames(t *testing.T) {
+	l := newMembershipLoader(t)
+	registerTestInit(t, l, "root", "__no_name_1")
+	if got := registerTestInit(t, l, "sub", ""); got != "__no_name_2" {
+		t.Fatalf("automatic name collided: %q", got)
+	}
+	registerTestInit(t, l, "other", "named")
+	if _, err := l.checkpointSpecs(); err != nil {
+		t.Fatal(err)
+	}
+	l.mu.Lock()
+	l.unregisterContainerLocked("root", "__no_name_1")
+	delete(l.processes, execID{cid: "root"})
+	l.mu.Unlock()
+	if _, err := l.checkpointSpecs(); err == nil || !strings.Contains(err.Error(), "would restore as") {
+		t.Fatalf("accepted hole in registration order: %v", err)
+	}
+}
+
+func TestSubcontainerLifecycleSerializedWithCheckpoint(t *testing.T) {
+	l := newMembershipLoader(t)
+	registerTestInit(t, l, "root", "root")
+	l.saveMu.Lock()
+	done := make(chan error, 1)
+	go func() { done <- l.createSubcontainer("extra", nil) }()
+	select {
+	case err := <-done:
+		l.saveMu.Unlock()
+		t.Fatalf("create ignored save lock: %v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+	l.saveMu.Unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := l.destroySubcontainer("extra"); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for i := 0; i < 40; i++ {
+			if err := l.createSubcontainer("extra", nil); err != nil {
+				done <- err
+				return
+			}
+			if err := l.destroySubcontainer("extra"); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	for i := 0; i < 40; i++ {
+		l.saveMu.Lock()
+		m, err := l.checkpointSpecs()
+		l.saveMu.Unlock()
+		if err != nil && !strings.Contains(err.Error(), "has not started") {
+			t.Error(err)
+		}
+		if err == nil && (len(m) != 1 || m["root"] == nil) {
+			t.Errorf("unexpected membership: %v", m)
+		}
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("lifecycle operations deadlocked")
+	}
+}
+
+func TestStartSubcontainerSandboxPIDNamespace(t *testing.T) {
+	l := newMembershipLoader(t)
+	l.noRootContainer.enabled = true
+	const path = "/sandbox/pid"
+	ns := l.k.RootPIDNamespace()
+	refs := ns.GetInode().ReadRefs()
+	ns.IncRef()
+	l.mu.Lock()
+	l.processes[execID{cid: l.sandboxID}] = &execProcess{pidnsPath: path, pidns: ns}
+	l.mu.Unlock()
+	spec := testSpec()
+	spec.Linux = &specs.Linux{Namespaces: []specs.LinuxNamespace{{Type: specs.PIDNamespace, Path: path}}}
+	spec.Annotations = map[string]string{"io.kubernetes.cri.container-name": "taken"}
+	if _, err := l.registerContainer(spec, l.sandboxID); err != nil {
+		t.Fatal(err)
+	}
+	l.k.RegisterContainerName(l.sandboxID, "taken")
+	checkRefs := func(want int64) {
+		t.Helper()
+		if got := ns.GetInode().ReadRefs(); got != want {
+			t.Fatalf("sandbox PID namespace refs = %d, want %d", got, want)
+		}
+	}
+	for i := 0; i < 4; i++ {
+		if err := l.createSubcontainer("child", nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := l.startSubcontainer(spec, testConfig(), "child", nil, nil, nil, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "already registered") {
+			t.Fatalf("duplicate registration: %v", err)
+		}
+		checkRefs(refs + 1)
+		if err := l.destroySubcontainer("child"); err != nil {
+			t.Fatal(err)
+		}
+		checkRefs(refs + 1)
+	}
+	// Exercise the successful join and normal process-entry teardown without
+	// creating a task, which would take additional namespace references.
+	if err := l.createSubcontainer("child", nil); err != nil {
+		t.Fatal(err)
+	}
+	l.mu.Lock()
+	ep := l.processes[execID{cid: "child"}]
+	joined := l.acquirePIDNamespaceLocked(path)
+	ep.pidns, ep.pidnsPath = joined, path
+	l.mu.Unlock()
+	if joined != ns {
+		t.Fatal("child joined a different PID namespace")
+	}
+	checkRefs(refs + 2)
+	if err := l.destroySubcontainer("child"); err != nil {
+		t.Fatal(err)
+	}
+	checkRefs(refs + 1)
+	if err := l.destroySubcontainer(l.sandboxID); err != nil {
+		t.Fatal(err)
+	}
+	checkRefs(refs)
 }

@@ -10,6 +10,42 @@ sudo timeout -k 10s 180s unshare --mount --pid --fork --mount-proc \
 
 The test runs once with ordinary paging and once with immutable parent sharing. Each run saves G0, starts a fresh sandbox with a separate runtime root from a complete G0 `pages.img`, captures G1 through G3 while the guest continues running, then restores the published G3 in another sandbox. At G2 it forces a write failure on a small tmpfs, checks that the failed attempt removed every file it created, unmounts immediately, and retries in the same directory against G1. A pre-existing sidecar is also checked for preservation. The parent and child processes check every byte of their private mappings, including pages written through guest stores and pipe reads.
 
+## Automatic checkpoints
+
+Select automatic tracking when creating a Systrap sandbox. The default policy is still `full`. These examples assume a matching runtime bundle, compatible OCI bundles, a private writable directory per instance and an immutable lower filesystem. Use absolute paths.
+
+```sh
+runsc --platform=systrap --checkpoint-mode=auto --filestore-parent-mountns=true \
+    --overlay2=root:dir=/local/a,size=128M run --bundle=/bundle --detach A
+runsc checkpoint --leave-running --image-path=/images/G0 A
+runsc checkpoint --leave-running --image-path=/images/G1 A
+runsc --platform=systrap --filestore-parent-mountns=true --overlay2=root:dir=/local/b,size=128M \
+    restore --bundle=/bundle --background --detach --image-path=/images/G1 B
+runsc checkpoint --leave-running --image-path=/images/G2 B
+```
+
+Restore detects the image format before creating a new sandbox. For a previously created instance, supply `--checkpoint-mode=auto` to `create`. The mode enables write protection and defaults to demand paging. For trusted immutable data, `--restore-parent-pages=immutable` enables read-only mappings with copy on write during background restore. Use `wait --restore` separately if forced prefetch is desired.
+
+Each output has a complete `runsc/` directory with a manifest, state, split page metadata, flat pages and optionally a root filestore. A single directory rename publishes the image after file and directory sync. Treat published files as immutable and use a fresh destination for every capture. The caller owns the output path exclusively for the operation. An image has no parent path or reference to another image. Deleting another generation is safe. After a successful restore, deleting the source directory is safe under the retention contract below. This format is experimental and requires matching binaries. The overlay contract currently supports a single root filestore or memory-only save, with uncompressed state and no separate filesystem checkpoints.
+
+The Sentry retains open references to the immutable restore origin and committed tracking head. Dirty tracking advances only after publication. Write protection also records writes between capture and commit. A failed online publication retains the old generation. A stopping checkpoint saves the required inputs to a private recovery directory before stopping. Retry a failed publication with the same checkpoint command and instance, using an empty destination if the original storage is full. Keep the runtime state and private workspace until recovery completes. An incomplete capture without a complete sidecar or usable receipts may require intervention. Never discard a pending stopping capture by deleting the runtime state.
+
+### Storage contract
+
+The storage provider must expose stable regular files, positioned I/O, directory rename and synchronization. No filesystem type is selected by runsc. The private capture uses a frozen clone or a copy while the sandbox is quiescent. Composition tries range clones, `copy_file_range` and buffered copying. Logical sparse data ranges in the manifest avoid reading whole sparse origins on providers that report all ranges as data. Only the frozen upper can supply a locally owned page, including a zeroed or punched-out page.
+
+The default assumes open files survive unlink, including unlink from another storage client. Where that guarantee is unavailable, pass `--checkpoint-pin-dir=/shared/private` at launch and at restore. Use a private writable directory outside all public images and preferably on the same mount. The runtime retains private names for the origin and current head and removes them on deletion. A failed link due to unsupported links or device boundaries can require a private full copy. Removing the private directory, replacing a mount, modifying a published inode or deleting a snapshot during restore violates this contract. A hard crash can leave temporary directories or private names requiring cleanup.
+
+### Standalone verification
+
+Run on a disposable Linux test host with a static BusyBox and static C toolchain. `--work` and `--other` name existing directories. They may be on different mounts. The test checks the memory and writable layer after deleting the source, creating private branches, checkpointing before touching all pages, stopping and restoring again. Pass `--full` with a small disposable filesystem for publication failure and retry coverage. Pass `--fanout=32` for a separate comparison of fresh and one-shot pre-created sandboxes, including a first command and an explicit prefetch measurement.
+
+```sh
+sudo timeout -k 10s 180s unshare --mount --pid --fork --mount-proc \
+    python3 -B tools/incremental-memory-test/automatic.py /path/to/runsc \
+    --work /local/test --other /shared/test --parent-pages=immutable
+```
+
 ## Calling runsc from a publisher
 
 Pass `--platform=systrap --memory-dirty-tracking=write-protect` before the subcommand on creation, restore and tracked checkpoint invocations. The default tracking mode is `off`. Device DMA through NVProxy, TPUProxy or RDMAProxy is incompatible with software dirty tracking.

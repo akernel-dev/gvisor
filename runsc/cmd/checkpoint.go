@@ -40,6 +40,7 @@ type Checkpoint struct {
 	excludeCommittedZeroPages bool
 	skipFilestorePages        bool
 	memoryGeneration          string
+	copySources               string
 	memoryParent              string
 	skipColdPages             bool
 	filestoreSnapshotDir      string
@@ -82,6 +83,7 @@ func (c *Checkpoint) SetFlags(f *flag.FlagSet) {
 	f.BoolVar(&c.leaveRunning, "leave-running", false, "restart the container after checkpointing")
 	f.Var(newCheckpointCompressionValue(statefile.CompressionLevelDefault, &c.compression), "compression", "compress checkpoint image on disk. Values: none|flate-best-speed.")
 	f.BoolVar(&c.excludeCommittedZeroPages, "exclude-committed-zero-pages", false, "exclude committed zero-filled pages from checkpoint")
+	f.StringVar(&c.copySources, "copy-sources", "", "JSON descriptor bindings from the immutable image provider (automatic checkpoints only)")
 	f.StringVar(&c.memoryGeneration, "memory-generation", "", "capture a tracked split memory image with this unique generation ID")
 	f.BoolVar(&c.skipColdPages, "skip-cold-pages", true, "during tracked capture, leave inherited pages on the parent without reading them")
 	f.StringVar(&c.memoryParent, "memory-parent", "", "Generation ID of the last committed complete pages.img.")
@@ -236,6 +238,7 @@ func (c *Checkpoint) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 		util.Fatalf("--filestore-extent-snapshot requires --filestore-snapshot-dir and --skip-filestore-pages")
 	}
 	opts := sandbox.CheckpointOpts{
+		CopySources:      c.copySources,
 		MemoryGeneration: c.memoryGeneration, MemoryParent: c.memoryParent, SkipColdPages: c.skipColdPages,
 		ExtentSnapshot:             c.extentSnapshot,
 		ExtentPublisher:            c.extentPublisher,

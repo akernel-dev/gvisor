@@ -615,6 +615,7 @@ type RestoreOpts struct {
 	// AutoHead binds a complete split image to the next checkpoint.
 	AutoHead         bool
 	originData       []checkpoint.FilestoreExtent
+	imageDigest      string
 	MainBytes        int64
 	MemoryGeneration string `json:"memory_generation,omitempty"`
 	// FilePayload contains, in order:
@@ -727,8 +728,10 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error) 
 			return fmt.Errorf("invalid automatic checkpoint restore")
 		}
 		head := CheckpointHead{Generation: o.MemoryGeneration, MainBytes: o.MainBytes, Root: o.FilestoreBaselineFile, Origin: o.FilestoreBaselineFile, OriginData: o.originData}
+		head.Digest = o.imageDigest
 		head.Files = append(head.Files, o.Files[2])
 		if head.Root {
+			head.OriginGeneration, head.OriginDigest = head.Generation, head.Digest
 			head.Files = append(head.Files, o.Files[3], o.Files[3])
 		}
 		if err := head.Validate(); err != nil {

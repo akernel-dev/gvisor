@@ -1895,6 +1895,8 @@ func (s *Sandbox) SignalProcessGroup(cid string, pgid int32, sig unix.Signal) er
 
 // CheckpointOpts contains the options for checkpointing a sandbox.
 type CheckpointOpts struct {
+	// CopySources binds immutable publication aliases to the live automatic baseline.
+	CopySources string
 	// automatic delays epoch commit until the complete image is installed.
 	automatic                      bool
 	MemoryGeneration, MemoryParent string

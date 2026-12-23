@@ -5,9 +5,11 @@ package sandbox
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -94,13 +96,15 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 	var head boot.CheckpointHead
 	defer head.Close()
 	var originalInode uint64
+	var receipts []sourceBinding
+	var aliases map[*os.File]*os.File
 	pending := false
 	if _, err := os.Lstat(filepath.Join(work, "intent")); err == nil {
 		if opts.Resume {
 			return fmt.Errorf("stopping checkpoint pending")
 		}
 		pending = true
-		originalInode, err = s.resumeStop(work, cid, &opts, &head)
+		originalInode, err = s.resumeStop(work, cid, path, &opts, &head)
 		if err != nil {
 			return fmt.Errorf("resume stopping checkpoint at %s: %w", work, err)
 		}
@@ -140,6 +144,15 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 		if err := head.Validate(); err != nil {
 			return fmt.Errorf("validate checkpoint baseline: %w", err)
 		}
+		receipts, aliases, err = bindSources(opts.CopySources, out, &head, nil)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			for _, f := range aliases {
+				f.Close()
+			}
+		}()
 		if head.Generation != "" && head.Root != (len(targets) > 0) {
 			return fmt.Errorf("checkpoint mounts changed")
 		}
@@ -182,7 +195,7 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 		defer opts.PinnedImageDir.Close()
 		defer opts.PinnedSnapshotDir.Close()
 		if !opts.Resume {
-			if err := prepareStop(work, &head, opts.MemoryGeneration); err != nil {
+			if err := prepareStop(work, &head, opts.MemoryGeneration, receipts); err != nil {
 				return err
 			}
 		}
@@ -216,7 +229,7 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 	im := imageManifest{Version: 1, Generation: opts.MemoryGeneration}
 	var next boot.CheckpointHead
 	defer next.Close()
-	if err := assembleImage(out, raw, frozen, &head, &im, &next, originalInode); err != nil {
+	if err := assembleImage(out, raw, frozen, &head, &im, &next, originalInode, aliases); err != nil {
 		return fmt.Errorf("compose checkpoint: %w", err)
 	}
 	if opts.Resume && s.CheckpointPins != "" {
@@ -234,9 +247,11 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 			}
 		}()
 	}
-	if err := writeImageFile(out, "manifest.json", func(f *os.File) error { return json.NewEncoder(f).Encode(im) }); err != nil {
+	sum := sha256.New()
+	if err := writeImageFile(out, "manifest.json", func(f *os.File) error { return json.NewEncoder(io.MultiWriter(f, sum)).Encode(im) }); err != nil {
 		return err
 	}
+	next.Digest = fmt.Sprintf("%x", sum.Sum(nil))
 	if err := syncImageDir(out); err != nil {
 		return err
 	}
@@ -252,6 +267,9 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 	keep = false
 	if opts.Resume {
 		if err := s.call(boot.ContMgrCommitCheckpointHead, &next, nil); err != nil {
+			if opts.CopySources != "" {
+				return fmt.Errorf("published with unconfirmed baseline: %w", err)
+			}
 			// Already published. A lost reply is harmless. The next capture
 			// asks the live Sentry which generation it actually committed.
 			log.Warningf("checkpoint published, baseline commit unconfirmed: %v", err)
@@ -274,8 +292,8 @@ func syncImageDir(path string) error {
 	return d.Sync()
 }
 
-func assembleImage(out, raw, frozen string, head *boot.CheckpointHead, im *imageManifest, next *boot.CheckpointHead, originalInode uint64) error {
-	c := imageCopier{stats: &im.Stats, originalInode: originalInode}
+func assembleImage(out, raw, frozen string, head *boot.CheckpointHead, im *imageManifest, next *boot.CheckpointHead, originalInode uint64, aliases map[*os.File]*os.File) error {
+	c := imageCopier{sources: aliases, stats: &im.Stats, originalInode: originalInode}
 	for name, size := range map[string]*int64{"checkpoint.img": &im.StateBytes, "pages_meta.img": &im.MetaBytes} {
 		src, err := os.Open(filepath.Join(raw, name))
 		if err != nil {

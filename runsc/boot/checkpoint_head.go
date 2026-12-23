@@ -4,6 +4,7 @@
 package boot
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -27,9 +28,10 @@ const (
 // The last file stays fixed even when the tracking generation advances.
 type CheckpointHead struct {
 	urpc.FilePayload
-	Generation           string
-	MainBytes            int64
-	Root, Frozen, Origin bool
+	Generation                             string
+	Digest, OriginDigest, OriginGeneration string
+	MainBytes                              int64
+	Root, Frozen, Origin                   bool
 	// OriginData identifies data in the immutable origin even if the
 	// storage provider does not implement SEEK_HOLE.
 	OriginData []checkpoint.FilestoreExtent
@@ -133,6 +135,7 @@ func (cm *containerManager) CommitCheckpointHead(h *CheckpointHead, _ *struct{})
 		h.Files = append(h.Files, old.Files[len(old.Files)-1])
 		h.Origin = true
 		h.OriginData = old.OriginData
+		h.OriginGeneration, h.OriginDigest = old.OriginGeneration, old.OriginDigest
 	}
 	if err := h.duplicate(); err != nil {
 		return err
@@ -191,7 +194,8 @@ func (o *RestoreOpts) unpackImage() error {
 		return fmt.Errorf("invalid checkpoint manifest file")
 	}
 	var im ImageManifest
-	dec := json.NewDecoder(io.NewSectionReader(m, 0, st.Size()))
+	sum := sha256.New()
+	dec := json.NewDecoder(io.TeeReader(io.NewSectionReader(m, 0, st.Size()), sum))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&im); err != nil {
 		return err
@@ -245,6 +249,7 @@ func (o *RestoreOpts) unpackImage() error {
 	o.Files = o.Files[1:]
 	o.FilestoreBaselineFile = im.Root != nil
 	o.HavePagesFile = true
+	o.imageDigest = fmt.Sprintf("%x", sum.Sum(nil))
 	o.MemoryGeneration = im.Generation
 	o.MainBytes = im.MainBytes
 	return nil

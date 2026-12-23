@@ -1041,6 +1041,9 @@ func (c *Container) Checkpoint(conf *config.Config, imagePath string, opts sandb
 		opts.ContainerCreatedAt = target.CreatedAt
 		return target.Sandbox.AutomaticCheckpoint(conf, target.ID, imagePath, opts, targets)
 	}
+	if opts.CopySources != "" {
+		return fmt.Errorf("--copy-sources requires automatic checkpoints")
+	}
 	removeCreatedSnapDir := func(err error) error { return err }
 	if opts.FilestoreSnapshotDir != "" {
 		if err := sandbox.CheckLocalCapture(imagePath, opts.SplitFSCheckpointPaths); err != nil {

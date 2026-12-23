@@ -22,6 +22,7 @@ type imageManifest = boot.ImageManifest
 type copyStats = boot.CopyStats
 
 type imageCopier struct {
+	sources       map[*os.File]*os.File
 	stats         *copyStats
 	buf           []byte
 	data          []checkpoint.FilestoreExtent
@@ -48,6 +49,9 @@ func unavailable(err error) bool {
 // copyAt is called only on distinct regular files with explicit offsets. A
 // partial range copy can resume using buffered I/O at the first missing byte.
 func (c *imageCopier) copyAt(dst, src *os.File, out, in, n int64) error {
+	if alias := c.sources[src]; alias != nil {
+		src = alias
+	}
 	if n == 0 {
 		return nil
 	}

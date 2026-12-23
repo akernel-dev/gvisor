@@ -11,6 +11,7 @@ go_library(
         "automatic.go",
         "automatic_stop.go",
         "compose.go",
+        "copy_sources.go",
         "network.go",
         "network_unsafe.go",
         "no_xdp.go",
@@ -73,6 +74,7 @@ go_test(
     size = "small",
     srcs = [
         "compose_test.go",
+        "copy_sources_test.go",
         "metrics_test.go",
         "network_test.go",
         "sandbox_test.go",

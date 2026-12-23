@@ -103,3 +103,11 @@ still materialize ranges in the private MemoryFile. The parent alias flag is
 transient. A subsequent tracked checkpoint uses the normal logical offsets and
 dirty epoch, including inherited pages that have only been read. Publish the
 result as usual. A later restore can independently choose either policy.
+
+### Optional retained copy sources
+
+A trusted storage manager may retain immutable generations outside the public namespace. In this mode it must protect the lazy origin for the lifetime of the sandbox and the current head and all uncertain writes until superseded or deleted. Do not enable private checkpoint pins at the same time. Restore still receives ordinary read descriptors. The manager can offer alternate read-only copy descriptors on the destination mount at checkpoint time. No parent argument is accepted or required.
+
+Pass `--copy-sources='{"Version":1,"Candidates":[]}'` for a first save. Each subsequent candidate has `Role` (pages.img or filestore-0), `Generation`, `Digest` (lowercase SHA-256 of the complete manifest), `Reader` and `Copier` (each an object with integer Dev, Ino and Size), and `DirFD` (an inherited, readable directory descriptor for the complete immutable runsc image on the publication mount). The provider attests the correspondence of the two views. The publisher opens the fixed member name read-only relative to that descriptor and checks the manifest against the Sentry, each descriptor against its own identity and both sizes against each other. This does not authenticate untrusted providers or make mutable files safe.
+
+Offer the current RAM head and the original lazy root, when present. After an ambiguous online commit, more than one candidate RAM generation may be offered. Only the live Sentry selects the baseline. Supplied bindings are strict. Missing or stale required aliases fail before capture. Only publication copies use the new files. Clone, range-copy and buffered fallbacks remain available. Stopping recovery stores the selected identities locally. Supply fresh descriptors for the same immutable files on retry, keeping both mounts stable. A caller without a retention manager omits the option and retains the ordinary single-view recovery behavior.

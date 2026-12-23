@@ -19,6 +19,8 @@ import (
 // the inputs needed for replay before asking the Sentry to stop. The previous
 // frozen upper is a comparison optimization, never an input to correctness.
 type stopIntent struct {
+	// Sources records immutable identities, never process-local descriptor numbers.
+	Sources     []sourceBinding
 	Generation  string
 	Parent      string
 	MainBytes   int64
@@ -26,17 +28,20 @@ type stopIntent struct {
 	Data        []checkpoint.FilestoreExtent
 }
 
-func prepareStop(work string, head *boot.CheckpointHead, gen string) error {
-	intent := stopIntent{Generation: gen, Parent: head.Generation, MainBytes: head.MainBytes, Data: head.OriginData}
+func prepareStop(work string, head *boot.CheckpointHead, gen string, sources []sourceBinding) error {
+	intent := stopIntent{Sources: sources, Generation: gen, Parent: head.Generation, MainBytes: head.MainBytes, Data: head.OriginData}
 	c := imageCopier{stats: &copyStats{}}
-	if head.Generation != "" {
+	if sources == nil && head.Generation != "" {
 		if err := writeImageFile(work, "parent", func(dst *os.File) error {
 			return c.copyAt(dst, head.Files[0], 0, 0, head.MainBytes)
 		}); err != nil {
 			return err
 		}
 	}
-	if head.Origin {
+	if sources != nil && head.Origin {
+		intent.OriginInode = sources[len(sources)-1].Reader.Ino
+	}
+	if sources == nil && head.Origin {
 		origin := head.Files[len(head.Files)-1]
 		var st unix.Stat_t
 		if err := unix.Fstat(int(origin.Fd()), &st); err != nil {
@@ -74,7 +79,7 @@ func prepareStop(work string, head *boot.CheckpointHead, gen string) error {
 
 // resumeStop never re-enters Save. Recovery requires either the completed
 // private sidecar or the original paired, instance-bound completion receipts.
-func (s *Sandbox) resumeStop(work, cid string, opts *CheckpointOpts, head *boot.CheckpointHead) (uint64, error) {
+func (s *Sandbox) resumeStop(work, cid, path string, opts *CheckpointOpts, head *boot.CheckpointHead) (uint64, error) {
 	var intent stopIntent
 	data, err := os.ReadFile(filepath.Join(work, "intent"))
 	if err != nil {
@@ -85,6 +90,29 @@ func (s *Sandbox) resumeStop(work, cid string, opts *CheckpointOpts, head *boot.
 	}
 	if intent.Generation == "" || intent.MainBytes < 0 {
 		return 0, fmt.Errorf("invalid stopping checkpoint intent")
+	}
+	if intent.Sources != nil {
+		n := 0
+		if intent.Parent != "" {
+			n++
+			if len(intent.Sources) == 0 || intent.Sources[0].Role != "pages.img" || intent.Sources[0].Generation != intent.Parent || intent.Sources[0].Reader.Size < intent.MainBytes {
+				return 0, fmt.Errorf("invalid stopping memory receipt")
+			}
+		}
+		if intent.OriginInode != 0 {
+			n++
+			if len(intent.Sources) != 2 || intent.Sources[1].Role != "filestore-0" || intent.Sources[1].Reader.Ino != intent.OriginInode {
+				return 0, fmt.Errorf("invalid stopping root receipt")
+			}
+		}
+		if len(intent.Sources) != n {
+			return 0, fmt.Errorf("invalid stopping receipt count")
+		}
+		if _, _, err := bindSources(opts.CopySources, path, head, intent.Sources); err != nil {
+			return 0, err
+		}
+	} else if opts.CopySources != "" {
+		return 0, fmt.Errorf("unexpected copy sources on stopping replay")
 	}
 	opts.MemoryGeneration = intent.Generation
 	opts.MemoryParent = intent.Parent
@@ -103,6 +131,11 @@ func (s *Sandbox) resumeStop(work, cid string, opts *CheckpointOpts, head *boot.
 	}
 	head.Generation = intent.Parent
 	head.MainBytes = intent.MainBytes
+	if intent.Sources != nil {
+		head.Origin = opts.ExtentSnapshot
+		head.OriginData = intent.Data
+		return intent.OriginInode, nil
+	}
 	if intent.Parent != "" {
 		f, err := os.Open(filepath.Join(work, "parent"))
 		if err != nil {

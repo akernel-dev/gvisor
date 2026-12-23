@@ -35,12 +35,12 @@ func TestComposePages(t *testing.T) {
 	delta := testImageFile(t, []byte(`{"generation":"next","parent":"parent","main_logical_bytes":12288,"inherited":[{"out_logical_off":0,"parent_pages_off":4096,"length":4096},{"out_logical_off":8192,"parent_pages_off":0,"length":4096}]}`))
 	var st copyStats
 	c := imageCopier{stats: &st}
-	dst := testImageFile(t, nil)
+	out := t.TempDir()
 	im := imageManifest{Generation: "next"}
-	if err := c.pages(dst, packed, delta, &head, &im); err != nil {
+	if err := c.pages(out, packed, delta, &head, &im, true); err != nil {
 		t.Fatal(err)
 	}
-	got, err := os.ReadFile(dst.Name())
+	got, err := os.ReadFile(filepath.Join(out, "pages.img"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,11 +48,11 @@ func TestComposePages(t *testing.T) {
 		t.Fatal("incorrect main page layout or private tail")
 	}
 	head.MainBytes = 4096
-	if err := c.pages(dst, packed, delta, &head, &im); err == nil {
+	if err := c.pages(t.TempDir(), packed, delta, &head, &im, true); err == nil {
 		t.Fatal("accepted parent private tail")
 	}
 	head.Generation = "wrong"
-	if err := c.pages(dst, packed, delta, &head, &im); err == nil {
+	if err := c.pages(t.TempDir(), packed, delta, &head, &im, true); err == nil {
 		t.Fatal("accepted wrong generation")
 	}
 }
@@ -196,5 +196,39 @@ func TestFrozenCloneAndPrivateWrite(t *testing.T) {
 	data[changed] = 9
 	if got, err := os.ReadFile(dst.Name()); err != nil || !bytes.Equal(got, data) {
 		t.Fatal("lost private write")
+	}
+}
+
+func TestFullStreamPublication(t *testing.T) {
+	for _, online := range []bool{true, false} {
+		data := bytes.Repeat([]byte{7}, 8192)
+		stream := testImageFile(t, data)
+		delta := testImageFile(t, []byte(`{"generation":"first","main_logical_bytes":4096}`))
+		m := imageManifest{Generation: "first"}
+		out := t.TempDir()
+		c := imageCopier{stats: &m.Stats}
+		if err := c.pages(out, stream, delta, &boot.CheckpointHead{}, &m, online); err != nil {
+			t.Fatal(err)
+		}
+		dest := filepath.Join(out, "pages.img")
+		got, err := os.ReadFile(dest)
+		if err != nil || !bytes.Equal(got, data) || m.PagesBytes != 8192 || m.MainBytes != 4096 {
+			t.Fatalf("wrong full stream: %+v", m)
+		}
+		_, err = os.Stat(stream.Name())
+		if !online && (err != nil || m.Stats.Moved != 0) {
+			t.Fatal("stopping replay lost its capture")
+		}
+		if m.Stats.Moved > 0 && (!os.IsNotExist(err) || m.Stats.Moved != 8192) {
+			t.Fatal("incorrect online move")
+		}
+		other := testImageFile(t, []byte("must not overwrite"))
+		info, err := other.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := moveCapture(other, info, dest); err == nil {
+			t.Fatal("destination replaced")
+		}
 	}
 }

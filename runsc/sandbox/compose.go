@@ -120,7 +120,7 @@ type pageDelta struct {
 	} `json:"inherited"`
 }
 
-func (c *imageCopier) pages(dst, packed, side *os.File, head *boot.CheckpointHead, im *imageManifest) error {
+func (c *imageCopier) pages(out string, packed, side *os.File, head *boot.CheckpointHead, im *imageManifest, disposable bool) error {
 	st, err := packed.Stat()
 	if err != nil {
 		return err
@@ -150,26 +150,70 @@ func (c *imageCopier) pages(dst, packed, side *os.File, head *boot.CheckpointHea
 		return fmt.Errorf("checkpoint size overflow")
 	}
 	im.PagesBytes = st.Size() + c.stats.Inherited
-	if err := dst.Truncate(im.PagesBytes); err != nil {
-		return err
-	}
-	// Inherit first, before writing any new pages to the target.
-	for _, r := range d.Runs {
-		if err := c.copyAt(dst, head.Files[0], r.Out, r.Old, r.Size); err != nil {
+	// With no inherited runs the private capture is already the complete
+	// output, including the private tail. Moving its inode retains the page
+	// cache. Never consume the replay inputs of a stopping checkpoint.
+	if disposable && len(d.Runs) == 0 {
+		moved, err := moveCapture(packed, st, filepath.Join(out, "pages.img"))
+		if err != nil {
 			return err
 		}
+		if moved {
+			c.stats.Moved = st.Size()
+			return nil
+		}
 	}
-	var in, out int64
-	for _, r := range d.Runs {
-		n := r.Out - out
-		if err := c.copyAt(dst, packed, out, in, n); err != nil {
+	return writeImageFile(out, "pages.img", func(dst *os.File) error {
+		if err := dst.Truncate(im.PagesBytes); err != nil {
 			return err
 		}
-		in += n
-		out = r.Out + r.Size
+		// Inherit first, before writing any new pages to the target.
+		for _, r := range d.Runs {
+			if err := c.copyAt(dst, head.Files[0], r.Out, r.Old, r.Size); err != nil {
+				return err
+			}
+		}
+		var in, out int64
+		for _, r := range d.Runs {
+			n := r.Out - out
+			if err := c.copyAt(dst, packed, out, in, n); err != nil {
+				return err
+			}
+			in += n
+			out = r.Out + r.Size
+		}
+		// The trailing private MemoryFiles are packed after the main stream.
+		return c.copyAt(dst, packed, out, in, st.Size()-in)
+	})
+}
+
+// moveCapture consumes only a finished, private online scratch file.
+// Keep exclusive creation and the same file sync as writeImageFile.
+// A failed save discards this transaction and leaves the old head intact.
+func moveCapture(src *os.File, st os.FileInfo, path string) (bool, error) {
+	if !st.Mode().IsRegular() {
+		return false, fmt.Errorf("expected regular packed stream")
 	}
-	// The trailing private MemoryFiles are packed after the main stream.
-	return c.copyAt(dst, packed, out, in, st.Size()-in)
+	err := unix.Renameat2(unix.AT_FDCWD, src.Name(), unix.AT_FDCWD, path, unix.RENAME_NOREPLACE)
+	if unavailable(err) || errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	moved, err := os.Lstat(path)
+	if err != nil {
+		return false, err
+	}
+	if !os.SameFile(st, moved) || !moved.Mode().IsRegular() || moved.Size() != st.Size() {
+		return false, fmt.Errorf("capture changed during move")
+	}
+	if moved.Mode().Perm() != 0600 {
+		if err := src.Chmod(0600); err != nil {
+			return false, err
+		}
+	}
+	return true, src.Sync()
 }
 
 func readFrozen(side *os.File) (*checkpoint.FilestoreSidecarEntry, error) {

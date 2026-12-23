@@ -233,7 +233,7 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 	im := imageManifest{Version: 1, Generation: opts.MemoryGeneration}
 	var next boot.CheckpointHead
 	defer next.Close()
-	if err := assembleImage(out, raw, frozen, &head, &im, &next, originalInode, aliases, provider.VerifyDirFD); err != nil {
+	if err := assembleImage(out, raw, frozen, &head, &im, &next, originalInode, aliases, provider.VerifyDirFD, opts.Resume); err != nil {
 		return fmt.Errorf("compose checkpoint: %w", err)
 	}
 	if opts.Resume && s.CheckpointPins != "" {
@@ -296,7 +296,7 @@ func syncImageDir(path string) error {
 	return d.Sync()
 }
 
-func assembleImage(out, raw, frozen string, head *boot.CheckpointHead, im *imageManifest, next *boot.CheckpointHead, originalInode uint64, aliases map[*os.File]*os.File, verifyDirFD int) error {
+func assembleImage(out, raw, frozen string, head *boot.CheckpointHead, im *imageManifest, next *boot.CheckpointHead, originalInode uint64, aliases map[*os.File]*os.File, verifyDirFD int, disposable bool) error {
 	c := imageCopier{verifyDirFD: verifyDirFD, sources: aliases, stats: &im.Stats, originalInode: originalInode}
 	for name, size := range map[string]*int64{"checkpoint.img": &im.StateBytes, "pages_meta.img": &im.MetaBytes} {
 		src, err := os.Open(filepath.Join(raw, name))
@@ -323,7 +323,7 @@ func assembleImage(out, raw, frozen string, head *boot.CheckpointHead, im *image
 		return err
 	}
 	defer packed.Close()
-	if err := writeImageFile(out, "pages.img", func(dst *os.File) error { return c.pages(dst, packed, side, head, im) }); err != nil {
+	if err := c.pages(out, packed, side, head, im, disposable); err != nil {
 		return err
 	}
 	rootSide, err := os.Open(filepath.Join(frozen, "filestores.json"))

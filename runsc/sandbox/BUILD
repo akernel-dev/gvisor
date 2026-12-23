@@ -11,6 +11,7 @@ go_library(
         "automatic.go",
         "automatic_stop.go",
         "compose.go",
+        "frozen_extents.go",
         "copy_sources.go",
         "network.go",
         "network_unsafe.go",

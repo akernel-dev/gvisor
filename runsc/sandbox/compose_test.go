@@ -140,3 +140,61 @@ func TestOneChangedPageInDenseUpper(t *testing.T) {
 		t.Fatalf("unexpected data movement: %+v", c.stats)
 	}
 }
+
+func TestIntersectFrozen(t *testing.T) {
+	a := []frozenExtent{{Logical: 0, Physical: 8192, Length: 16384, Flags: extentShared | extentLast}}
+	b := []frozenExtent{{Logical: 4096, Physical: 12288, Length: 4096, Flags: extentShared}, {Logical: 8192, Physical: 32768, Length: 4096, Flags: extentShared}, {Logical: 12288, Physical: 20480, Length: 4096, Flags: extentShared | extentLast}}
+	found := intersectFrozen(a, b)
+	if len(found) != 2 || found[0] != (frozenSpan{4096, 8192}) || found[1] != (frozenSpan{12288, 16384}) {
+		t.Fatalf("intersection: %v", found)
+	}
+	for _, flags := range []uint32{0, extentLast, extentShared | 0x800, extentShared | 0x2, extentShared | 0x80000000} {
+		a[0].Flags = flags
+		if len(intersectFrozen(a, b)) != 0 || len(intersectFrozen(b, a)) != 0 {
+			t.Errorf("accepted flags %#x", flags)
+		}
+	}
+	a[0].Flags = extentShared
+	a[0].Physical = 0
+	if len(intersectFrozen(a, a)) != 0 {
+		t.Error("accepted missing physical address")
+	}
+}
+
+func TestFrozenCloneAndPrivateWrite(t *testing.T) {
+	data := bytes.Repeat([]byte{7}, 1<<20)
+	before := testImageFile(t, data)
+	after := testImageFile(t, nil)
+	if err := unix.IoctlFileClone(int(after.Fd()), int(before.Fd())); err != nil {
+		t.Skipf("reflink unavailable: %v", err)
+	}
+	const changed = 17 * 4096
+	if _, err := after.WriteAt([]byte{9}, changed); err != nil {
+		t.Fatal(err)
+	}
+	shared := sharedFrozen(after, before)
+	for _, s := range shared {
+		if s.start <= changed && s.end > changed {
+			t.Fatal("changed page classified as shared")
+		}
+	}
+	fp, err := checkpoint.FingerprintFile(after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	side := testImageFile(t, []byte(`{"filestores":[{"file":"filestore-0","resource_path":"/","size_bytes":1048576}]}`))
+	head := boot.CheckpointHead{Root: true, Frozen: true, Files: []*os.File{nil, before, before, side}}
+	root := checkpoint.FilestoreSidecarEntry{SizeBytes: uint64(len(data)), Fingerprint: fp}
+	dst := testImageFile(t, nil)
+	c := imageCopier{stats: &copyStats{}}
+	if err := c.composeRoot(dst, after, &root, &head); err != nil {
+		t.Fatal(err)
+	}
+	if c.stats.RootShared+c.stats.RootCompared != int64(len(data)) || c.stats.RootWritten != 4096 || len(shared) > 0 && c.stats.RootShared == 0 {
+		t.Fatalf("wrong reuse accounting: %+v", c.stats)
+	}
+	data[changed] = 9
+	if got, err := os.ReadFile(dst.Name()); err != nil || !bytes.Equal(got, data) {
+		t.Fatal("lost private write")
+	}
+}

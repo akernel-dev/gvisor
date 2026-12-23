@@ -313,8 +313,9 @@ func (c *imageCopier) composeRoot(dst, local *os.File, e *checkpoint.FilestoreSi
 	// Read local data in batches, classify at page granularity and send
 	// contiguous spans from a single source as one range operation.
 	var cur, old []byte
+	var shared []frozenSpan
 	if len(previous) > 0 {
-		cur, old = make([]byte, 256<<10), make([]byte, 256<<10)
+		shared = sharedFrozen(local, head.Files[2])
 	}
 	for _, r := range ranges {
 		if err := gap(r.Offset); err != nil {
@@ -360,7 +361,29 @@ func (c *imageCopier) composeRoot(dst, local *os.File, e *checkpoint.FilestoreSi
 					continue
 				}
 				p := previous[0]
-				n := min(end-off, p.Offset+p.Length-off, int64(len(cur)))
+				// Limit the fast path to data owned by both generations.
+				limit := min(end, p.Offset+p.Length)
+				for len(shared) > 0 && shared[0].end <= off {
+					shared = shared[1:]
+				}
+				if len(shared) > 0 {
+					span := shared[0]
+					if span.start <= off {
+						if err := queue(head.Files[1], off); err != nil {
+							return err
+						}
+						to := min(limit, span.end)
+						c.stats.RootShared += to - off
+						off = to
+						continue
+					}
+					limit = min(limit, span.start)
+				}
+				if cur == nil {
+					cur, old = make([]byte, 256<<10), make([]byte, 256<<10)
+				}
+				n := min(limit-off, int64(len(cur)))
+				c.stats.RootCompared += n
 				if _, err := local.ReadAt(cur[:n], off); err != nil {
 					return err
 				}
@@ -418,6 +441,9 @@ func (c *imageCopier) verifyComposedRoot(dst *os.File, e *checkpoint.FilestoreSi
 		if err != nil || id.Size != int64(e.SizeBytes) {
 			return fmt.Errorf("invalid verification file")
 		}
+		// The verifier reads only two fingerprint blocks from this fresh FD.
+		// Avoid speculative reads of intervening immutable data.
+		_ = unix.Fadvise(fd, 0, 0, unix.FADV_RANDOM)
 		dst = view
 	}
 	fp, err := checkpoint.FingerprintFile(dst)

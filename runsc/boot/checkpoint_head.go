@@ -169,6 +169,10 @@ type ImageManifest struct {
 
 // CopyStats counts logical bytes moved during composition.
 type CopyStats struct {
+	// RootShared and RootCompared partition the local bytes examined
+	// for reuse. RootCompared counts a pair of reads once.
+	RootShared    int64 `json:"root_shared,omitempty"`
+	RootCompared  int64 `json:"root_compared,omitempty"`
 	Captured      int64 `json:"ram_captured"`
 	Inherited     int64 `json:"ram_inherited"`
 	RootInherited int64 `json:"root_inherited"`

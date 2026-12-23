@@ -1032,6 +1032,8 @@ const (
 	OOMKillerOff OOMKillerMode = iota
 	// OOMKillerCgroup enforces memory.max inside the affected guest subtree.
 	OOMKillerCgroup
+	// OOMKillerAgent also prefers tool processes over their supervisors.
+	OOMKillerAgent
 )
 
 // Set implements flag.Value.
@@ -1041,8 +1043,10 @@ func (m *OOMKillerMode) Set(v string) error {
 		*m = OOMKillerOff
 	case "cgroup":
 		*m = OOMKillerCgroup
+	case "agent":
+		*m = OOMKillerAgent
 	default:
-		return fmt.Errorf("invalid in-sandbox-oom-killer %q (want off or cgroup)", v)
+		return fmt.Errorf("invalid in-sandbox-oom-killer %q (want off, cgroup or agent)", v)
 	}
 	return nil
 }
@@ -1057,6 +1061,8 @@ func (m OOMKillerMode) String() string {
 		return "off"
 	case OOMKillerCgroup:
 		return "cgroup"
+	case OOMKillerAgent:
+		return "agent"
 	}
 	panic(fmt.Sprintf("invalid in-sandbox OOM killer mode %d", m))
 }

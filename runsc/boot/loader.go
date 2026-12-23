@@ -936,6 +936,7 @@ func New(args Args) (*Loader, error) {
 	}); err != nil {
 		return nil, fmt.Errorf("initializing kernel: %w", err)
 	}
+	l.setupOOMPolicy()
 	args.StartupTimer.Reached("kernel initialized")
 
 	if err := registerFilesystems(l.k, &l.root, l.rdmaSysfs); err != nil {

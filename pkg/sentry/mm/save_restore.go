@@ -77,17 +77,24 @@ func (mm *MemoryManager) ArmParentCOW() error {
 	if mm.hasPinned || !mm.mf.HasParentMapping() {
 		return nil
 	}
+	// Test ownership per PMA, but invalidate adjacent mappings together.
+	var pending hostarch.AddrRange
 	for seg := mm.pmas.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
 		p := seg.ValuePtr()
 		if !p.private || p.file != mm.mf || !p.internalMappings.IsEmpty() || !mm.mf.HasUniqueRef(seg.fileRange()) {
 			continue
 		}
-		mm.unmapASLocked(seg.Range())
+		if pending.End != seg.Start() {
+			mm.unmapASLocked(pending)
+			pending.Start = seg.Start()
+		}
+		pending.End = seg.End()
 		p.needCOW = true
 		p.parentCOW = true
 		p.effectivePerms.Write = false
 		p.maxPerms.Write = false
 	}
+	mm.unmapASLocked(pending)
 	return nil
 }
 

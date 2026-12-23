@@ -16,6 +16,8 @@
 package sandbox
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -564,8 +566,19 @@ func (s *Sandbox) StartSubcontainer(spec *specs.Spec, conf *config.Config, cid s
 	return nil
 }
 
+// RestoreFiles identifies the immutable published artifacts used by a local
+// restore.
+type RestoreFiles struct {
+	FilestoreBaseline string
+}
+
 // Restore sends the restore call for a container in the sandbox.
 func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, imagePath string, direct, background bool, networkArgs *boot.CreateLinksAndRoutesArgs) error {
+	return s.RestoreWithFiles(conf, spec, cid, imagePath, direct, background, networkArgs, RestoreFiles{})
+}
+
+// RestoreWithFiles restores a published image.
+func (s *Sandbox) RestoreWithFiles(conf *config.Config, spec *specs.Spec, cid string, imagePath string, direct, background bool, networkArgs *boot.CreateLinksAndRoutesArgs, files RestoreFiles) error {
 	if err := hostsettings.Handle(conf); err != nil {
 		return fmt.Errorf("host settings: %w (use --host-settings=ignore to bypass)", err)
 	}
@@ -585,7 +598,7 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 			_ = f.Close()
 		}
 	}()
-	if err := s.setRestoreOpts(conf, imagePath, direct, &opt); err != nil {
+	if err := s.setRestoreOpts(conf, imagePath, direct, files, &opt); err != nil {
 		return err
 	}
 
@@ -637,21 +650,30 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 	return nil
 }
 
-func (s *Sandbox) setRestoreOpts(conf *config.Config, imagePath string, direct bool, opt *boot.RestoreOpts) error {
+func (s *Sandbox) setRestoreOpts(conf *config.Config, imagePath string, direct bool, files RestoreFiles, opt *boot.RestoreOpts) error {
 	clientSockFile, err := s.maybeStartCheckpointGoferAndGetSocket(conf, s.CgroupJSON.Cgroup, imagePath, "-allow-checkpoint-reads")
 	if err != nil {
 		return err
 	}
 	if clientSockFile == nil {
-		return s.setRestoreOptsForLocalCheckpointFiles(conf, imagePath, direct, opt)
+		return s.setRestoreOptsForLocalCheckpointFiles(conf, imagePath, direct, files, opt)
 	}
 	log.Infof("Restoring from GCS via checkpoint gofer")
 	opt.FilePayload.Files = append(opt.FilePayload.Files, clientSockFile)
 	opt.UseCheckpointGofer = true
+	if files.FilestoreBaseline != "" {
+		return fmt.Errorf("filestore baselines require a local image")
+	}
 	return nil
 }
 
-func (s *Sandbox) setRestoreOptsForLocalCheckpointFiles(conf *config.Config, imagePath string, direct bool, opt *boot.RestoreOpts) error {
+func (s *Sandbox) setRestoreOptsForLocalCheckpointFiles(conf *config.Config, imagePath string, direct bool, files RestoreFiles, opt *boot.RestoreOpts) error {
+	if files.FilestoreBaseline != "" && conf.Platform != "systrap" {
+		return fmt.Errorf("a donated filestore baseline requires systrap")
+	}
+	if files.FilestoreBaseline != "" && conf.FilestoreAdoptDir != "" {
+		return fmt.Errorf("a donated filestore baseline requires a fresh local root filestore")
+	}
 	stateFileName := path.Join(imagePath, checkpointfiles.StateFileName)
 	sf, err := os.Open(stateFileName)
 	if err != nil {
@@ -680,6 +702,14 @@ func (s *Sandbox) setRestoreOptsForLocalCheckpointFiles(conf *config.Config, ima
 		return fmt.Errorf("opening pages metadata file %q failed: %w", pagesMetadataFileName, err)
 	} else {
 		log.Infof("Using single checkpoint file for sandbox %q", s.ID)
+	}
+	if files.FilestoreBaseline != "" {
+		base, err := os.Open(files.FilestoreBaseline)
+		if err != nil {
+			return err
+		}
+		opt.Files = append(opt.Files, base)
+		opt.FilestoreBaselineFile = true
 	}
 	return nil
 }
@@ -1827,6 +1857,7 @@ type CheckpointOpts struct {
 	// process under this directory), and the filestores.json manifest is
 	// written to FilestoreSidecarFile and renamed into place on success.
 	// Requires SkipFilestorePages.
+	ExtentSnapshot           bool
 	FilestoreSnapshotDir     string
 	FilestoreSnapshotTargets []checkpoint.ResourceID
 	FilestoreSnapshotFiles   []*os.File
@@ -1880,6 +1911,9 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		return err
 	}
 
+	if opts.ExtentSnapshot && (len(opts.FilestoreSnapshotFiles) != 1 || len(bundles) != 0) {
+		return fmt.Errorf("extent publication requires one filestore and a local process image")
+	}
 	if opts.FilestoreSnapshotDir != "" {
 		if !opts.SkipFilestorePages {
 			return fmt.Errorf("--filestore-snapshot-dir requires --skip-filestore-pages")
@@ -1892,7 +1926,12 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		// the save freeze window.
 		base := len(opt.FilePayload.Files)
 		for i, dest := range opts.FilestoreSnapshotFiles {
+			var snapshotID string
+			if opts.ExtentSnapshot {
+				snapshotID = rand.Text()
+			}
 			opt.FilestoreSnapshot = append(opt.FilestoreSnapshot, control.FilestoreSnapshotTarget{
+				SnapshotID: snapshotID,
 				ResourceID: opts.FilestoreSnapshotTargets[i],
 				Name:       fmt.Sprintf("filestore-%d", i),
 				FDIndex:    base + i,
@@ -1937,6 +1976,13 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		if err := opts.FilestoreSidecarFile.Close(); err != nil {
 			return fmt.Errorf("failed to close filestores.json.tmp: %w", err)
 		}
+		// The RPC has finished. With --leave-running the guest can write again.
+		// Bind the actual memory image bytes before exposing the frozen manifest.
+		if opts.ExtentSnapshot {
+			if err := writeExtentImageManifest(opts.FilestoreSnapshotDir, imagePath, opt.FilestoreSnapshot[0].SnapshotID, opt.HavePagesFile); err != nil {
+				return fmt.Errorf("binding process image to filestore snapshot: %w", err)
+			}
+		}
 		final := filepath.Join(opts.FilestoreSnapshotDir, "filestores.json")
 		if err := os.Rename(opts.FilestoreSidecarFile.Name(), final); err != nil {
 			return fmt.Errorf("failed to rename filestores.json into place: %w", err)
@@ -1957,6 +2003,41 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 	}
 	s.Checkpointed = true
 	return nil
+}
+
+// writeExtentImageManifest runs outside the sentry freeze window. The final
+// filestores.json rename and directory fsync commit both local manifests.
+func writeExtentImageManifest(snapshotDir, imageDir, id string, externalPages bool) error {
+	names := []string{checkpointfiles.StateFileName}
+	if externalPages {
+		names = append(names, checkpointfiles.PagesMetadataFileName, checkpointfiles.PagesFileName)
+	}
+	digests := make(map[string]string, len(names))
+	for _, name := range names {
+		f, err := os.Open(filepath.Join(imageDir, name))
+		if err != nil {
+			return err
+		}
+		hash := sha256.New()
+		_, err = io.Copy(hash, f)
+		f.Close()
+		if err != nil {
+			return err
+		}
+		digests[name] = fmt.Sprintf("%x", hash.Sum(nil))
+	}
+	marker, err := os.OpenFile(filepath.Join(snapshotDir, "capture.json"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	defer marker.Close()
+	if err := json.NewEncoder(marker).Encode(struct {
+		SnapshotID string            `json:"snapshot_id"`
+		Images     map[string]string `json:"images"`
+	}{id, digests}); err != nil {
+		return err
+	}
+	return marker.Sync()
 }
 
 func (s *Sandbox) setCheckpointOptsFiles(conf *config.Config, imagePath string, opts CheckpointOpts, bundles []fscheckpoint.Bundle, opt *control.SaveOpts) error {

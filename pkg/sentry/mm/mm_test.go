@@ -553,6 +553,73 @@ func TestUnpinnedPagesCopyOnWriteAfterFork(t *testing.T) {
 	}
 }
 
+// failedExtent simulates a successful first backing segment followed by
+// a materialization error on the next segment.
+type failedExtent struct{ *SpecialMappable }
+
+func (m failedExtent) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
+	first := memmap.MappableRange{0, hostarch.PageSize}
+	var ts []memmap.Translation
+	if required.Start < first.End {
+		ts, _ = m.SpecialMappable.Translate(ctx, required.Intersect(first), optional.Intersect(first), at)
+	}
+	if required.End > first.End {
+		return ts, &memmap.BusError{linuxerr.EIO}
+	}
+	return ts, nil
+}
+
+func TestPrivatePartialTranslation(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	const size = 2 * hostarch.PageSize
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	fr, err := mf.Allocate(size, pgalloc.AllocOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backing := NewSpecialMappable("fragmented", mf, fr)
+	defer backing.DecRef(ctx)
+	mapFile := func(private bool) hostarch.Addr {
+		addr, err := mm.MMap(ctx, memmap.MMapOpts{Length: size, MappingIdentity: backing, Mappable: failedExtent{backing}, Private: private, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return addr
+	}
+	shared, private := mapFile(false), mapFile(true)
+	if _, err := mm.CopyOut(ctx, shared, []byte{42}, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := mm.CopyOut(ctx, private, make([]byte, size), usermem.IOOpts{}); n != 0 || err == nil {
+		t.Fatalf("partial write = %d, %v", n, err)
+	}
+	pins, err := mm.Pin(ctx, hostarch.AddrRange{private, private + size}, hostarch.Read, false)
+	defer Unpin(pins)
+	if len(pins) != 0 || err == nil {
+		t.Fatalf("partial pin = %v, %v", pins, err)
+	}
+	check := func(addr hostarch.Addr, want byte) {
+		var b [1]byte
+		if _, err := mm.CopyIn(ctx, addr, b[:], usermem.IOOpts{}); err != nil || b[0] != want {
+			t.Fatalf("read at %v = %v, %v, want %d", addr, b, err, want)
+		}
+	}
+	check(shared, 42)
+	check(private, 42)
+	pins, err = mm.Pin(ctx, hostarch.AddrRange{private, private + hostarch.PageSize}, hostarch.ReadWrite, false)
+	defer Unpin(pins)
+	if err != nil || len(pins) != 1 || pins[0].Offset == fr.Start {
+		t.Fatalf("private pin = %v, %v", pins, err)
+	}
+	if _, err := mm.CopyOut(ctx, private, []byte{7}, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	check(private, 7)
+	check(shared, 42)
+}
+
 func TestMRemapMappableOffsetOverflow(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm := testMemoryManager(ctx, t)

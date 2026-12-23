@@ -58,6 +58,17 @@ func init() {
 	}
 }
 
+func TestRestoreBaselineRequiresSystrap(t *testing.T) {
+	o := RestoreOpts{FilestoreBaselineFile: true}
+	o.Files = make([]*os.File, 2)
+	if err := o.validate(&config.Config{Platform: "systrap"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.validate(&config.Config{Platform: "kvm"}); err == nil {
+		t.Error("accepted donated baseline on kvm")
+	}
+}
+
 func testConfig() *config.Config {
 	testFlags := flag.NewFlagSet("test", flag.ContinueOnError)
 	config.RegisterFlags(testFlags)
@@ -691,6 +702,36 @@ func TestNetworkConfig(t *testing.T) {
 	}
 	if diff := cmp.Diff(networkArgs.LoopbackLinks, args.LoopbackLinks); diff != "" {
 		t.Errorf("Network config content mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestRestoreAdmission(t *testing.T) {
+	l := &Loader{}
+	l.restoreDone = sync.NewCond(&l.mu)
+	r := &restorer{totalContainers: 3}
+	cm := containerManager{l: l, restorer: r}
+	cm.restoreMu.Lock()
+	results := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() { results <- cm.RestoreSubcontainer(&StartArgs{}, nil) }()
+	}
+	l.mu.Lock()
+	r.registerRoot(l)
+	l.mu.Unlock()
+	waiter := make(chan error, 1)
+	go func() { waiter <- l.waitRestore() }()
+	cm.restoreMu.Unlock()
+	a, b := <-results, <-results
+	if a == nil || b == nil || a.Error() == b.Error() {
+		t.Fatalf("expected one validation failure and one rejection, got %v and %v", a, b)
+	}
+	if err := <-waiter; err == nil || !strings.Contains(err.Error(), "missing spec") {
+		t.Fatalf("waitRestore = %v", err)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(r.containers) != 1 || r.containers[0] != &l.root || cm.restorer != nil || l.state != restoreFailed {
+		t.Fatal("incorrect root or terminal state")
 	}
 }
 

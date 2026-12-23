@@ -163,6 +163,7 @@ go_library(
         "debug.go",
         "evictable_range.go",
         "evictable_range_set.go",
+        "lazy_filestore.go",
         "memacct_set.go",
         "memory_file_mutex.go",
         "pgalloc.go",
@@ -187,6 +188,7 @@ go_library(
         "//pkg/safemem",
         "//pkg/sentry/arch",
         "//pkg/sentry/checkpoint",
+        "//pkg/sentry/hostfd",
         "//pkg/sentry/hostmm",
         "//pkg/sentry/memmap",
         "//pkg/sentry/state/stateio",
@@ -207,6 +209,7 @@ go_test(
     name = "pgalloc_test",
     size = "small",
     srcs = [
+        "lazy_filestore_test.go",
         "pgalloc_64k_test.go",
         "pgalloc_test.go",
         "save_restore_external_test.go",
@@ -214,6 +217,7 @@ go_test(
     embed = [":pgalloc"],
     deps = [
         "//pkg/hostarch",
+        "//pkg/safemem",
         "//pkg/sentry/checkpoint",
         "//pkg/sentry/memmap",
         "//pkg/sentry/usage",

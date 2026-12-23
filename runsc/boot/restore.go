@@ -42,7 +42,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sentry/watchdog"
 	"gvisor.dev/gvisor/pkg/state/statefile"
-	"gvisor.dev/gvisor/pkg/sync"
+
 	"gvisor.dev/gvisor/pkg/timing"
 	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/boot/pprof"
@@ -235,7 +235,6 @@ func newProcInternalData(conf *config.Config, spec *specs.Spec) *proc.InternalDa
 // all containers and triggers the full sandbox restore after the last
 // container is restored.
 type restorer struct {
-	mu sync.Mutex
 
 	// totalContainers is the number of containers expected to be restored in
 	// the sandbox. Sandbox restore can only happen, after all containers have
@@ -285,6 +284,34 @@ type restorer struct {
 
 	// rootFsOutputTar is the file to write the rootfs upper layer tar archive to.
 	rootFsOutputTar *os.File
+
+	// Optional root baseline donated at restore time.
+	filestoreBaselineFile *os.File
+}
+
+func closeRestoreFDs(stdios, gofers, stores []*fd.FD, device *fd.FD) {
+	for _, group := range [][]*fd.FD{stdios, gofers, stores, {device}} {
+		for _, f := range group {
+			if f != nil && f.FD() >= 0 {
+				f.Close()
+			}
+		}
+	}
+}
+
+func (r *restorer) closeFilestoreBaselines() {
+	if r.filestoreBaselineFile != nil {
+		_ = r.filestoreBaselineFile.Close()
+		r.filestoreBaselineFile = nil
+	}
+}
+
+// registerRoot publishes admission only after the metadata and root are ready.
+// The caller holds cm.restoreMu and l.mu.
+// +checklocks:l.mu
+func (r *restorer) registerRoot(l *Loader) {
+	r.containers = append(r.containers, &l.root)
+	l.state = restoringUnstarted
 }
 
 // restoreSubcontainer restores a subcontainer.
@@ -306,9 +333,6 @@ func (r *restorer) restoreSubcontainer(spec *specs.Spec, conf *config.Config, l 
 
 // restoreContainerInfo restores a container.
 func (r *restorer) restoreContainerInfo(l *Loader, info *containerInfo) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	for _, container := range r.containers {
 		if container.containerName == info.containerName {
 			return fmt.Errorf("container %q already restored", info.containerName)
@@ -348,6 +372,48 @@ type restoreMounts struct {
 
 func (r *restoreMounts) String() string {
 	return fmt.Sprintf("fdmap: %#v, mfmap: %v, fsCheckpointedMfs: %v", r.fdmap, r.mfmap, r.fsCheckpointedMfs)
+}
+
+// configureRestoreMounts checks every member before transferring any FDs or
+// creating a MemoryFile, which can truncate a fresh writable backing file.
+//
+// +checklocks:l.mu
+func (r *restorer) configureRestoreMounts(l *Loader, rm *restoreMounts) error {
+	cu := cleanup.Make(func() {
+		r.closeFilestoreBaselines()
+		for _, cont := range r.containers {
+			closeRestoreFDs(cont.stdioFDs, cont.goferFDs, cont.goferFilestoreFDs, cont.devGoferFD)
+		}
+	})
+	defer cu.Clean()
+	mounters := make([]*containerMounter, len(r.containers))
+	for i, cont := range r.containers {
+		mounters[i] = l.newContainerMounter(cont)
+		if err := mounters[i].validateRestoreFDs(cont.conf, cont == &l.root && r.filestoreBaselineFile != nil); err != nil {
+			return fmt.Errorf("invalid restore mounts for %q: %w", cont.cid, err)
+		}
+	}
+	for i, cont := range r.containers {
+		var deferredBase *os.File
+		if cont == &l.root {
+			deferredBase = r.filestoreBaselineFile
+			r.filestoreBaselineFile = nil
+		}
+		if err := mounters[i].configureRestore(rm, cont.conf, deferredBase); err != nil {
+			return fmt.Errorf("configuring filesystem restore: %v", err)
+		}
+
+		for i, fd := range cont.stdioFDs {
+			key := host.MakeResourceID(cont.containerName, i)
+			rm.fdmap[key] = fd.Release()
+		}
+		for _, customFD := range cont.passFDs {
+			key := host.MakeResourceID(cont.containerName, customFD.guest)
+			rm.fdmap[key] = customFD.host.FD()
+		}
+	}
+	cu.Release()
+	return nil
 }
 
 func (r *restorer) restore(l *Loader) error {
@@ -468,21 +534,8 @@ func (r *restorer) restore(l *Loader) error {
 	})
 	defer cleanMnts.Clean()
 
-	for _, cont := range r.containers {
-		// TODO(b/298078576): Need to process hints here probably
-		mntr := l.newContainerMounter(cont)
-		if err = mntr.configureRestore(&restoreMnts); err != nil {
-			return fmt.Errorf("configuring filesystem restore: %v", err)
-		}
-
-		for i, fd := range cont.stdioFDs {
-			key := host.MakeResourceID(cont.containerName, i)
-			restoreMnts.fdmap[key] = fd.Release()
-		}
-		for _, customFD := range cont.passFDs {
-			key := host.MakeResourceID(cont.containerName, customFD.guest)
-			restoreMnts.fdmap[key] = customFD.host.FD()
-		}
+	if err := r.configureRestoreMounts(l, &restoreMnts); err != nil {
+		return err
 	}
 
 	log.Debugf("Restore using mounts: %v", &restoreMnts)
@@ -546,6 +599,15 @@ func (r *restorer) restore(l *Loader) error {
 				return err
 			}
 			r.timer.Reached("MFs loaded")
+		}
+	}
+
+	for _, mf := range restoreMnts.mfmap {
+		if mf.UsesLazyFilestore() {
+			if err := l.k.ResetFilestoreMappings(); err != nil {
+				return fmt.Errorf("reset filestore mappings: %w", err)
+			}
+			break
 		}
 	}
 

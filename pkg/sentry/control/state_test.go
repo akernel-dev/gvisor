@@ -17,6 +17,7 @@ package control
 import (
 	"fmt"
 	"os"
+	"runtime/debug"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
@@ -24,6 +25,7 @@ import (
 )
 
 func TestFilestoreSnapshotFilePayload(t *testing.T) {
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
 	for _, pages := range []bool{false, true} {
 		for _, split := range []bool{false, true} {
 			for _, snapshots := range []int{-1, 0, 1} {
@@ -65,9 +67,22 @@ func TestFilestoreSnapshotFilePayload(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					defer opts.Close()
+					var donated []*os.File
+					defer func() {
+						if err := opts.Close(); err != nil {
+							t.Error(err)
+						}
+						if err := opts.Close(); err != nil {
+							t.Error(err)
+						}
+						for _, f := range donated {
+							if _, err := f.Stat(); err == nil {
+								t.Errorf("%q still open", f.Name())
+							}
+						}
+					}()
 					for _, s := range opts.FilestoreSnapshots {
-						defer s.Dest.Close()
+						donated = append(donated, s.Dest)
 					}
 					wantSnapshots := snapshots
 					if wantSnapshots < 0 {
@@ -81,7 +96,7 @@ func TestFilestoreSnapshotFilePayload(t *testing.T) {
 					}
 					if snapshots >= 0 {
 						f := opts.FilestoreSidecar.(*os.File)
-						defer f.Close()
+						donated = append(donated, f)
 						if _, err := f.WriteString("sidecar"); err != nil {
 							t.Fatal(err)
 						}
@@ -98,5 +113,33 @@ func TestFilestoreSnapshotFilePayload(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestPartialFilestoreDonation(t *testing.T) {
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	o := &SaveOpts{FilestoreSidecarFDIndex: 2, FilestoreSnapshot: []FilestoreSnapshotTarget{{FDIndex: 1}}}
+	for i := 0; i < 3; i++ {
+		f, err := os.CreateTemp(t.TempDir(), "save")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		o.Files = append(o.Files, f)
+	}
+	o.Files[2].Close()
+	count := func() int {
+		files, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(files)
+	}
+	before := count()
+	if _, err := ConvertToStateSaveOpts(o); err == nil {
+		t.Fatal("accepted closed sidecar")
+	}
+	if after := count(); after != before {
+		t.Errorf("open descriptors %d -> %d", before, after)
 	}
 }

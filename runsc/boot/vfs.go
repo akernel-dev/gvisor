@@ -776,7 +776,7 @@ func (c *containerMounter) configureOverlay(ctx context.Context, conf *config.Co
 	if filestoreFD != nil {
 		// Create memory file for disk-backed overlays.
 		resourceID := checkpoint.ResourceID{ContainerName: c.containerName, Path: dst}
-		mf, _, err := createPrivateMemoryFile(filestoreFD.ReleaseToFile("overlay-filestore"), resourceID, c.containerID, c.l.fsRestore, false /* adopt */)
+		mf, _, err := createPrivateMemoryFile(filestoreFD.ReleaseToFile("overlay-filestore"), resourceID, c.containerID, c.l.fsRestore, false /* adopt */, nil)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to create memory file for overlay: %v", err)
 		}
@@ -1113,7 +1113,7 @@ func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo,
 		}
 		if m.filestoreFD != nil {
 			resourceID := checkpoint.ResourceID{ContainerName: containerName, Path: m.mount.Destination}
-			mf, _, err := createPrivateMemoryFile(m.filestoreFD.ReleaseToFile("tmpfs-filestore"), resourceID, containerID, fsr, false /* adopt */)
+			mf, _, err := createPrivateMemoryFile(m.filestoreFD.ReleaseToFile("tmpfs-filestore"), resourceID, containerID, fsr, false /* adopt */, nil)
 			if err != nil {
 				return "", nil, fmt.Errorf("failed to create memory file for tmpfs: %w", err)
 			}
@@ -1234,9 +1234,15 @@ func parseKeyValue(s string) (string, string, bool) {
 //   - A boolean indicating if the memory file was successfully loaded
 //     (restored) from the checkpoint.
 //   - An error if creation or restoration failed.
-func createPrivateMemoryFile(file *os.File, resourceID checkpoint.ResourceID, cid string, fsr *fsRestore, adopt bool) (*pgalloc.MemoryFile, bool, error) {
+func createPrivateMemoryFile(file *os.File, resourceID checkpoint.ResourceID, cid string, fsr *fsRestore, adopt bool, lazyBase *os.File) (*pgalloc.MemoryFile, bool, error) {
 	cleanFile := cleanup.Make(func() { file.Close() })
 	defer cleanFile.Clean()
+	baseCleanup := cleanup.Make(func() {
+		if lazyBase != nil {
+			lazyBase.Close()
+		}
+	})
+	defer baseCleanup.Clean()
 
 	pagesMetadataReader, pagesFileOffset, onLoadEnd, err := fsr.memoryFileLoadArgs(resourceID, cid)
 	if err != nil {
@@ -1260,6 +1266,7 @@ func createPrivateMemoryFile(file *os.File, resourceID checkpoint.ResourceID, ci
 		// Adopted files already contain the restored contents; they must not
 		// be truncated by NewMemoryFile().
 		AdoptExistingFile: adopt,
+		LazyBase:          lazyBase,
 	}
 	mf, err := pgalloc.NewMemoryFile(file, mfOpts)
 	if err != nil {
@@ -1267,6 +1274,7 @@ func createPrivateMemoryFile(file *os.File, resourceID checkpoint.ResourceID, ci
 		return nil, false, err
 	}
 	cleanFile.Release()
+	baseCleanup.Release()
 	if loaded {
 		log.Infof("Loading filesystem checkpoint data for %q", resourceID)
 		if err := mf.LoadFrom(context.Background(), pagesMetadataReader, &pgalloc.LoadOpts{
@@ -1795,16 +1803,57 @@ func (c *containerMounter) makeMountPoint(
 	return nil
 }
 
-// configureRestore returns an updated context.Context including filesystem
-// state used by restore defined by conf.
-func (c *containerMounter) configureRestore(restoreMnts *restoreMounts) error {
+// validateRestoreFDs mirrors prepareMounts and the host's filestore donation
+// order. A lazy root takes a second FD unless its baseline came with Restore.
+func (c *containerMounter) validateRestoreFDs(conf *config.Config, donated bool) error {
+	mounts := 1 // rootfs
+	for _, m := range c.mounts {
+		if specutils.HasMountConfig(m) {
+			mounts++
+		}
+	}
+	if len(c.goferMountConfs) != mounts {
+		return fmt.Errorf("got %d gofer mount configurations, want %d", len(c.goferMountConfs), mounts)
+	}
+	gofers, stores := 1, 0
+	for i, m := range c.goferMountConfs {
+		if i != 0 && (m.ShouldUseLisafs() || m.ShouldUseErofs()) {
+			gofers++
+		}
+		if m.IsFilestorePresent() {
+			stores++
+		}
+	}
+	if donated && (!c.goferMountConfs[0].IsFilestorePresent() || conf.FilestoreAdoptDir != "" || conf.FilestoreLazyRestore == config.RestoreLazy) {
+		return fmt.Errorf("donated baseline requires a disk-backed root without a create-time baseline")
+	}
+	if conf.FilestoreLazyRestore == config.RestoreLazy {
+		if conf.FilestoreAdoptDir == "" || c.goferMountConfs[0].Upper != specutils.AnonOverlay || stores != 1 {
+			return fmt.Errorf("lazy restore requires a single anonymous root filestore and an adopt directory")
+		}
+		stores++
+	}
+	if len(c.goferFDs.fds) != gofers || len(c.goferFilestoreFDs.fds) != stores {
+		return fmt.Errorf("got %d gofer and %d filestore FDs, want %d and %d", len(c.goferFDs.fds), len(c.goferFilestoreFDs.fds), gofers, stores)
+	}
+	return nil
+}
+
+// configureRestore consumes the validated FDs for one restored member.
+func (c *containerMounter) configureRestore(restoreMnts *restoreMounts, conf *config.Config, deferredBase *os.File) error {
 	// Compare createMountNamespace(); rootfs always consumes a gofer FD and a
 	// filestore FD is consumed if the rootfs GoferMountConf indicates so.
 	rootKey := checkpoint.ResourceID{ContainerName: c.containerName, Path: "/"}
 	restoreMnts.fdmap[rootKey] = c.goferFDs.remove()
 
 	if rootfsConf := c.goferMountConfs[0]; rootfsConf.IsFilestorePresent() {
-		mf, loaded, err := createPrivateMemoryFile(c.goferFilestoreFDs.removeAsFD().ReleaseToFile("overlay-filestore"), rootKey, c.containerID, c.l.fsRestore, c.l.root.conf.FilestoreAdoptDir != "")
+		local := c.goferFilestoreFDs.removeAsFD().ReleaseToFile("overlay-filestore")
+		base := deferredBase
+		if base == nil && conf.FilestoreLazyRestore == config.RestoreLazy {
+			base = c.goferFilestoreFDs.removeAsFD().ReleaseToFile("filestore-baseline")
+		}
+		adopt := conf.FilestoreAdoptDir != "" && base == nil
+		mf, loaded, err := createPrivateMemoryFile(local, rootKey, c.containerID, c.l.fsRestore, adopt, base)
 		if err != nil {
 			return fmt.Errorf("failed to create private memory file for mount rootfs: %w", err)
 		}
@@ -1842,7 +1891,7 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts) error {
 			restoreMnts.fdmap[key] = submount.goferFD.Release()
 		}
 		if submount.filestoreFD != nil {
-			mf, loaded, err := createPrivateMemoryFile(submount.filestoreFD.ReleaseToFile("overlay-filestore"), key, c.containerID, c.l.fsRestore, c.l.root.conf.FilestoreAdoptDir != "")
+			mf, loaded, err := createPrivateMemoryFile(submount.filestoreFD.ReleaseToFile("overlay-filestore"), key, c.containerID, c.l.fsRestore, conf.FilestoreAdoptDir != "", nil)
 			if err != nil {
 				return fmt.Errorf("failed to create private memory file for mount %q: %w", submount.mount.Destination, err)
 			}

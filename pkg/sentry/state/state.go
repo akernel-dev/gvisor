@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -87,6 +88,9 @@ type SaveOpts struct {
 	// fingerprints) written during the freeze window.
 	FilestoreSidecar io.Writer
 
+	// Only descriptors explicitly transferred by the control RPC are owned.
+	filestoreFiles []*os.File
+
 	// Resume indicates if the statefile is used for save-resume.
 	Resume bool
 
@@ -108,9 +112,21 @@ type SaveOpts struct {
 	FSSaveOpts *kernel.FSSaveOpts
 }
 
+// OwnFilestoreFile transfers a donated snapshot or sidecar file to opts.
+func (opts *SaveOpts) OwnFilestoreFile(f *os.File) *os.File {
+	opts.filestoreFiles = append(opts.filestoreFiles, f)
+	return f
+}
+
 // Close releases resources owned by opts.
 func (opts *SaveOpts) Close() error {
 	var err error
+	for _, f := range opts.filestoreFiles {
+		err = errors.Join(err, f.Close())
+	}
+	opts.filestoreFiles = nil
+	opts.FilestoreSnapshots = nil
+	opts.FilestoreSidecar = nil
 	if c, ok := opts.Destination.(io.Closer); ok {
 		err = errors.Join(err, c.Close())
 		opts.Destination = nil

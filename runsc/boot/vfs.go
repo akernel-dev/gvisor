@@ -35,6 +35,7 @@ import (
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/fsutil"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/rdma"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
@@ -1385,6 +1386,9 @@ func (c *containerMounter) getSharedMount(ctx context.Context, spec *specs.Spec,
 //
 // +checklocks:l.mu
 func (l *Loader) setupCgroup2() error {
+	if l.cgroup2Mount != nil {
+		return nil
+	}
 	cg2Mount, err := cgroup2fs.InitHierarchy(l.k.SupervisorContext(), l.k)
 	if err != nil {
 		return err
@@ -1402,12 +1406,33 @@ func specHasCgroupMount(spec *specs.Spec) bool {
 	return false
 }
 
+// setGuestMemoryLimit leaves approximately 10% of the container's OCI limit
+// for the Sentry and memory outside the guest controller. This is a heuristic:
+// host memory pressure can still cause a host OOM before the guest limit is hit.
+func setGuestMemoryLimit(ctx context.Context, cg kernel.Cgroup2, spec *specs.Spec) error {
+	if spec.Linux == nil || spec.Linux.Resources == nil {
+		return nil
+	}
+	mem := spec.Linux.Resources.Memory
+	if mem == nil || mem.Limit == nil || *mem.Limit <= 0 {
+		return nil
+	}
+	limit := *mem.Limit
+	budget := (limit - limit/10) &^ int64(hostarch.PageSize-1)
+	if budget == 0 {
+		return fmt.Errorf("OCI memory limit %d leaves less than one page for the guest", limit)
+	}
+	return cg.WriteControl(ctx, "memory.max", strconv.FormatInt(budget, 10))
+}
+
 // setupContainerCgroup2 sets up the container's cgroup2 state: it creates
 // the per-container cgroup "/<cid>", sets it as the container's initial
 // cgroup, and resolves the container's cgroup namespace from its spec,
 // mirroring PID namespace policy: no spec entry means the root namespace, a
 // matching path joins that container's namespace, and anything else gets a
-// new namespace rooted at "/<cid>".
+// new namespace rooted at "/<cid>". With guest OOM enforcement each container
+// gets a cgroup even without a cgroup mount, and defaults to a private namespace
+// so nsdelegate protects the container's memory.max from guest writes.
 //
 // The returned cleanup releases the references that keep the container's
 // cgroup and cgroup namespace alive until CreateProcess takes its own;
@@ -1415,7 +1440,7 @@ func specHasCgroupMount(spec *specs.Spec) bool {
 // created, or once creation has failed.
 //
 // +checklocks:l.mu
-func (l *Loader) setupContainerCgroup2(info *containerInfo) (func(), error) {
+func (l *Loader) setupContainerCgroup2(info *containerInfo, rollback *cleanup.Cleanup) (func(), error) {
 	ctx := l.k.SupervisorContext()
 	creds := auth.NewRootCredentials(l.k.RootUserNamespace())
 	var (
@@ -1423,18 +1448,26 @@ func (l *Loader) setupContainerCgroup2(info *containerInfo) (func(), error) {
 		vd vfs.VirtualDentry
 	)
 
-	if specHasCgroupMount(info.spec) {
+	guestOOM := l.root.conf.InSandboxOOMKiller != config.OOMKillerOff
+	if guestOOM || specHasCgroupMount(info.spec) {
 		root := vfs.MakeVirtualDentry(l.cgroup2Mount, l.cgroup2Mount.Root())
 		pop := vfs.PathOperation{
 			Root:  root,
 			Start: root,
 			Path:  fspath.Parse(info.cid),
 		}
-		// EEXIST is tolerated to allow container ID reuse after a destroy that
-		// could not remove the cgroup.
+		// Normally tolerate a stale directory left after a failed removal.
+		// With enforcement, never change the limit of a pre-existing subtree.
 		if err := l.k.VFS().MkdirAt(ctx, creds, &pop, &vfs.MkdirOptions{Mode: 0755}); err != nil &&
-			!linuxerr.Equals(linuxerr.EEXIST, err) {
+			(guestOOM || !linuxerr.Equals(linuxerr.EEXIST, err)) {
 			return nil, fmt.Errorf("creating container cgroup %q: %w", info.cid, err)
+		}
+		if guestOOM {
+			rollback.Add(func() {
+				if err := l.k.VFS().RmdirAt(ctx, creds, &pop); err != nil {
+					log.Warningf("Removing cgroup for failed container %q: %v", info.cid, err)
+				}
+			})
 		}
 		var err error
 		vd, err = l.k.VFS().GetDentryAt(ctx, creds, &pop, &vfs.GetDentryOptions{})
@@ -1447,6 +1480,12 @@ func (l *Loader) setupContainerCgroup2(info *containerInfo) (func(), error) {
 			vd.DecRef(ctx)
 			return nil, fmt.Errorf("container cgroup %q is not a cgroup", info.cid)
 		}
+		if guestOOM {
+			if err := setGuestMemoryLimit(ctx, cg, info.spec); err != nil {
+				vd.DecRef(ctx)
+				return nil, fmt.Errorf("setting guest memory.max for container %q: %w", info.cid, err)
+			}
+		}
 		info.procArgs.InitialCgroupV2 = cg
 	} else {
 		// No cgroup mount in the spec, no per-container cgroup.
@@ -1454,7 +1493,7 @@ func (l *Loader) setupContainerCgroup2(info *containerInfo) (func(), error) {
 	}
 
 	ns, ok := specutils.GetNS(specs.CgroupNamespace, info.spec)
-	if !ok {
+	if !ok && !guestOOM {
 		// No namespace entry in the spec: stay in the root namespace.
 		return func() {
 			if vd.Ok() {

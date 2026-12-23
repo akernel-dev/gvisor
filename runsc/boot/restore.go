@@ -105,7 +105,8 @@ const (
 	// exec binary.
 	annotationSaveRestoreExecTimeout = annotationCheckpointPrefix + "save-restore-exec-timeout"
 
-	networkKey = "network"
+	networkKey            = "network"
+	inSandboxOOMKillerKey = "in_sandbox_oom_killer"
 )
 
 // GetAnnotationCheckpointPath returns the checkpoint path specified in the
@@ -369,6 +370,15 @@ func (r *restorer) restore(l *Loader) error {
 	savedHost := savedNetwork == config.NetworkHost.String()
 	if restoreHost := l.root.conf.Network == config.NetworkHost; savedHost != restoreHost {
 		return fmt.Errorf("checkpoint created with %s networking cannot be restored with %s networking", savedNetwork, l.root.conf.Network)
+	}
+	// A checkpoint predating guest memory enforcement has no charge state.
+	// Switching modes would leave limits and accounting out of sync.
+	savedOOM := r.metadata[inSandboxOOMKillerKey]
+	if savedOOM == "" {
+		savedOOM = config.OOMKillerOff.String()
+	}
+	if savedOOM != l.root.conf.InSandboxOOMKiller.String() {
+		return fmt.Errorf("checkpoint requires --in-sandbox-oom-killer=%s", savedOOM)
 	}
 	r.timer.Reached("specs validated")
 
@@ -757,6 +767,7 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *control.SaveRe
 	saveOpts.Metadata[VersionKey] = version.Version()
 
 	saveOpts.Metadata[networkKey] = l.root.conf.Network.String()
+	saveOpts.Metadata[inSandboxOOMKillerKey] = l.root.conf.InSandboxOOMKiller.String()
 
 	// Save container specs.
 	specsStr, err := specutils.ConvertSpecsToString(l.GetContainerSpecs())

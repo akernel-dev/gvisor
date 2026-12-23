@@ -379,6 +379,12 @@ func (s *Server) handleOne(client *unet.Socket) error {
 		return marshal(client, &result, nil)
 	}
 
+	// Results that transferred temporary descriptors can release their
+	// sending copies once marshal finishes, including on transport errors.
+	if owner, ok := re.Interface().(interface{ ReleaseAfterSend() }); ok {
+		defer owner.ReleaseAfterSend()
+	}
+
 	// Set the resulting payload.
 	var fs []*os.File
 	if fp, ok := re.Interface().(filePayloader); ok {

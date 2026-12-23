@@ -1654,6 +1654,11 @@ type AsyncPagesFileLoad struct {
 	// using unloaded ranges. An error can be visible before this point.
 	drained chan struct{}
 
+	// parentMu pins the optional flat reader across platform mmap calls.
+	// Never hold mu while entering the platform or waiting for parentMu.
+	parentMu sync.RWMutex
+	parent   *stateio.FDReader
+
 	// If errVal is not nil, it is an error that has terminated asynchronous
 	// page loading. errVal can only be set by the async page loader goroutine,
 	// and can only transition from nil to non-nil once, after which it is
@@ -1901,6 +1906,11 @@ func StartAsyncPagesFileLoadWithOptions(ar stateio.AsyncReader, doneCallback fun
 		opsBusy:          bitmap.New(uint32(maxParallel)),
 		ops:              make([]aplOp, maxParallel),
 	}
+	if reader, ok := ar.(*stateio.FDReader); ok && !options.Prefetch {
+		if _, size := reader.ParentMapping(); size != 0 {
+			apfl.parent = reader
+		}
+	}
 	apfl.prefetch.Store(options.Prefetch)
 	// Mark ops in opsBusy that don't actually exist as permanently busy.
 	for i, n := maxParallel, apfl.opsBusy.Size(); i < n; i++ {
@@ -1943,6 +1953,48 @@ func (apfl *AsyncPagesFileLoad) PrefetchAll() {
 // failed permanently.
 func (f *MemoryFile) IsAsyncLoading() bool {
 	return f.asyncPageLoad.Load() != nil
+}
+
+// HasParentMapping reports whether read-only mappings can be attempted.
+// It is only a hint. WithParentMapping rechecks availability under lock.
+func (f *MemoryFile) HasParentMapping() bool {
+	if amfl := f.asyncPageLoad.Load(); amfl != nil {
+		amfl.pf.parentMu.RLock()
+		defer amfl.pf.parentMu.RUnlock()
+		return amfl.pf.parent != nil
+	}
+	return false
+}
+
+// WithParentMapping borrows an immutable flat pages FD only for a range
+// wholly covered by one still-unloaded extent. Never infer offsets from
+// MemoryFile offsets or a previous dirty epoch. A concurrent internal read
+// can materialize identical data. The caller holds private COW PMAs stable
+// throughout, excluding writes and reuse, and maps the FD read-only.
+func (f *MemoryFile) WithParentMapping(fr memmap.FileRange, mapReadOnly func(int, uint64) error) (bool, error) {
+	amfl := f.asyncPageLoad.Load()
+	if amfl == nil || !fr.WellFormed() || fr.Length() == 0 || (fr.Start|fr.End)%hostarch.PageSize != 0 {
+		return false, nil
+	}
+	pf := amfl.pf
+	pf.parentMu.RLock()
+	defer pf.parentMu.RUnlock()
+	if pf.parent == nil || pf.abort.Load() || pf.err() != nil {
+		return false, nil
+	}
+	fd, size := pf.parent.ParentMapping()
+	pf.mu.Lock()
+	seg := amfl.unloaded.FindSegment(fr.Start)
+	if !seg.Ok() || seg.End() < fr.End || seg.ValuePtr().started {
+		pf.mu.Unlock()
+		return false, nil
+	}
+	base, delta := seg.ValuePtr().off, fr.Start-seg.Start()
+	pf.mu.Unlock()
+	if base > size || delta > size-base || fr.Length() > size-base-delta || base%hostarch.PageSize != 0 {
+		return false, io.ErrUnexpectedEOF
+	}
+	return true, mapReadOnly(fd, base+delta)
 }
 
 // AsyncLoadMapUnit returns the platform mapping granularity while loading, or
@@ -2187,6 +2239,10 @@ func (apfl *AsyncPagesFileLoad) combine(amfl *asyncMemoryFileLoad, fr memmap.Fil
 
 func (apfl *AsyncPagesFileLoad) main() {
 	defer func() {
+		// Drain borrowers before Close. Mappings hold their own inode refs.
+		apfl.parentMu.Lock()
+		apfl.parent = nil
+		apfl.parentMu.Unlock()
 		// Close ar first since this synchronously stops inflight I/O.
 		if err := apfl.ar.Close(); err != nil {
 			// Completed reads are complete irrespective of err, so log err

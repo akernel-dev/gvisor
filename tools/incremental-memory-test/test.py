@@ -42,7 +42,7 @@ def publish(capture, parent, generation):
     return directory, logical
 
 
-def run_test(tmp, runsc):
+def run_test(tmp, runsc, policy):
     fs, control = tmp / "rootfs", tmp / "control"
     (fs / "control").mkdir(parents=True)
     control.mkdir()
@@ -61,7 +61,8 @@ def run_test(tmp, runsc):
     runtime = tmp / "runtime-source"
     base = ["--platform=systrap", "--network=none",
             "--ignore-cgroups", "--gofer-network-namespace=new", "--host-settings=ignore", "--file-access-mounts=shared",
-            "--memory-dirty-tracking=write-protect", "--restore-page-prefetch=none"]
+            "--memory-dirty-tracking=write-protect", "--restore-page-prefetch=none",
+            f"--restore-parent-pages={policy}"]
 
     def call(*args, check=True):
         return subprocess.run([str(runsc), f"--root={runtime}", *base, *args], cwd=tmp, check=check, timeout=60)
@@ -117,5 +118,7 @@ def run_test(tmp, runsc):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="runsc-inc-") as temp:
-        run_test(Path(temp), Path(sys.argv[1]).resolve())
+    for policy in ("off", "immutable"):
+        print(f"parent pages: {policy}", flush=True)
+        with tempfile.TemporaryDirectory(prefix="runsc-inc-") as temp:
+            run_test(Path(temp), Path(sys.argv[1]).resolve(), policy)

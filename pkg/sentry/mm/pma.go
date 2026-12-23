@@ -451,7 +451,29 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 
 			case pseg.Ok() && pseg.Start() < vsegAR.End:
 				oldpma := pseg.ValuePtr()
-				if (at.Write || forPin) && mm.isPMACopyOnWriteLocked(vseg, pseg) {
+				if (at.Write || forPin) && oldpma.needCOW {
+					// COW can mask permission differences across VMAs, allowing
+					// their PMAs to merge. Both takeover and copying restore
+					// permissions from this VMA only.
+					window := vseg.Range()
+					if oldpma.parentCOW {
+						// Bound takeover and internal mapping creation. In
+						// particular, do not privatize a whole heap PMA on
+						// its first store. Dirty tracking still grants write
+						// permission only for the actual fault range.
+						const mask = hostarch.Addr(64<<10 - 1)
+						window.Start = max(window.Start, ar.Start&^mask)
+						if end := (ar.End + mask) &^ mask; end >= ar.End {
+							window.End = min(window.End, end)
+						}
+					}
+					if !window.IsSupersetOf(pseg.Range()) {
+						pseg = mm.pmas.Isolate(pseg, window)
+						pstart = pmaIterator{}
+						oldpma = pseg.ValuePtr()
+					}
+				}
+				if (at.Write || forPin) && oldpma.needCOW && mm.isPMACopyOnWriteLocked(vseg, pseg) {
 					// Break copy-on-write by copying.
 					if checkInvariants {
 						if !oldpma.maxPerms.Read {
@@ -534,6 +556,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					oldpma.translatePerms = hostarch.AnyAccess
 					oldpma.effectivePerms = vma.effectivePerms
 					oldpma.maxPerms = vma.maxPerms
+					oldpma.parentCOW = false
 					oldpma.needCOW = false
 					oldpma.private = true
 					oldpma.huge = huge
@@ -667,6 +690,9 @@ func hugepageAligned(ar hostarch.AddrRange) hostarch.AddrRange {
 // +checklocksread:mm.mappingMu
 // +checklocks:mm.activeMu
 func (mm *MemoryManager) isPMACopyOnWriteLocked(vseg vmaIterator, pseg pmaIterator) bool {
+	if checkInvariants && !vseg.Range().IsSupersetOf(pseg.Range()) {
+		panic(fmt.Sprintf("COW PMA %v crosses VMA %v", pseg.Range(), vseg.Range()))
+	}
 	pma := pseg.ValuePtr()
 	if !pma.needCOW {
 		return false
@@ -679,6 +705,12 @@ func (mm *MemoryManager) isPMACopyOnWriteLocked(vseg vmaIterator, pseg pmaIterat
 	// additional references can only be taken by mm.Fork(), which is excluded
 	// by mm.activeMu, so this isn't racy.
 	if mm.mf.HasUniqueRef(pseg.fileRange()) {
+		if pma.parentCOW {
+			// A Sentry write or pin need not cause another platform
+			// fault. Remove all stale aliases even on the unique-ref path.
+			mm.unmapASLocked(pseg.Range())
+			pma.parentCOW = false
+		}
 		pma.needCOW = false
 		// pma.private => pma.translatePerms == hostarch.AnyAccess
 		vma := vseg.ValuePtr()
@@ -1037,6 +1069,7 @@ func (pmaSetFunctions) Merge(ar1 hostarch.AddrRange, pma1 pma, ar2 hostarch.Addr
 		pma1.effectivePerms != pma2.effectivePerms ||
 		pma1.maxPerms != pma2.maxPerms ||
 		pma1.needCOW != pma2.needCOW ||
+		pma1.parentCOW != pma2.parentCOW ||
 		pma1.private != pma2.private ||
 		pma1.huge != pma2.huge {
 		return pma{}, false

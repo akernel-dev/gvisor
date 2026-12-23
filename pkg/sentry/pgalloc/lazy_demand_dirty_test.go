@@ -87,6 +87,9 @@ func TestDemandOnlyLoadsOnlyFaultedPagesAndZeroCopyPassthroughOnSave(t *testing.
 		t.Fatalf("open parent_pages.img RO: %v", err)
 	}
 	ar := stateio.NewPagesFileFDReaderDefault(int32(readFD))
+	if err := ar.EnableParentMapping(); err != nil {
+		t.Fatal(err)
+	}
 	loadDone := make(chan error, 1)
 	apfl, err := StartAsyncPagesFileLoadWithOptions(ar, func(err error) { loadDone <- err }, nil, AsyncPagesFileLoadOptions{MapUnit: hostarch.PageSize})
 	if err != nil {
@@ -96,6 +99,65 @@ func TestDemandOnlyLoadsOnlyFaultedPagesAndZeroCopyPassthroughOnSave(t *testing.
 		t.Fatalf("LoadFrom B: %v", err)
 	}
 	apfl.MemoryFilesDone()
+
+	// A second restore uses the same immutable file but a different local
+	// MemoryFile. Neither mapping should force an async read.
+	mfC := newTestMemoryFile(t, filepath.Join(dir, "mfC"), false)
+	fdC, err := unix.Open(parentPagesPath, unix.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc := stateio.NewPagesFileFDReaderDefault(int32(fdC))
+	if err := rc.EnableParentMapping(); err != nil {
+		t.Fatal(err)
+	}
+	doneC := make(chan error, 1)
+	pfC, err := StartAsyncPagesFileLoadWithOptions(rc, func(err error) { doneC <- err }, nil, AsyncPagesFileLoadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mfC.LoadFrom(context.Background(), bytes.NewReader(metaBuf.Bytes()), &LoadOpts{PagesFile: pfC}); err != nil {
+		t.Fatal(err)
+	}
+	pfC.MemoryFilesDone()
+	defer func() {
+		mfC.DecRef(fr)
+		mfC.Destroy()
+		select {
+		case err := <-doneC:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("reader not released")
+		}
+	}()
+	page21 := memmap.FileRange{Start: fr.Start + 21*hostarch.PageSize, End: fr.Start + 22*hostarch.PageSize}
+	mapPage := func(mf *MemoryFile) []byte {
+		t.Helper()
+		var mapped []byte
+		ok, err := mf.WithParentMapping(page21, func(fd int, off uint64) error {
+			if off != 21*hostarch.PageSize {
+				t.Fatalf("bad source offset %d", off)
+			}
+			var err error
+			mapped, err = unix.Mmap(fd, int64(off), hostarch.PageSize, unix.PROT_READ, unix.MAP_SHARED)
+			return err
+		})
+		if err != nil || !ok {
+			t.Fatalf("mapped=%v err=%v", ok, err)
+		}
+		t.Cleanup(func() { unix.Munmap(mapped) })
+		if err := unix.Mprotect(mapped, unix.PROT_READ|unix.PROT_WRITE); err != unix.EACCES {
+			t.Fatalf("mprotect = %v, want EACCES", err)
+		}
+		if !bytes.Equal(mapped, origPages[21]) {
+			t.Fatal("wrong mapped contents")
+		}
+		return mapped
+	}
+	mapPage(mfB)
+	sibling := mapPage(mfC)
 
 	// Wait 40ms and verify ZERO eager prefetch occurred!
 	time.Sleep(40 * time.Millisecond)
@@ -137,6 +199,14 @@ func TestDemandOnlyLoadsOnlyFaultedPagesAndZeroCopyPassthroughOnSave(t *testing.
 		}
 	}
 
+	if !bytes.Equal(sibling, origPages[21]) {
+		t.Fatal("private store reached sibling")
+	}
+	for _, r := range []memmap.FileRange{page21, fr, {Start: fr.Start + 1, End: fr.End}, {}} {
+		if ok, err := mfB.WithParentMapping(r, func(int, uint64) error { t.Fatal("used ineligible range"); return nil }); ok || err != nil {
+			t.Fatalf("mapped ineligible %v: %v %v", r, ok, err)
+		}
+	}
 	// 4. SaveTo B with SkipColdPages=true -> MUST NOT fault the 30 cold pages!
 	hotPagesPath := filepath.Join(dir, "hot_pages.img")
 	hotFD, err := unix.Open(hotPagesPath, unix.O_RDWR|unix.O_CREAT|unix.O_TRUNC, 0600)
@@ -328,4 +398,16 @@ func loadStats(f *MemoryFile) (loaded uint64, unloaded uint64) {
 	}
 	apfl.mu.Unlock()
 	return loaded, unloaded
+}
+
+func TestParentMappingRejectsWritableFD(t *testing.T) {
+	fd, err := unix.Open(filepath.Join(t.TempDir(), "pages"), unix.O_CREAT|unix.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := stateio.NewPagesFileFDReaderDefault(int32(fd))
+	defer r.Close()
+	if err := r.EnableParentMapping(); err == nil {
+		t.Fatal("accepted writable parent")
+	}
 }

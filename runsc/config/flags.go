@@ -127,6 +127,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	flagSet.String("restore-page-prefetch", "all", "background restore page loading: all or none (demand-only); synchronous restore and explicit wait -restore load all pages.")
 	flagSet.Int("restore-io-parallelism", 12, "maximum simultaneous local checkpoint pages-file reads.")
 	flagSet.Uint64("restore-io-read-size", 4<<20, "maximum bytes per local checkpoint pages-file read, page-aligned.")
+	flagSet.String("restore-parent-pages", "off", "off or immutable. Permit read-only mappings of published immutable flat pages.img on Systrap demand restore with write tracking. Never modify or truncate the backing inode during sandbox lifetime.")
 	flagSet.Uint64("restore-map-unit", 0, "platform mapping granularity while restore pages remain unloaded, power of two; zero selects one page for demand loading and 32 MiB for prefetch.")
 	flagSet.Bool("systrap-disable-syscall-patching", false, "disables syscall patching when using the Systrap platform. May be necessary to use in case the workload uses the GS register, or uses ptrace within gVisor. Has significant performance implications and is only recommended when the sandbox is known to run otherwise-incompatible workloads. Only relevant for x86.")
 	flagSet.Bool("systrap-disable-fast-path", false, "unconditionally disables the Systrap fast path.")

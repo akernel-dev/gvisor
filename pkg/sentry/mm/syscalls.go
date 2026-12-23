@@ -1224,7 +1224,14 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 		}
 		for pseg.Ok() && pseg.Start() < vsegAR.End {
 			pma := pseg.ValuePtr()
-			if vma.mappable == nil && pma.huge && !mm.isPMACopyOnWriteLocked(vseg, pseg) {
+			if pma.huge && vma.mappable == nil && !pma.parentCOW && !vseg.Range().IsSupersetOf(pseg.Range()) {
+				pseg = mm.pmas.Isolate(pseg, vseg.Range())
+				pma = pseg.ValuePtr()
+			}
+			// The unique-ref COW check can revoke parent aliases across
+			// the entire PMA. Instead, isolate and drop only the advised
+			// range of a shared parent mapping below.
+			if vma.mappable == nil && pma.huge && !pma.parentCOW && !mm.isPMACopyOnWriteLocked(vseg, pseg) {
 				psegAR := pseg.Range().Intersect(vsegAR)
 				if !psegAR.IsHugePageAligned() {
 					firstHugeStart := psegAR.Start.HugeRoundDown()

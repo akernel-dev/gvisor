@@ -18,9 +18,245 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
+	"strings"
+	"syscall"
 )
+
+// PostCoreSaveError wraps an error writing auxiliary publication metadata
+// (filestores.json.tmp or completion receipts) after every core checkpoint
+// writer (statefile, pages, split-FS, filestore clones, memory-delta) has
+// completed and closed cleanly.
+type PostCoreSaveError struct {
+	SidecarWritten bool
+	Err            error
+}
+
+// Error implements error.Error.
+func (e *PostCoreSaveError) Error() string {
+	return e.Err.Error()
+}
+
+// Unwrap returns the underlying auxiliary-metadata error.
+func (e *PostCoreSaveError) Unwrap() error {
+	return e.Err
+}
+
+// IsValidFilestoreArtifactName accepts only generator-produced names
+// "filestore-0", "filestore-1", ... rejecting reserved manifest names,
+// traversal segments, leading zeros, and arbitrary filenames.
+func IsValidFilestoreArtifactName(name string) bool {
+	if !strings.HasPrefix(name, "filestore-") {
+		return false
+	}
+	suffix := strings.TrimPrefix(name, "filestore-")
+	if suffix == "" {
+		return false
+	}
+	if len(suffix) > 1 && suffix[0] == '0' {
+		return false
+	}
+	for i := 0; i < len(suffix); i++ {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+const (
+	// ResumePublishReceiptVersion is the schema version for stopping-capture
+	// completion receipts written by Sentry after closing all required writers.
+	// Version 2 binds the sidecar via sidecar_sha256, sidecar_dev, and
+	// sidecar_ino.
+	ResumePublishReceiptVersion = 2
+
+	// ImageResumePublishReceiptName is the temporary completion receipt stored
+	// in the checkpoint image directory until manifest publication finishes.
+	ImageResumePublishReceiptName = "checkpoint.resume-publish.tmp"
+
+	// SnapshotResumePublishReceiptName is the temporary completion receipt
+	// stored in the filestore snapshot directory until publication finishes.
+	SnapshotResumePublishReceiptName = "filestores.resume-publish.tmp"
+)
+
+// ResumePublishReceipt binds a stopping checkpoint's image directory and
+// filestore snapshot directory to the same completed Sentry save attempt.
+// Sentry writes, fsyncs, and closes identical copies to both directories after
+// closing every required checkpoint writer and immediately before writing and
+// syncing filestores.json.tmp, so any receipt write, sync, or close failure
+// leaves filestores.json.tmp empty on disk.
+type ResumePublishReceipt struct {
+	Version                    int              `json:"version"`
+	CaptureID                  string           `json:"capture_id"`
+	SandboxID                  string           `json:"sandbox_id"`
+	ContainerID                string           `json:"container_id"`
+	ContainerCreatedAtUnixNano int64            `json:"container_created_at_unix_nano"`
+	SandboxStartTimeUnixNano   int64            `json:"sandbox_start_time_unix_nano"`
+	ExtentMode                 bool             `json:"extent_mode"`
+	ExtentPublisher            string           `json:"extent_publisher,omitempty"`
+	SnapshotID                 string           `json:"snapshot_id,omitempty"`
+	ImageFiles                 map[string]int64 `json:"image_files"`
+	SnapshotFiles              map[string]int64 `json:"snapshot_files"`
+	SidecarBytes               int64            `json:"sidecar_bytes"`
+	SidecarSHA256              string           `json:"sidecar_sha256"`
+	SidecarDev                 uint64           `json:"sidecar_dev"`
+	SidecarIno                 uint64           `json:"sidecar_ino"`
+}
+
+// ResumePublishTarget holds the metadata and host file descriptors Sentry uses
+// to emit matching completion receipts after closing all checkpoint writers.
+type ResumePublishTarget struct {
+	CaptureID                  string
+	SandboxID                  string
+	ContainerID                string
+	ContainerCreatedAtUnixNano int64
+	SandboxStartTimeUnixNano   int64
+	ExtentMode                 bool
+	ExtentPublisher            string
+	SnapshotID                 string
+	ImageReceipt               *os.File
+	SnapshotReceipt            *os.File
+	ImageStatFiles             map[string]*os.File
+	SnapshotStatFiles          map[string]*os.File
+}
+
+// WriteResumePublishReceipt writes a single completion receipt JSON document.
+func WriteResumePublishReceipt(w io.Writer, r *ResumePublishReceipt) error {
+	data, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	if _, err := w.Write(append(data, '\n')); err != nil {
+		return err
+	}
+	return nil
+}
+
+var (
+	syncReceiptFile  = func(f *os.File) error { return f.Sync() }
+	closeReceiptFile = func(f *os.File) error { return f.Close() }
+	syncSidecarFile  = func(f *os.File) error { return f.Sync() }
+)
+
+// SetPostCoreWriteHooksForTest overrides the receipt/sidecar fsync and close
+// hooks for tests and returns a callback that restores the previous hooks.
+// Nil callbacks leave the current hook unchanged.
+func SetPostCoreWriteHooksForTest(
+	syncReceipt func(*os.File) error,
+	closeReceipt func(*os.File) error,
+	syncSidecar func(*os.File) error,
+) func() {
+	origSyncReceipt := syncReceiptFile
+	origCloseReceipt := closeReceiptFile
+	origSyncSidecar := syncSidecarFile
+	if syncReceipt != nil {
+		syncReceiptFile = syncReceipt
+	}
+	if closeReceipt != nil {
+		closeReceiptFile = closeReceipt
+	}
+	if syncSidecar != nil {
+		syncSidecarFile = syncSidecar
+	}
+	return func() {
+		syncReceiptFile = origSyncReceipt
+		closeReceiptFile = origCloseReceipt
+		syncSidecarFile = origSyncSidecar
+	}
+}
+
+func isLowerHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// WriteResumePublishReceipts stats the finalized checkpoint image and filestore
+// snapshot files, records the exact in-memory sidecarBytes length, SHA-256,
+// and (sidecarDev, sidecarIno) identity, and writes, fsyncs, and closes
+// byte-identical completion receipts in both directories. Callers must invoke
+// this BEFORE writing filestores.json.tmp so any write, sync, or close failure
+// leaves filestores.json.tmp empty on disk.
+func WriteResumePublishReceipts(target *ResumePublishTarget, sidecarBytes int64, sidecarSHA256 string, sidecarDev, sidecarIno uint64) error {
+	if target == nil {
+		return nil
+	}
+	if target.ImageReceipt == nil || target.SnapshotReceipt == nil {
+		return fmt.Errorf("incomplete resume-publish receipt target")
+	}
+	if sidecarBytes <= 0 {
+		return fmt.Errorf("invalid sidecar_bytes %d for completion receipt", sidecarBytes)
+	}
+	if !isLowerHexSHA256(sidecarSHA256) {
+		return fmt.Errorf("invalid sidecar_sha256 %q for completion receipt", sidecarSHA256)
+	}
+	if sidecarIno == 0 {
+		return fmt.Errorf("invalid sidecar_ino %d for completion receipt", sidecarIno)
+	}
+	receipt := ResumePublishReceipt{
+		Version:                    ResumePublishReceiptVersion,
+		CaptureID:                  target.CaptureID,
+		SandboxID:                  target.SandboxID,
+		ContainerID:                target.ContainerID,
+		ContainerCreatedAtUnixNano: target.ContainerCreatedAtUnixNano,
+		SandboxStartTimeUnixNano:   target.SandboxStartTimeUnixNano,
+		ExtentMode:                 target.ExtentMode,
+		ExtentPublisher:            target.ExtentPublisher,
+		SnapshotID:                 target.SnapshotID,
+		ImageFiles:                 make(map[string]int64, len(target.ImageStatFiles)),
+		SnapshotFiles:              make(map[string]int64, len(target.SnapshotStatFiles)),
+		SidecarBytes:               sidecarBytes,
+		SidecarSHA256:              sidecarSHA256,
+		SidecarDev:                 sidecarDev,
+		SidecarIno:                 sidecarIno,
+	}
+	for name, f := range target.ImageStatFiles {
+		fi, err := f.Stat()
+		if err != nil {
+			return fmt.Errorf("stating checkpoint image file %q for completion receipt: %w", name, err)
+		}
+		receipt.ImageFiles[name] = fi.Size()
+	}
+	for name, f := range target.SnapshotStatFiles {
+		fi, err := f.Stat()
+		if err != nil {
+			return fmt.Errorf("stating filestore snapshot file %q for completion receipt: %w", name, err)
+		}
+		receipt.SnapshotFiles[name] = fi.Size()
+	}
+
+	writeOne := func(fp **os.File, label string) error {
+		dst := *fp
+		if err := WriteResumePublishReceipt(dst, &receipt); err != nil {
+			return fmt.Errorf("writing %s completion receipt: %w", label, err)
+		}
+		if err := syncReceiptFile(dst); err != nil {
+			return fmt.Errorf("fsyncing %s completion receipt: %w", label, err)
+		}
+		*fp = nil
+		if err := closeReceiptFile(dst); err != nil {
+			return fmt.Errorf("closing %s completion receipt: %w", label, err)
+		}
+		return nil
+	}
+	if err := writeOne(&target.ImageReceipt, "image"); err != nil {
+		return err
+	}
+	if err := writeOne(&target.SnapshotReceipt, "snapshot"); err != nil {
+		return err
+	}
+	return nil
+}
 
 // FilestoreSnapshot identifies a private MemoryFile (by ResourceID) and the
 // destination host file its backing file is FICLONE'd (reflink-cloned) to
@@ -102,14 +338,116 @@ type FilestoreSidecar struct {
 	Filestores []FilestoreSidecarEntry `json:"filestores"`
 }
 
+// MarshalFilestoreSidecar serializes the filestores.json manifest (with
+// trailing newline) in memory so callers can determine its exact byte length
+// before performing any disk I/O.
+func MarshalFilestoreSidecar(entries []FilestoreSidecarEntry) ([]byte, error) {
+	data, err := json.Marshal(FilestoreSidecar{Filestores: entries})
+	if err != nil {
+		return nil, err
+	}
+	return append(data, '\n'), nil
+}
+
 // WriteFilestoreSidecar writes the filestores.json manifest to w.
 func WriteFilestoreSidecar(w io.Writer, entries []FilestoreSidecarEntry) error {
-	data, err := json.Marshal(FilestoreSidecar{Filestores: entries})
+	data, err := MarshalFilestoreSidecar(entries)
 	if err != nil {
 		return err
 	}
-	if _, err := w.Write(append(data, '\n')); err != nil {
+	if _, err := w.Write(data); err != nil {
 		return err
+	}
+	return nil
+}
+
+// WriteAndSyncFilestoreSidecar writes pre-marshalled filestores.json.tmp bytes
+// to w and fsyncs w when it is an *os.File. On any write or sync failure, it
+// performs a best-effort Truncate(0) + Sync so a failed sidecar write cannot
+// appear complete to --resume-publish if the RPC reply is also lost.
+func WriteAndSyncFilestoreSidecar(w io.Writer, data []byte) error {
+	if _, err := w.Write(data); err != nil {
+		if f, ok := w.(*os.File); ok {
+			_ = f.Truncate(0)
+			_ = syncSidecarFile(f)
+		}
+		return err
+	}
+	if f, ok := w.(*os.File); ok {
+		if err := syncSidecarFile(f); err != nil {
+			_ = f.Truncate(0)
+			_ = syncSidecarFile(f)
+			return err
+		}
+	}
+	return nil
+}
+
+// WritePostCoreFilestoreMetadata writes post-core filestore publication
+// metadata in strict commit order after all core checkpoint writers have
+// completed:
+//  1. Marshal filestores.json.tmp in memory to determine exact SidecarBytes.
+//  2. If resumePublish != nil, write, fsync, and close both completion receipts
+//     FIRST (before touching sidecar). Any receipt Write, Sync, or Close
+//     failure leaves sidecar at 0 bytes on disk so --resume-publish
+//     deterministically refuses publication even if the structured error reply
+//     is also dropped via EOF.
+//  3. Write the sidecar LAST. Only captures with completion receipts need a
+//     durable sidecar here so --resume-publish can recover a lost RPC reply.
+//
+// Any error is returned wrapped in *PostCoreSaveError{SidecarWritten: false}.
+func WritePostCoreFilestoreMetadata(sidecar io.Writer, entries []FilestoreSidecarEntry, resumePublish *ResumePublishTarget) error {
+	sidecarBytes, err := MarshalFilestoreSidecar(entries)
+	if err != nil {
+		return &PostCoreSaveError{
+			SidecarWritten: false,
+			Err:            fmt.Errorf("failed to marshal filestores.json sidecar: %w", err),
+		}
+	}
+	if resumePublish != nil {
+		sidecarFile, ok := sidecar.(*os.File)
+		if !ok {
+			return &PostCoreSaveError{
+				SidecarWritten: false,
+				Err:            fmt.Errorf("filestores.json sidecar writer must be an *os.File when writing completion receipts"),
+			}
+		}
+		fi, statErr := sidecarFile.Stat()
+		if statErr != nil {
+			return &PostCoreSaveError{
+				SidecarWritten: false,
+				Err:            fmt.Errorf("stating filestores.json sidecar for completion receipt: %w", statErr),
+			}
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok || st.Ino == 0 {
+			return &PostCoreSaveError{
+				SidecarWritten: false,
+				Err:            fmt.Errorf("missing syscall.Stat_t identity for filestores.json sidecar"),
+			}
+		}
+		sidecarSum := sha256.Sum256(sidecarBytes)
+		if err := WriteResumePublishReceipts(resumePublish, int64(len(sidecarBytes)), hex.EncodeToString(sidecarSum[:]), st.Dev, st.Ino); err != nil {
+			return &PostCoreSaveError{
+				SidecarWritten: false,
+				Err:            fmt.Errorf("failed to write resume-publish completion receipts: %w", err),
+			}
+		}
+		err = WriteAndSyncFilestoreSidecar(sidecar, sidecarBytes)
+	} else {
+		// The host always syncs the sidecar before publishing it. Without
+		// receipts (including --leave-running), keep that wait out of SaveTo.
+		var n int
+		n, err = sidecar.Write(sidecarBytes)
+		if err == nil && n != len(sidecarBytes) {
+			err = io.ErrShortWrite
+		}
+	}
+	if err != nil {
+		return &PostCoreSaveError{
+			SidecarWritten: false,
+			Err:            fmt.Errorf("failed to write filestores.json sidecar: %w", err),
+		}
 	}
 	return nil
 }

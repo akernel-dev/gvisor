@@ -48,6 +48,7 @@ type SaveOpts struct {
 	MemoryDelta                    io.WriteCloser
 	MemoryGeneration, MemoryParent string
 	SkipColdPages                  bool
+	DeferMemoryDeltaCommit         bool
 	// Destination is the save target.
 	Destination io.Writer
 
@@ -88,8 +89,13 @@ type SaveOpts struct {
 
 	// FilestoreSidecar, if non-nil, receives a JSON manifest describing the
 	// FilestoreSnapshots artifacts (names, resource IDs, sizes, sampled
-	// fingerprints) written during the freeze window.
+	// fingerprints) written after all required checkpoint writers close.
 	FilestoreSidecar io.Writer
+
+	// ResumePublish, if non-nil, requests Sentry-authored completion receipts
+	// in both directories after all required writers close and FilestoreSidecar
+	// is written.
+	ResumePublish *checkpoint.ResumePublishTarget
 
 	// Only descriptors explicitly transferred by the control RPC are owned.
 	filestoreFiles []*os.File
@@ -130,6 +136,17 @@ func (opts *SaveOpts) Close() error {
 	opts.filestoreFiles = nil
 	opts.FilestoreSnapshots = nil
 	opts.FilestoreSidecar = nil
+	if opts.ResumePublish != nil {
+		if opts.ResumePublish.ImageReceipt != nil {
+			err = errors.Join(err, opts.ResumePublish.ImageReceipt.Close())
+			opts.ResumePublish.ImageReceipt = nil
+		}
+		if opts.ResumePublish.SnapshotReceipt != nil {
+			err = errors.Join(err, opts.ResumePublish.SnapshotReceipt.Close())
+			opts.ResumePublish.SnapshotReceipt = nil
+		}
+		opts.ResumePublish = nil
+	}
 	if opts.MemoryDelta != nil {
 		err = errors.Join(err, opts.MemoryDelta.Close())
 		opts.MemoryDelta = nil
@@ -215,10 +232,12 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		// Save the kernel.
 		err = k.SaveTo(ctx, wc, opts.PagesMetadata, opts.PagesFile, &kernel.SaveOpts{
 			MemoryDelta: opts.MemoryDelta, MemoryGeneration: opts.MemoryGeneration, MemoryParent: opts.MemoryParent, SkipColdPages: opts.SkipColdPages,
+			DeferMemoryDeltaCommit:         opts.DeferMemoryDeltaCommit,
 			AppMFExcludeCommittedZeroPages: opts.AppMFExcludeCommittedZeroPages,
 			PrivateMFExternalContent:       opts.PrivateMFExternalContent,
 			FilestoreSnapshots:             opts.FilestoreSnapshots,
 			FilestoreSidecar:               opts.FilestoreSidecar,
+			ResumePublish:                  opts.ResumePublish,
 			Resume:                         opts.Resume,
 		}, opts.FSSaveOpts) // transfers ownership of wc, opts.PagesMetadata, opts.PagesFile, opts.FSSaveOpts
 		opts.MemoryDelta = nil

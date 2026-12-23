@@ -15,6 +15,7 @@
 package pgalloc
 
 import (
+	"fmt"
 	"sort"
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -54,17 +55,27 @@ type MemoryDelta struct {
 	zeroLayout   []dirtyPageRun
 }
 
-type DirtyTracker struct {
-	armed atomicbitops.Bool
-	// Epoch metadata is only accessed while the guest is quiesced or before
-	// restore starts the tasks. It is never serialized into the statefile.
+type pendingMemoryDelta struct {
 	generation string
 	layout     []dirtyPageRun
 	zeroLayout []dirtyPageRun
-	enabled    atomicbitops.Bool
-	mu         sync.Mutex
 	pages      map[uint64]struct{}
-	retained   map[uint64]struct{}
+}
+
+type DirtyTracker struct {
+	armed atomicbitops.Bool
+	// Epoch metadata is only accessed while the guest is quiesced, before
+	// restore starts the tasks, or under mu during deferred checkpoint
+	// commit/discard. It is never serialized into the statefile.
+	generation              string
+	lastCommittedGeneration string
+	layout                  []dirtyPageRun
+	zeroLayout              []dirtyPageRun
+	enabled                 atomicbitops.Bool
+	mu                      sync.Mutex
+	pages                   map[uint64]struct{}
+	retained                map[uint64]struct{}
+	pending                 *pendingMemoryDelta
 }
 
 // Enable turns on software dirty-page tracking for this MemoryFile.
@@ -96,6 +107,9 @@ func (d *DirtyTracker) MarkDirty(fr memmap.FileRange) {
 	}
 	for off := start; off < end; off += hostarch.PageSize {
 		d.pages[off] = struct{}{}
+		if d.pending != nil {
+			d.pending.pages[off] = struct{}{}
+		}
 	}
 	d.mu.Unlock()
 }
@@ -108,9 +122,15 @@ func (d *DirtyTracker) Reallocated(fr memmap.FileRange) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.pages == nil {
+		d.pages = make(map[uint64]struct{})
+	}
 	for off := fr.Start; off < fr.End; off += hostarch.PageSize {
 		delete(d.retained, off)
 		d.pages[off] = struct{}{}
+		if d.pending != nil {
+			d.pending.pages[off] = struct{}{}
+		}
 	}
 }
 
@@ -126,9 +146,18 @@ func (f *MemoryFile) MarkUntrackedWritable(fr memmap.FileRange) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.pages == nil {
+		d.pages = make(map[uint64]struct{})
+	}
+	if d.retained == nil {
+		d.retained = make(map[uint64]struct{})
+	}
 	for off := hostarch.PageRoundDown(fr.Start); off < fr.End; off += hostarch.PageSize {
 		d.pages[off] = struct{}{}
 		d.retained[off] = struct{}{}
+		if d.pending != nil {
+			d.pending.pages[off] = struct{}{}
+		}
 	}
 }
 
@@ -185,40 +214,135 @@ func (f *MemoryFile) MarkDirty(fr memmap.FileRange) {
 // SetRestoreGeneration binds the restore stream to its immutable generation.
 // Call before starting the async loader.
 func (f *MemoryFile) SetRestoreGeneration(id string) {
-	f.dirty.generation = id
-	f.dirty.armed.Store(id != "")
+	d := &f.dirty
+	d.mu.Lock()
+	d.generation = id
+	d.lastCommittedGeneration = ""
+	d.pending = nil
+	d.armed.Store(id != "")
+	d.mu.Unlock()
 }
 
-// CommitMemoryDelta starts the next tracking interval. The caller has waited
-// for all local snapshot writes and revoked writable guest mappings.
+// CommitMemoryDelta starts the next tracking interval immediately. The caller
+// has waited for all local snapshot writes and revoked writable guest mappings.
 func (f *MemoryFile) CommitMemoryDelta(delta *MemoryDelta) {
-	f.dirty.armed.Store(true)
-	f.dirty.generation = delta.Generation
-	f.dirty.layout = delta.layout
-	f.dirty.zeroLayout = delta.zeroLayout
-	f.dirty.mu.Lock()
-	clear(f.dirty.pages)
-	for off := range f.dirty.retained {
-		f.dirty.pages[off] = struct{}{}
+	d := &f.dirty
+	d.mu.Lock()
+	d.armed.Store(true)
+	d.generation = delta.Generation
+	d.lastCommittedGeneration = ""
+	d.layout = delta.layout
+	d.zeroLayout = delta.zeroLayout
+	d.pending = nil
+	if d.pages == nil {
+		d.pages = make(map[uint64]struct{})
 	}
-	f.dirty.mu.Unlock()
+	clear(d.pages)
+	for off := range d.retained {
+		d.pages[off] = struct{}{}
+	}
+	d.mu.Unlock()
+}
+
+// StageMemoryDelta records a candidate next tracking interval while preserving
+// the committed parent generation until host-side publication finishes. Writes
+// arriving before CommitPendingMemoryDelta or DiscardPendingMemoryDelta are
+// dual-tracked in both the committed parent and staged successor dirty sets.
+func (f *MemoryFile) StageMemoryDelta(delta *MemoryDelta) {
+	d := &f.dirty
+	d.mu.Lock()
+	pendingPages := make(map[uint64]struct{}, len(d.retained))
+	for off := range d.retained {
+		pendingPages[off] = struct{}{}
+	}
+	d.pending = &pendingMemoryDelta{
+		generation: delta.Generation,
+		layout:     delta.layout,
+		zeroLayout: delta.zeroLayout,
+		pages:      pendingPages,
+	}
+	d.lastCommittedGeneration = ""
+	d.armed.Store(true)
+	d.mu.Unlock()
+}
+
+// CommitPendingMemoryDelta promotes the staged tracking interval matching
+// generation after host-side manifest publication becomes durable. Exact
+// replays of the generation just promoted by CommitPendingMemoryDelta are
+// idempotent until another generation is staged or committed; empty or
+// mismatched generations return an error without mutating staged state.
+func (f *MemoryFile) CommitPendingMemoryDelta(generation string) error {
+	if generation == "" {
+		return fmt.Errorf("memory generation must be non-empty")
+	}
+	d := &f.dirty
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.pending != nil {
+		if d.pending.generation != generation {
+			return fmt.Errorf("cannot commit memory generation %q: pending generation is %q", generation, d.pending.generation)
+		}
+		d.generation = d.pending.generation
+		d.layout = d.pending.layout
+		d.zeroLayout = d.pending.zeroLayout
+		d.pages = d.pending.pages
+		for off := range d.retained {
+			d.pages[off] = struct{}{}
+		}
+		d.pending = nil
+		d.lastCommittedGeneration = generation
+		d.armed.Store(true)
+		return nil
+	}
+	if d.lastCommittedGeneration == generation && d.generation == generation {
+		return nil
+	}
+	return fmt.Errorf("cannot commit memory generation %q: no matching pending generation", generation)
+}
+
+// DiscardPendingMemoryDelta drops the staged tracking interval matching
+// generation after a pre-publication failure, keeping the committed parent
+// generation and all writes accumulated since it intact. Empty or mismatched
+// generations return an error without mutating staged state.
+func (f *MemoryFile) DiscardPendingMemoryDelta(generation string) error {
+	if generation == "" {
+		return fmt.Errorf("memory generation must be non-empty")
+	}
+	d := &f.dirty
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.pending == nil || d.pending.generation != generation {
+		return fmt.Errorf("cannot discard memory generation %q: no matching pending generation", generation)
+	}
+	d.pending = nil
+	d.armed.Store(d.generation != "")
+	return nil
 }
 
 // inheritedRuns excludes every page touched (or potentially touched) since
-// the parent, even if it has since been decommitted and reused.
+// the parent, even if it has since been decommitted and reused. Any unfinalized
+// staged delta from an interrupted publication attempt is dropped so the
+// tracker remains anchored to the last committed generation.
 func (d *DirtyTracker) inheritedRuns(delta *MemoryDelta) ([]dirtyPageRun, []dirtyPageRun) {
+	d.mu.Lock()
+	if d.pending != nil {
+		d.pending = nil
+		d.armed.Store(d.generation != "")
+	}
 	if delta.Parent == "" || delta.Parent != d.generation {
+		d.mu.Unlock()
 		delta.Parent = ""
 		return nil, nil
 	}
-	d.mu.Lock()
+	layout := d.layout
+	zeroLayout := d.zeroLayout
 	offsets := make([]uint64, 0, len(d.pages))
 	for off := range d.pages {
 		offsets = append(offsets, off)
 	}
 	d.mu.Unlock()
 	sort.Slice(offsets, func(i, j int) bool { return offsets[i] < offsets[j] })
-	return excludeDirty(d.layout, offsets), excludeDirty(d.zeroLayout, offsets)
+	return excludeDirty(layout, offsets), excludeDirty(zeroLayout, offsets)
 }
 
 func excludeDirty(layout []dirtyPageRun, offsets []uint64) []dirtyPageRun {

@@ -42,6 +42,22 @@ const maxFiles = 128
 // ErrTooManyFiles is returned when too many file descriptors are mapped.
 var ErrTooManyFiles = errors.New("too many files")
 
+// NotSentError wraps a local client-side error returned by Client.Call before
+// any byte of the request was written to the underlying socket.
+type NotSentError struct {
+	Err error
+}
+
+// Error implements error.Error.
+func (e NotSentError) Error() string {
+	return e.Err.Error()
+}
+
+// Unwrap returns the underlying pre-send error.
+func (e NotSentError) Unwrap() error {
+	return e.Err
+}
+
 // ErrUnknownMethod is returned when a method is not known.
 var ErrUnknownMethod = errors.New("unknown method")
 
@@ -588,6 +604,11 @@ func marshal(s *unet.Socket, v any, fs []*os.File) error {
 		log.Warningf("urpc: error marshalling %s: %s", fmt.Sprintf("%v", v), err.Error())
 		return err
 	}
+	_, err = writeMarshalled(s, data, fs)
+	return err
+}
+
+func writeMarshalled(s *unet.Socket, data []byte, fs []*os.File) (int, error) {
 
 	// Write to the socket.
 	w := s.Writer(true)
@@ -600,7 +621,8 @@ func marshal(s *unet.Socket, v any, fs []*os.File) error {
 	}
 
 	// Send.
-	for n := 0; n < len(data); {
+	n := 0
+	for n < len(data) {
 		cur, err := w.WriteVec([][]byte{data[n:]})
 		if n == 0 && cur < len(data) {
 			// Don't send FDs anymore. This call is only made on
@@ -610,8 +632,8 @@ func marshal(s *unet.Socket, v any, fs []*os.File) error {
 		}
 		n += cur
 		if err != nil {
-			log.Warningf("urpc: error writing %v: %s", data[n:], err.Error())
-			return err
+			log.Warningf("urpc: error writing %d remaining bytes (after %d written): %s", len(data)-n, n, err.Error())
+			return n, err
 		}
 	}
 
@@ -625,7 +647,7 @@ func marshal(s *unet.Socket, v any, fs []*os.File) error {
 	runtime.KeepAlive(fs)
 
 	log.Debugf("urpc: successfully marshalled %d bytes.", len(data))
-	return nil
+	return n, nil
 }
 
 // unmarshal receives an FD (optional) and unmarshals the given struct.
@@ -681,7 +703,7 @@ func (c *Client) Call(method string, arg any, result any) error {
 	// If arg is a FilePayload, not a *FilePayload, files won't actually be
 	// sent, so error out.
 	if _, ok := arg.(FilePayload); ok {
-		return fmt.Errorf("argument is a FilePayload, but should be a *FilePayload")
+		return NotSentError{Err: fmt.Errorf("argument is a FilePayload, but should be a *FilePayload")}
 	}
 
 	// Are there files to send?
@@ -693,8 +715,21 @@ func (c *Client) Call(method string, arg any, result any) error {
 		}
 	}
 
-	// Marshal the data.
-	if err := marshal(c.Socket, &clientCall{Method: method, Arg: arg}, fs); err != nil {
+	// Marshal to a buffer before writing anything to the socket so local
+	// encoding failures are clearly distinguishable from post-send errors.
+	data, err := json.Marshal(&clientCall{Method: method, Arg: arg})
+	if err != nil {
+		log.Warningf("urpc: error marshalling %s: %s", fmt.Sprintf("%v", arg), err.Error())
+		return NotSentError{Err: err}
+	}
+
+	// Write the pre-marshalled request to the socket. If zero bytes were
+	// written before failing, wrap in NotSentError so callers know the peer
+	// never received any part of the request.
+	if written, err := writeMarshalled(c.Socket, data, fs); err != nil {
+		if written == 0 {
+			return NotSentError{Err: err}
+		}
 		return err
 	}
 

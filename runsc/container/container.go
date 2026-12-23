@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -978,16 +979,225 @@ func (c *Container) Checkpoint(conf *config.Config, imagePath string, opts sandb
 	if err := c.requireStatus("checkpoint", Created, Running, Paused); err != nil {
 		return err
 	}
-	if opts.FilestoreSnapshotDir != "" {
-		targets, destFiles, sidecar, err := c.prepareFilestoreSnapshot(opts.FilestoreSnapshotDir)
+	cleanImgPath, err := sandbox.ValidateConsistentDirPath(imagePath)
+	if err != nil {
+		return fmt.Errorf("checking image directory %q: %w", imagePath, err)
+	}
+	imagePath = cleanImgPath
+
+	// Serialize with concurrent ResumeCheckpointPublish and container state
+	// mutations on the same container instance via Saver.lock. For
+	// subcontainers, lock and verify the root sandbox state file first (strict
+	// lock order: root -> subcontainer) so a stale subcontainer handle cannot
+	// stop a newly created same-ID root sandbox.
+	target := c
+	if c.Saver.RootDir != "" {
+		if c.Sandbox != nil && c.Saver.ID.SandboxID != "" && c.Saver.ID.ContainerID != c.Saver.ID.SandboxID {
+			rootSaver := StateFile{
+				RootDir: c.Saver.RootDir,
+				ID:      FullID{SandboxID: c.Sandbox.ID, ContainerID: c.Sandbox.ID},
+			}
+			freshRoot, unlockRoot, err := lockAndReloadStateFile(&rootSaver)
+			if err != nil {
+				return fmt.Errorf("reloading root sandbox %q state for container %q: %w", c.Sandbox.ID, c.ID, err)
+			}
+			defer func() {
+				unlockRoot()
+				_ = rootSaver.close()
+			}()
+			if freshRoot.Sandbox == nil {
+				return fmt.Errorf("root sandbox %q for container %q has no active sandbox instance", c.Sandbox.ID, c.ID)
+			}
+			if err := verifySameSandboxInstance(c.ID, c.Sandbox, freshRoot.Sandbox); err != nil {
+				return err
+			}
+		}
+
+		fresh, unlock, err := lockAndReloadStateFile(&c.Saver)
 		if err != nil {
+			return fmt.Errorf("reloading container %q state: %w", c.ID, err)
+		}
+		defer unlock()
+		if err := verifySameContainerInstance(c, fresh); err != nil {
 			return err
 		}
-		opts.FilestoreSnapshotTargets = targets
-		opts.FilestoreSnapshotFiles = destFiles
-		opts.FilestoreSidecarFile = sidecar
+		if err := fresh.checkpointRestoreSupported("checkpoint"); err != nil {
+			return err
+		}
+		if err := fresh.requireStatus("checkpoint", Created, Running, Paused); err != nil {
+			return err
+		}
+		target = fresh
 	}
-	return c.Sandbox.Checkpoint(conf, c.ID, imagePath, opts)
+
+	removeCreatedSnapDir := func(err error) error { return err }
+	if opts.FilestoreSnapshotDir != "" {
+		if err := sandbox.CheckLocalCapture(imagePath, opts.SplitFSCheckpointPaths); err != nil {
+			return err
+		}
+		cleanSnapDir, err := sandbox.ValidateConsistentDirPath(opts.FilestoreSnapshotDir)
+		if err != nil {
+			return fmt.Errorf("checking filestore snapshot directory %q: %w", opts.FilestoreSnapshotDir, err)
+		}
+		opts.FilestoreSnapshotDir = cleanSnapDir
+		if !filepath.IsAbs(opts.FilestoreSnapshotDir) {
+			return fmt.Errorf("--filestore-snapshot-dir %q must be an absolute path", opts.FilestoreSnapshotDir)
+		}
+		if err := os.MkdirAll(filepath.Dir(opts.FilestoreSnapshotDir), 0700); err != nil {
+			return fmt.Errorf("failed to create filestore snapshot parent directory %q: %w", opts.FilestoreSnapshotDir, err)
+		}
+		mkErr := os.Mkdir(opts.FilestoreSnapshotDir, 0700)
+		if mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+			return fmt.Errorf("failed to create filestore snapshot directory %q: %w", opts.FilestoreSnapshotDir, mkErr)
+		}
+		if mkErr == nil {
+			removeCreatedSnapDir = func(err error) error {
+				// A stopping capture or a visible publication may retain files.
+				if rmErr := os.Remove(opts.FilestoreSnapshotDir); rmErr != nil && !errors.Is(rmErr, unix.ENOTEMPTY) && !errors.Is(rmErr, os.ErrNotExist) {
+					return errors.Join(err, rmErr)
+				}
+				return err
+			}
+		}
+
+		requireNoFollow := !opts.Resume && len(opts.SplitFSCheckpointPaths) == 0
+		imgDirFile, snapDirFile, err := sandbox.OpenPinnedCheckpointDirs(imagePath, opts.FilestoreSnapshotDir, opts.ExtentSnapshot, requireNoFollow)
+		if err != nil {
+			return removeCreatedSnapDir(err)
+		}
+		defer func() {
+			_ = imgDirFile.Close()
+			_ = snapDirFile.Close()
+		}()
+
+		targets, err := target.filestoreSnapshotTargets()
+		if err != nil {
+			return removeCreatedSnapDir(err)
+		}
+		opts.PinnedImageDir = imgDirFile
+		opts.PinnedSnapshotDir = snapDirFile
+		if err := opts.PrepareFilestoreSnapshot(targets); err != nil {
+			return removeCreatedSnapDir(err)
+		}
+	}
+	opts.ContainerCreatedAt = target.CreatedAt
+	err = target.Sandbox.Checkpoint(conf, target.ID, imagePath, opts)
+	if err != nil {
+		err = removeCreatedSnapDir(err)
+	}
+	if c.Sandbox != nil && target.Sandbox != nil {
+		c.Sandbox.Checkpointed = target.Sandbox.Checkpointed
+	}
+	return err
+}
+
+func lockAndReloadStateFile(s *StateFile) (*Container, func(), error) {
+	if _, err := s.Stat(); err != nil {
+		return nil, nil, err
+	}
+	if err := s.lock(); err != nil {
+		return nil, nil, err
+	}
+	fresh := &Container{}
+	if err := s.loadLocked(fresh); err != nil {
+		s.UnlockOrDie()
+		return nil, nil, err
+	}
+	if fresh.Sandbox != nil {
+		fresh.Sandbox.SetRootDir(s.RootDir)
+	}
+	return fresh, s.UnlockOrDie, nil
+}
+
+func verifySameSandboxInstance(cid string, cached, fresh *sandbox.Sandbox) error {
+	if fresh.ID != cached.ID ||
+		!fresh.StartTime.Equal(cached.StartTime) ||
+		fresh.Pid.Load() != cached.Pid.Load() ||
+		fresh.PidIdentity != cached.PidIdentity ||
+		fresh.ControlSocketPath != cached.ControlSocketPath {
+		return fmt.Errorf("container %q sandbox instance changed while acquiring state lock", cid)
+	}
+	return nil
+}
+
+// verifySameContainerInstance ensures the freshly reloaded state file still
+// represents the exact container instance that was loaded before acquiring
+// Saver.lock, preventing a deleted or replaced container from being resurrected
+// or overwritten.
+func verifySameContainerInstance(cached, fresh *Container) error {
+	if fresh.ID != cached.ID || fresh.Saver.RootDir != cached.Saver.RootDir || fresh.Saver.ID != cached.Saver.ID {
+		return fmt.Errorf("container %q identity changed while acquiring state lock", cached.ID)
+	}
+	if !fresh.CreatedAt.Equal(cached.CreatedAt) {
+		return fmt.Errorf("container %q was replaced with a newer instance (createdAt changed)", cached.ID)
+	}
+	if (fresh.Sandbox == nil) != (cached.Sandbox == nil) {
+		return fmt.Errorf("container %q sandbox association changed while acquiring state lock", cached.ID)
+	}
+	if fresh.Sandbox != nil {
+		if err := verifySameSandboxInstance(cached.ID, cached.Sandbox, fresh.Sandbox); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ResumeCheckpointPublish completes host-side filestore manifest publication
+// for an already-stopped checkpoint capture without contacting the sandbox.
+func (c *Container) ResumeCheckpointPublish(imagePath string, opts sandbox.CheckpointOpts) error {
+	c.requireAllowWrite()
+	log.Debugf("ResumeCheckpointPublish container, cid: %s", c.ID)
+	// Reload an independent fresh Container under Saver.lock so we never
+	// resurrect a deleted state file or overwrite a recreated container with
+	// stale data cached during FetchSpec.
+	fresh, unlock, err := lockAndReloadStateFile(&c.Saver)
+	if err != nil {
+		return fmt.Errorf("reloading container %q state: %w", c.ID, err)
+	}
+	defer unlock()
+	fresh.allowWrite = true
+	if err := verifySameContainerInstance(c, fresh); err != nil {
+		return err
+	}
+
+	if fresh.Sandbox != nil {
+		running, err := fresh.Sandbox.IsRunning()
+		if err != nil {
+			return fmt.Errorf("checking if sandbox %q is running: %w", fresh.Sandbox.ID, err)
+		}
+		if running {
+			return fmt.Errorf("cannot resume checkpoint publication while container %q (sandbox %q) is still running", fresh.ID, fresh.Sandbox.ID)
+		}
+	} else if fresh.Status != Stopped {
+		return fmt.Errorf("cannot resume checkpoint publication for container %q in state %v", fresh.ID, fresh.Status)
+	}
+
+	opts.ExpectedContainerID = fresh.ID
+	opts.ExpectedContainerCreatedAt = fresh.CreatedAt
+	if fresh.Sandbox != nil {
+		opts.ExpectedSandboxID = fresh.Sandbox.ID
+		opts.ExpectedSandboxStartTime = fresh.Sandbox.StartTime
+	} else {
+		opts.ExpectedSandboxID = fresh.Saver.ID.SandboxID
+	}
+
+	published, err := sandbox.ResumeCheckpointPublish(imagePath, opts)
+	if published {
+		if fresh.Status != Stopped {
+			fresh.changeStatus(Stopped)
+		}
+		if fresh.Sandbox != nil {
+			fresh.Sandbox.Checkpointed = true
+		}
+		if saveErr := c.Saver.SaveLocked(fresh); saveErr != nil {
+			err = errors.Join(err, saveErr)
+		}
+		c.Status = fresh.Status
+		if c.Sandbox != nil && fresh.Sandbox != nil {
+			c.Sandbox.Checkpointed = fresh.Sandbox.Checkpointed
+		}
+	}
+	return err
 }
 
 // FSSave sends the filesystem checkpointing call to the container.

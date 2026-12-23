@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"os"
 	"path"
-	"strconv"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/log"
@@ -208,36 +207,8 @@ func (a *filestoreAdopter) adopt(c *Container, dest string) (*os.File, error) {
 	return clone, nil
 }
 
-// prepareFilestoreSnapshot creates the snapshot artifact files for
-// `runsc checkpoint --filestore-snapshot-dir` and records the
-// (resource ID -> destination FD) targets that the sentry will FICLONE into
-// inside the checkpoint's freeze window. The sidecar temp file is appended
-// last; it is renamed to filestores.json by the caller on success.
-func (c *Container) prepareFilestoreSnapshot(snapDir string) (targets []checkpoint.ResourceID, destFiles []*os.File, sidecar *os.File, err error) {
-	if !path.IsAbs(snapDir) {
-		return nil, nil, nil, fmt.Errorf("--filestore-snapshot-dir %q must be an absolute path", snapDir)
-	}
-	_, statErr := os.Stat(snapDir)
-	createdDir := os.IsNotExist(statErr)
-	if err := os.MkdirAll(snapDir, 0700); err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to create filestore snapshot directory %q: %w", snapDir, err)
-	}
-	cleanup := func(cause error) ([]checkpoint.ResourceID, []*os.File, *os.File, error) {
-		for _, f := range destFiles {
-			f.Close()
-			os.Remove(f.Name())
-		}
-		if sidecar != nil {
-			sidecar.Close()
-			os.Remove(sidecar.Name())
-		}
-		if createdDir {
-			// Don't leave behind an empty directory we created if the
-			// checkpoint is rejected (e.g. self-overlay mounts).
-			os.Remove(snapDir)
-		}
-		return nil, nil, nil, cause
-	}
+// filestoreSnapshotTargets returns the private backing files in FD order.
+func (c *Container) filestoreSnapshotTargets() ([]checkpoint.ResourceID, error) {
 	// Enumerate filestore mounts in the same order as createGoferFilestores
 	// (root first, then spec mount order). Self-overlay filestores are a
 	// named file inside the mount source, not an anonymous artifact; they
@@ -248,7 +219,7 @@ func (c *Container) prepareFilestoreSnapshot(snapDir string) (targets []checkpoi
 	if rootfsConf := c.GoferMountConfs[0]; !rootfsConf.IsFilestorePresent() {
 		dests = nil
 	} else if rootfsConf.IsSelfBacked() {
-		return cleanup(fmt.Errorf("--filestore-snapshot-dir supports anonymous filestores only (overlay2 'dir=' medium); the root mount uses the self overlay medium and its named filestore cannot be snapshotted for adoption"))
+		return nil, fmt.Errorf("--filestore-snapshot-dir supports anonymous filestores only (overlay2 'dir=' medium); the root mount uses the self overlay medium and its named filestore cannot be snapshotted for adoption")
 	}
 	mountIdx := 1 // first one is the root
 	for _, m := range c.Spec.Mounts {
@@ -257,24 +228,15 @@ func (c *Container) prepareFilestoreSnapshot(snapDir string) (targets []checkpoi
 		}
 		if c.GoferMountConfs[mountIdx].IsFilestorePresent() {
 			if c.GoferMountConfs[mountIdx].IsSelfBacked() {
-				return cleanup(fmt.Errorf("--filestore-snapshot-dir supports anonymous filestores only (overlay2 'dir=' medium); mount %q uses the self overlay medium and its named filestore cannot be snapshotted for adoption", m.Destination))
+				return nil, fmt.Errorf("--filestore-snapshot-dir supports anonymous filestores only (overlay2 'dir=' medium); mount %q uses the self overlay medium and its named filestore cannot be snapshotted for adoption", m.Destination)
 			}
 			dests = append(dests, m.Destination)
 		}
 		mountIdx++
 	}
-	for i, dest := range dests {
-		name := path.Join(snapDir, "filestore-"+strconv.Itoa(i))
-		f, err := os.OpenFile(name, os.O_RDWR|unix.O_CREAT|os.O_EXCL|unix.O_CLOEXEC, 0600)
-		if err != nil {
-			return cleanup(fmt.Errorf("failed to create filestore snapshot artifact %q (use a fresh --filestore-snapshot-dir for each checkpoint): %w", name, err))
-		}
-		destFiles = append(destFiles, f)
+	targets := make([]checkpoint.ResourceID, 0, len(dests))
+	for _, dest := range dests {
 		targets = append(targets, c.filestoreResourceID(dest))
 	}
-	sc, err := os.OpenFile(path.Join(snapDir, filestoresSidecarName+".tmp"), os.O_WRONLY|unix.O_CREAT|os.O_EXCL|unix.O_CLOEXEC, 0600)
-	if err != nil {
-		return cleanup(fmt.Errorf("failed to create filestore sidecar temp file in %q: %w", snapDir, err))
-	}
-	return targets, destFiles, sc, nil
+	return targets, nil
 }

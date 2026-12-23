@@ -98,7 +98,22 @@ def verify_images(image, expected, destination=None):
     return total
 
 
+TRACKED_MEMORY_MARKER = "memory-delta.json"
+
+
+def reject_tracked_memory(image, receipt=None):
+    """Reject tracked memory captures before staging output."""
+    if os.path.lexists(image / TRACKED_MEMORY_MARKER) or (
+        receipt is not None and TRACKED_MEMORY_MARKER in receipt.get("images", {})
+    ):
+        raise ValueError(
+            "tracked memory capture (memory-delta.json) is not supported by publish.py; "
+            "use a publisher that composes inherited pages, such as sandboxd"
+        )
+
+
 def compose(base, delta_file, entry, image, output, mount, *, origin=None, receipt=None):
+    reject_tracked_memory(image, receipt)
     started = time.monotonic()
     delta = entry["delta"]
     size = entry["size_bytes"]

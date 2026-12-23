@@ -32,6 +32,7 @@ import (
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/control"
 	"gvisor.dev/gvisor/pkg/sentry/fscheckpoint"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/erofs"
@@ -58,6 +59,14 @@ import (
 const (
 	// ContMgrCheckpoint checkpoints a container.
 	ContMgrCheckpoint = "containerManager.Checkpoint"
+
+	// ContMgrCommitMemoryDelta commits a staged dirty-tracking generation
+	// after host-side filestore manifest publication succeeds.
+	ContMgrCommitMemoryDelta = "containerManager.CommitMemoryDelta"
+
+	// ContMgrDiscardMemoryDelta discards a staged dirty-tracking generation
+	// after host-side filestore manifest publication fails.
+	ContMgrDiscardMemoryDelta = "containerManager.DiscardMemoryDelta"
 
 	// ContMgrCreateSubcontainer creates a sub-container.
 	ContMgrCreateSubcontainer = "containerManager.CreateSubcontainer"
@@ -294,8 +303,10 @@ type containerManager struct {
 	l *Loader
 
 	// restoreMu serializes root and subcontainer admission through validation,
-	// registration and rollback. It precedes Loader.mu in lock order.
-	restoreMu sync.Mutex
+	// registration and rollback (writer lock), while Event holds RLock to avoid
+	// racing with replaceKernel's old-kernel release. It precedes Loader.saveMu
+	// and Loader.mu in lock order.
+	restoreMu sync.RWMutex
 
 	// restorer is set when the sandbox is being restored. It stores the state
 	// of all containers and performs all actions required by restore.
@@ -533,11 +544,48 @@ func (cm *containerManager) ExecuteAsync(args *control.ExecArgs, pid *int32) err
 	return nil
 }
 
+// handleCheckpointSaveError converts a post-core auxiliary metadata failure on
+// a stopping capture into a structured SaveResult reply (nil uRPC error) so
+// the host preserves the already-completed core checkpoint files instead of
+// treating it as an incomplete RemoteError.
+func handleCheckpointSaveError(resume bool, err error, res *control.SaveResult) error {
+	if err != nil && !resume && res != nil {
+		var postCore *checkpoint.PostCoreSaveError
+		if errors.As(err, &postCore) {
+			res.CoreSaved = true
+			res.SidecarWritten = postCore.SidecarWritten
+			res.PostSaveError = postCore.Error()
+			return nil
+		}
+	}
+	return err
+}
+
 // Checkpoint pauses a sandbox and saves its state.
-func (cm *containerManager) Checkpoint(o *control.SaveOpts, _ *struct{}) error {
+func (cm *containerManager) Checkpoint(o *control.SaveOpts, res *control.SaveResult) error {
 	log.Debugf("containerManager.Checkpoint")
 	o.RunscVersion = version.Version()
-	return cm.l.save(o)
+	return handleCheckpointSaveError(o.Resume, cm.l.save(o), res)
+}
+
+// MemoryDeltaArgs identifies a staged dirty-tracking generation to commit or
+// discard after a leave-running checkpoint with --filestore-snapshot-dir.
+type MemoryDeltaArgs struct {
+	MemoryGeneration string `json:"memory_generation"`
+}
+
+// CommitMemoryDelta promotes the staged dirty-tracking generation once the
+// host has durably published filestores.json.
+func (cm *containerManager) CommitMemoryDelta(args *MemoryDeltaArgs, _ *struct{}) error {
+	log.Debugf("containerManager.CommitMemoryDelta, args: %+v", args)
+	return cm.l.commitMemoryDelta(args)
+}
+
+// DiscardMemoryDelta discards the staged dirty-tracking generation when host
+// publication fails so the sandbox retains its previous committed parent.
+func (cm *containerManager) DiscardMemoryDelta(args *MemoryDeltaArgs, _ *struct{}) error {
+	log.Debugf("containerManager.DiscardMemoryDelta, args: %+v", args)
+	return cm.l.discardMemoryDelta(args)
 }
 
 // PortForwardOpts contains options for port forwarding to a port in a

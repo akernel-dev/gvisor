@@ -45,11 +45,13 @@ type Checkpoint struct {
 	filestoreSnapshotDir      string
 	extentSnapshot            bool
 	extentPublisher           string
+	resumePublish             bool
 	cudaCheckpointPath        string
 	cudaCheckpointSequential  bool
 	saveRestoreExecArgv       string
 	saveRestoreExecTimeout    time.Duration
 	splitFSCheckpointPaths    pathVar
+	workPath                  string
 
 	// direct indicates whether O_DIRECT should be used for writing the
 	// checkpoint pages file. It bypasses the kernel page cache. It is beneficial
@@ -87,6 +89,7 @@ func (c *Checkpoint) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.filestoreSnapshotDir, "filestore-snapshot-dir", "", "directory in which reflink (FICLONE) snapshots of the writable-layer filestores are written inside the checkpoint's freeze window, together with a filestores.json artifact manifest. Requires --skip-filestore-pages, a fresh (empty) directory, and a reflink-capable filesystem (e.g. XFS); valid with --leave-running (snapshots and metadata describe the same instant). Restores adopt the directory via --filestore-adopt-dir (experimental)")
 	f.StringVar(&c.extentPublisher, "filestore-extent-publisher", "external", "extent consumer: external (e.g. sandboxd, supports tracked memory) or standalone (extent_publish.py, complete memory and flat origin only)")
 	f.BoolVar(&c.extentSnapshot, "filestore-extent-snapshot", false, "capture local ownership ranges for asynchronous adjacent XFS snapshot comparison")
+	f.BoolVar(&c.resumePublish, "resume-publish", false, "complete host-side filestore manifest publication for an already-stopped checkpoint capture without contacting the sandbox")
 	f.BoolVar(&c.direct, "direct", false, "use O_DIRECT for writing checkpoint pages file")
 	f.StringVar(&c.cudaCheckpointPath, "cuda-checkpoint-path", "", "path to the cuda-checkpoint binary in the container")
 	f.BoolVar(&c.cudaCheckpointSequential, "cuda-checkpoint-sequential", false, "run cuda-checkpoint sequentially in the container")
@@ -95,17 +98,91 @@ func (c *Checkpoint) SetFlags(f *flag.FlagSet) {
 	f.Var(&c.splitFSCheckpointPaths, "fs-checkpoint-paths", `[<prefix>=][<container>:]<path> target to include in the filesystem checkpoint (can be repeated). <prefix> defaults to "fs". The files are written to --image-path as <prefix>_*, or into a <prefix>/ subdirectory if <prefix> ends with "/". Paths containing "=" require an explicit prefix. For capturing all of tmpfs, the path should be "all-tmpfs".`)
 
 	// Unimplemented flags necessary for compatibility with docker.
-	var wp string
-	f.StringVar(&wp, "work-path", "", "ignored")
+	f.StringVar(&c.workPath, "work-path", "", "ignored")
+}
+
+func (c *Checkpoint) loadOpts() container.LoadOpts {
+	if c.resumePublish {
+		return container.LoadOpts{SkipCheck: true}
+	}
+	return container.LoadOpts{ReadOnly: true}
+}
+
+func (c *Checkpoint) validateConsistentPaths() error {
+	if c.imagePath != "" {
+		cleanImgPath, err := sandbox.ValidateConsistentDirPath(c.imagePath)
+		if err != nil {
+			return fmt.Errorf("checking image directory %q: %w", c.imagePath, err)
+		}
+		c.imagePath = cleanImgPath
+	}
+	if c.filestoreSnapshotDir != "" {
+		cleanSnapDir, err := sandbox.ValidateConsistentDirPath(c.filestoreSnapshotDir)
+		if err != nil {
+			return fmt.Errorf("checking filestore snapshot directory %q: %w", c.filestoreSnapshotDir, err)
+		}
+		c.filestoreSnapshotDir = cleanSnapDir
+	}
+	return nil
 }
 
 // FetchSpec implements util.SubCommand.FetchSpec.
 func (c *Checkpoint) FetchSpec(conf *config.Config, f *flag.FlagSet) (string, *specs.Spec, error) {
-	cont, err := c.loadContainer(conf, f, container.LoadOpts{ReadOnly: true})
+	cont, err := c.loadContainer(conf, f, c.loadOpts())
 	if err != nil {
 		return "", nil, fmt.Errorf("loading container: %w", err)
 	}
 	return cont.ID, cont.Spec, nil
+}
+
+func (c *Checkpoint) validateResumePublish(f *flag.FlagSet) error {
+	if c.imagePath == "" {
+		return fmt.Errorf("--resume-publish requires --image-path")
+	}
+	if c.filestoreSnapshotDir == "" {
+		return fmt.Errorf("--resume-publish requires --filestore-snapshot-dir")
+	}
+	if f != nil {
+		var badFlag string
+		f.Visit(func(fl *flag.Flag) {
+			if badFlag != "" {
+				return
+			}
+			switch fl.Name {
+			case "resume-publish", "image-path", "filestore-snapshot-dir", "filestore-extent-snapshot", "skip-filestore-pages":
+			default:
+				badFlag = fl.Name
+			}
+		})
+		if badFlag != "" {
+			return fmt.Errorf("--resume-publish cannot be combined with --%s", badFlag)
+		}
+	}
+	if c.leaveRunning {
+		return fmt.Errorf("--resume-publish cannot be combined with --leave-running")
+	}
+	if c.workPath != "" {
+		return fmt.Errorf("--resume-publish cannot be combined with --work-path")
+	}
+	if c.direct {
+		return fmt.Errorf("--resume-publish cannot be combined with --direct")
+	}
+	if c.excludeCommittedZeroPages {
+		return fmt.Errorf("--resume-publish cannot be combined with --exclude-committed-zero-pages")
+	}
+	if c.memoryGeneration != "" || c.memoryParent != "" {
+		return fmt.Errorf("--resume-publish cannot be combined with --memory-generation or --memory-parent")
+	}
+	if c.cudaCheckpointPath != "" || c.cudaCheckpointSequential {
+		return fmt.Errorf("--resume-publish cannot be combined with cuda-checkpoint flags")
+	}
+	if c.saveRestoreExecArgv != "" {
+		return fmt.Errorf("--resume-publish cannot be combined with --save-restore-exec-argv")
+	}
+	if len(c.splitFSCheckpointPaths) > 0 {
+		return fmt.Errorf("--resume-publish cannot be combined with --fs-checkpoint-paths")
+	}
+	return nil
 }
 
 // Execute implements subcommands.Command.Execute.
@@ -117,7 +194,32 @@ func (c *Checkpoint) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 
 	conf := args[0].(*config.Config)
 
-	cont, err := c.loadContainer(conf, f, container.LoadOpts{ReadOnly: true})
+	if c.resumePublish {
+		if err := c.validateResumePublish(f); err != nil {
+			util.Fatalf("%v", err)
+		}
+		if err := c.validateConsistentPaths(); err != nil {
+			util.Fatalf("%v", err)
+		}
+		cont, err := c.loadContainer(conf, f, c.loadOpts())
+		if err != nil {
+			util.Fatalf("loading container: %v", err)
+		}
+		opts := sandbox.CheckpointOpts{
+			ExtentSnapshot:       c.extentSnapshot,
+			FilestoreSnapshotDir: c.filestoreSnapshotDir,
+		}
+		if err := cont.ResumeCheckpointPublish(c.imagePath, opts); err != nil {
+			util.Fatalf("checkpoint resume-publish failed: %v", err)
+		}
+		return subcommands.ExitSuccess
+	}
+
+	if err := c.validateConsistentPaths(); err != nil {
+		util.Fatalf("%v", err)
+	}
+
+	cont, err := c.loadContainer(conf, f, c.loadOpts())
 	if err != nil {
 		util.Fatalf("loading container: %v", err)
 	}

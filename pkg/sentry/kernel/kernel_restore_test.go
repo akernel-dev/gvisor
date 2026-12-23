@@ -16,6 +16,7 @@ package kernel
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -263,4 +264,62 @@ func TestAbortDemandLoaderBeforePrivateRegistration(t *testing.T) {
 	}
 	dst.DecRef(fr)
 	dst.Destroy()
+}
+
+func TestCheckpointSidecarFailureDiscardsGeneration(t *testing.T) {
+	cpuid.Initialize()
+	ctx := contexttest.Context(t)
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	defer mf.Destroy()
+	mf.EnableDirtyTracking()
+	fr, err := mf.Allocate(hostarch.PageSize, pgalloc.AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.DecRef(fr)
+	mapping, err := mf.MapInternalForPMA(fr, hostarch.ReadWrite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapping.Head().ToSlice()[0] = 42
+	tk, params := stateTestClocklessTimekeeper(t)
+	tk.SetClocks(&mockClocks{}, params)
+	defer tk.Destroy()
+	k := Kernel{featureSet: cpuid.HostFeatureSet(), mf: mf, tasks: &TaskSet{Root: &PIDNamespace{}}, timekeeper: tk, vdsoParams: params}
+	save := func(parent, generation string, sidecar io.Writer) (pgalloc.MemoryDelta, []byte, error) {
+		t.Helper()
+		var manifest, pages bytes.Buffer
+		err := k.SaveTo(ctx, discardCheckpointWriter{io.Discard}, discardCheckpointWriter{io.Discard},
+			stateio.NewIOWriter(&pages, hostarch.PageSize, 1, 1),
+			&SaveOpts{MemoryGeneration: generation, MemoryParent: parent, MemoryDelta: discardCheckpointWriter{&manifest}, DeferMemoryDeltaCommit: true, Resume: true, FilestoreSidecar: sidecar}, nil)
+		var delta pgalloc.MemoryDelta
+		if decodeErr := json.Unmarshal(manifest.Bytes(), &delta); decodeErr != nil {
+			t.Fatalf("saving %s: %v, decoding delta: %v", generation, err, decodeErr)
+		}
+		return delta, pages.Bytes(), err
+	}
+	_, parent, err := save("", "G0", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mf.CommitPendingMemoryDelta("G0"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := save("G0", "failed", failingCheckpointWriter{}); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("sidecar failure: %v", err)
+	}
+	if err := mf.CommitPendingMemoryDelta("failed"); err == nil {
+		t.Fatal("failed sidecar left a committable generation")
+	}
+	delta, pages, err := save("G0", "retry", io.Discard)
+	if err != nil || delta.Parent != "G0" || len(delta.Inherited) != 1 || len(pages) != 0 {
+		t.Fatalf("retry: %+v, %d page bytes, %v", delta, len(pages), err)
+	}
+	r := delta.Inherited[0]
+	if r.OutLogicalOff != 0 || r.Length != hostarch.PageSize || !bytes.Equal(parent[r.ParentPagesOff:r.ParentPagesOff+r.Length], mapping.Head().ToSlice()) {
+		t.Fatal("retry failed to reconstruct the parent page")
+	}
+	if err := mf.CommitPendingMemoryDelta("retry"); err != nil {
+		t.Fatal(err)
+	}
 }

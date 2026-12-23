@@ -791,6 +791,7 @@ type SaveOpts struct {
 	MemoryDelta                    io.WriteCloser
 	MemoryGeneration, MemoryParent string
 	SkipColdPages                  bool
+	DeferMemoryDeltaCommit         bool
 	// AppMFExcludeCommittedZeroPages is the value of
 	// pgalloc.SaveOpts.ExcludeCommittedZeroPages for the application
 	// MemoryFile. It is expected to reflect application memory usage
@@ -814,8 +815,13 @@ type SaveOpts struct {
 
 	// FilestoreSidecar, if non-nil, receives a JSON manifest describing the
 	// FilestoreSnapshots artifacts (names, resource IDs, sizes, sampled
-	// fingerprints) written during the freeze window.
+	// fingerprints) written after all required checkpoint writers close.
 	FilestoreSidecar io.Writer
+
+	// ResumePublish, if non-nil, requests Sentry-authored completion receipts
+	// in both directories after all required writers close and FilestoreSidecar
+	// is written.
+	ResumePublish *checkpoint.ResumePublishTarget
 
 	// Resume indicates if the statefile is used for save-resume.
 	Resume bool
@@ -903,15 +909,16 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 	// fingerprint) on the MemoryFiles so that their ExternalContent save
 	// embeds values describing the snapshot rather than the original
 	// file, which may diverge after the window (leave-running).
-	if len(opts.FilestoreSnapshots) > 0 {
-		entries, err := k.snapshotFilestores(mfsToSave, opts.FilestoreSnapshots)
+	//
+	// Writing opts.FilestoreSidecar is deferred until every required
+	// checkpoint writer closes at the end of saveToLocked so a mid-save
+	// failure never emits a complete sidecar next to a truncated state file.
+	var filestoreEntries []checkpoint.FilestoreSidecarEntry
+	if len(opts.FilestoreSnapshots) > 0 || opts.FilestoreSidecar != nil {
+		var err error
+		filestoreEntries, err = k.snapshotFilestores(mfsToSave, opts.FilestoreSnapshots)
 		if err != nil {
 			return err
-		}
-		if opts.FilestoreSidecar != nil {
-			if err := checkpoint.WriteFilestoreSidecar(opts.FilestoreSidecar, entries); err != nil {
-				return fmt.Errorf("failed to write filestores.json sidecar: %w", err)
-			}
 		}
 	}
 
@@ -1045,7 +1052,20 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 		if err := k.visitMemoryManagers((*mm.MemoryManager).WriteProtectForDirtyTracking); err != nil {
 			return err
 		}
-		k.mf.CommitMemoryDelta(delta)
+	}
+	if opts.FilestoreSidecar != nil {
+		if err := checkpoint.WritePostCoreFilestoreMetadata(opts.FilestoreSidecar, filestoreEntries, opts.ResumePublish); err != nil {
+			return err
+		}
+	}
+	// Still paused: a failed sidecar must never leave a committable
+	// generation, and a successful live save must track writes on resume.
+	if delta != nil {
+		if opts.DeferMemoryDeltaCommit {
+			k.mf.StageMemoryDelta(delta)
+		} else {
+			k.mf.CommitMemoryDelta(delta)
+		}
 	}
 	log.Infof("Overall save took [%s].", time.Since(saveStart))
 	return nil

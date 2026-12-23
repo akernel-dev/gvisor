@@ -36,10 +36,12 @@ import (
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/control"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
+	"gvisor.dev/gvisor/pkg/sentry/state"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/unet"
@@ -951,5 +953,324 @@ func TestRestoreRejectsConflictingBaselineSources(t *testing.T) {
 				t.Fatal("accepted conflicting restore sources")
 			}
 		})
+	}
+}
+
+func newTestDeltaMemoryFile(t *testing.T) *pgalloc.MemoryFile {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "memfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mf, err := pgalloc.NewMemoryFile(f, pgalloc.MemoryFileOpts{DisableMemoryAccounting: true, DisableIMAWorkAround: true})
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	mf.EnableDirtyTracking()
+	return mf
+}
+
+func TestContainerManagerMemoryDeltaRPCValidation(t *testing.T) {
+	mf := newTestDeltaMemoryFile(t)
+	defer mf.Destroy()
+	k := &kernel.Kernel{}
+	k.SetMemoryFile(mf)
+	l := &Loader{k: k, state: started}
+	cm := &containerManager{l: l}
+
+	// Empty or nil args rejected.
+	if err := cm.CommitMemoryDelta(nil, nil); err == nil {
+		t.Fatal("CommitMemoryDelta(nil) succeeded")
+	}
+	if err := cm.CommitMemoryDelta(&MemoryDeltaArgs{}, nil); err == nil {
+		t.Fatal("CommitMemoryDelta(empty) succeeded")
+	}
+	if err := cm.DiscardMemoryDelta(nil, nil); err == nil {
+		t.Fatal("DiscardMemoryDelta(nil) succeeded")
+	}
+	if err := cm.DiscardMemoryDelta(&MemoryDeltaArgs{}, nil); err == nil {
+		t.Fatal("DiscardMemoryDelta(empty) succeeded")
+	}
+
+	// Commit and discard require exact pending generation.
+	mf.StageMemoryDelta(&pgalloc.MemoryDelta{Generation: "G1"})
+	if err := cm.CommitMemoryDelta(&MemoryDeltaArgs{MemoryGeneration: "wrong"}, nil); err == nil {
+		t.Fatal("CommitMemoryDelta(wrong) succeeded")
+	}
+	if err := cm.DiscardMemoryDelta(&MemoryDeltaArgs{MemoryGeneration: "wrong"}, nil); err == nil {
+		t.Fatal("DiscardMemoryDelta(wrong) succeeded")
+	}
+	if err := cm.DiscardMemoryDelta(&MemoryDeltaArgs{MemoryGeneration: "G1"}, nil); err != nil {
+		t.Fatalf("DiscardMemoryDelta(G1): %v", err)
+	}
+	if err := cm.DiscardMemoryDelta(&MemoryDeltaArgs{MemoryGeneration: "G1"}, nil); err == nil {
+		t.Fatal("duplicate DiscardMemoryDelta(G1) succeeded")
+	}
+
+	// Stage G2, commit, verify idempotent replay, then verify non-active states reject.
+	mf.StageMemoryDelta(&pgalloc.MemoryDelta{Generation: "G2"})
+	if err := cm.CommitMemoryDelta(&MemoryDeltaArgs{MemoryGeneration: "G2"}, nil); err != nil {
+		t.Fatalf("CommitMemoryDelta(G2): %v", err)
+	}
+	if err := cm.CommitMemoryDelta(&MemoryDeltaArgs{MemoryGeneration: "G2"}, nil); err != nil {
+		t.Fatalf("idempotent CommitMemoryDelta(G2): %v", err)
+	}
+
+	for _, st := range []loaderState{created, restoringUnstarted, restoreFailed} {
+		mf.StageMemoryDelta(&pgalloc.MemoryDelta{Generation: "G3"})
+		l.mu.Lock()
+		l.state = st
+		l.mu.Unlock()
+		if err := cm.CommitMemoryDelta(&MemoryDeltaArgs{MemoryGeneration: "G3"}, nil); err == nil {
+			t.Fatalf("CommitMemoryDelta succeeded in state %s", st)
+		}
+		if err := cm.DiscardMemoryDelta(&MemoryDeltaArgs{MemoryGeneration: "G3"}, nil); err == nil {
+			t.Fatalf("DiscardMemoryDelta succeeded in state %s", st)
+		}
+	}
+
+	// Restored and restoringStarted states allow completing staged deltas.
+	for _, st := range []loaderState{restoringStarted, restored} {
+		l.mu.Lock()
+		l.state = st
+		l.mu.Unlock()
+		mf.StageMemoryDelta(&pgalloc.MemoryDelta{Generation: "G-" + st.String()})
+		if err := cm.CommitMemoryDelta(&MemoryDeltaArgs{MemoryGeneration: "G-" + st.String()}, nil); err != nil {
+			t.Fatalf("CommitMemoryDelta in state %s: %v", st, err)
+		}
+	}
+}
+
+func TestConcurrentRestoreAndMemoryDeltaRPCNoRace(t *testing.T) {
+	origRelease := releaseKernelFn
+	releaseKernelFn = func(k *kernel.Kernel) {
+		if mf := k.MemoryFile(); mf != nil {
+			mf.Destroy()
+		}
+	}
+	defer func() { releaseKernelFn = origRelease }()
+
+	oldMF := newTestDeltaMemoryFile(t)
+	oldMF.StageMemoryDelta(&pgalloc.MemoryDelta{Generation: "G0"})
+	oldK := &kernel.Kernel{}
+	oldK.SetMemoryFile(oldMF)
+	newMF := newTestDeltaMemoryFile(t)
+	defer newMF.Destroy()
+
+	l := &Loader{k: oldK, state: created}
+	cm := &containerManager{l: l}
+	r := &restorer{}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(5)
+	go func() {
+		defer wg.Done()
+		<-start
+		l.mu.Lock()
+		r.registerRoot(l)
+		l.mu.Unlock()
+		l.replaceKernel(nil, newMF)
+		l.mu.Lock()
+		l.state = restored
+		l.mu.Unlock()
+	}()
+	for i := 0; i < 4; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			for j := 0; j < 50; j++ {
+				if idx%2 == 0 {
+					_ = cm.CommitMemoryDelta(&MemoryDeltaArgs{MemoryGeneration: "G0"}, nil)
+				} else {
+					_ = cm.DiscardMemoryDelta(&MemoryDeltaArgs{MemoryGeneration: "G0"}, nil)
+				}
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	l.mu.Lock()
+	gotK := l.k
+	l.mu.Unlock()
+	if gotK == nil || gotK.MemoryFile() != newMF {
+		t.Fatalf("restored kernel = %v, want MemoryFile %v", gotK, newMF)
+	}
+	newMF.StageMemoryDelta(&pgalloc.MemoryDelta{Generation: "G1"})
+	if err := cm.CommitMemoryDelta(&MemoryDeltaArgs{MemoryGeneration: "G1"}, nil); err != nil {
+		t.Fatalf("CommitMemoryDelta(G1) after restore: %v", err)
+	}
+}
+
+func TestEventAndSaveRejectedDuringRestoreKernelRelease(t *testing.T) {
+	origRelease := releaseKernelFn
+	inRelease := make(chan struct{})
+	proceedRelease := make(chan struct{})
+	releaseKernelFn = func(k *kernel.Kernel) {
+		close(inRelease)
+		<-proceedRelease
+		if mf := k.MemoryFile(); mf != nil {
+			mf.Destroy()
+		}
+	}
+	defer func() { releaseKernelFn = origRelease }()
+
+	oldMF := newTestDeltaMemoryFile(t)
+	oldK := &kernel.Kernel{}
+	oldK.SetMemoryFile(oldMF)
+	newMF := newTestDeltaMemoryFile(t)
+	defer newMF.Destroy()
+
+	const rootCID = "root"
+	l := &Loader{
+		k:         oldK,
+		state:     created,
+		sandboxID: rootCID,
+		processes: map[execID]*execProcess{
+			{cid: rootCID}: {}, // matches created root entry where tg is nil
+		},
+	}
+	cm := &containerManager{l: l}
+	r := &restorer{}
+
+	done := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(proceedRelease) })
+	}
+	defer func() {
+		release()
+		<-done
+	}()
+	go func() {
+		defer close(done)
+		cm.restoreMu.Lock()
+		defer cm.restoreMu.Unlock()
+		l.mu.Lock()
+		r.registerRoot(l)
+		l.mu.Unlock()
+		l.replaceKernel(nil, newMF)
+	}()
+
+	<-inRelease
+	// While Restore holds restoreMu and blocks inside releaseKernelFn,
+	// Checkpoint/saveWithOpts must be rejected immediately by activeKernel,
+	// and every concurrent Event must enter, block on restoreMu.RLock (never
+	// returning early or touching oldK during release), and then be rejected
+	// by activeKernel once restoreMu unlocks while l.state is still
+	// restoringUnstarted.
+	var (
+		enteredWG sync.WaitGroup
+		evWG      sync.WaitGroup
+	)
+	evDone := make(chan struct{})
+	earlyRet := make(chan int, 4)
+	evErrs := make([]error, 4)
+	for i := range evErrs {
+		enteredWG.Add(1)
+		evWG.Add(1)
+		go func(idx int) {
+			defer evWG.Done()
+			cid := rootCID
+			var out EventOut
+			enteredWG.Done()
+			evErrs[idx] = cm.Event(&cid, &out)
+			earlyRet <- idx
+		}(i)
+	}
+	go func() {
+		evWG.Wait()
+		close(evDone)
+	}()
+
+	enteredWG.Wait()
+	saveErr := l.saveWithOpts(&state.SaveOpts{}, nil)
+	cpErr := cm.Checkpoint(&control.SaveOpts{}, &control.SaveResult{})
+
+	select {
+	case idx := <-earlyRet:
+		t.Fatalf("Event[%d] returned while Restore still held restoreMu inside releaseKernelFn", idx)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	release()
+	<-done
+	<-evDone
+
+	for i, err := range evErrs {
+		if err == nil {
+			t.Errorf("concurrent Event[%d] during kernel release succeeded, want error", i)
+		}
+	}
+	if saveErr == nil {
+		t.Error("saveWithOpts during kernel release succeeded, want error")
+	}
+	if cpErr == nil {
+		t.Error("Checkpoint during kernel release succeeded, want error")
+	}
+
+	// Even without restoreMu held, restoringUnstarted and restoreFailed states
+	// must reject Event and saveWithOpts without dereferencing l.k.TaskSet().
+	for _, st := range []loaderState{restoringUnstarted, restoreFailed} {
+		l.mu.Lock()
+		l.state = st
+		l.mu.Unlock()
+		cid := rootCID
+		var out EventOut
+		if err := cm.Event(&cid, &out); err == nil {
+			t.Errorf("Event succeeded in state %s, want error", st)
+		}
+		if err := l.saveWithOpts(&state.SaveOpts{}, nil); err == nil {
+			t.Errorf("saveWithOpts succeeded in state %s, want error", st)
+		}
+	}
+}
+
+func TestCheckpointPostCoreSaveErrorStructuredResult(t *testing.T) {
+	postErr := &checkpoint.PostCoreSaveError{
+		SidecarWritten: true,
+		Err:            fmt.Errorf("writing snapshot completion receipt: ENOSPC"),
+	}
+	// Stopping capture with non-nil SaveResult converts PostCoreSaveError into
+	// a structured result with nil RPC error so uRPC delivers the payload.
+	var res control.SaveResult
+	if err := handleCheckpointSaveError(false, postErr, &res); err != nil {
+		t.Fatalf("handleCheckpointSaveError(stopping, postCore) = %v, want nil", err)
+	}
+	if !res.CoreSaved || !res.SidecarWritten || !strings.Contains(res.PostSaveError, "ENOSPC") {
+		t.Fatalf("unexpected SaveResult: %+v", res)
+	}
+
+	// Stopping capture with deferred sidecar write failure reports SidecarWritten=false.
+	var resNoSidecar control.SaveResult
+	sidecarErr := &checkpoint.PostCoreSaveError{
+		SidecarWritten: false,
+		Err:            fmt.Errorf("failed to write filestores.json sidecar: ENOSPC"),
+	}
+	if err := handleCheckpointSaveError(false, sidecarErr, &resNoSidecar); err != nil {
+		t.Fatalf("handleCheckpointSaveError(stopping, sidecarErr) = %v, want nil", err)
+	}
+	if !resNoSidecar.CoreSaved || resNoSidecar.SidecarWritten || !strings.Contains(resNoSidecar.PostSaveError, "sidecar") {
+		t.Fatalf("unexpected SaveResult: %+v", resNoSidecar)
+	}
+
+	// Leave-running capture still returns the RPC error so host cleans up and retries.
+	var resLeave control.SaveResult
+	if err := handleCheckpointSaveError(true, postErr, &resLeave); err == nil {
+		t.Fatal("handleCheckpointSaveError(leave-running, postCore) = nil, want error")
+	}
+	if resLeave.CoreSaved || resLeave.PostSaveError != "" {
+		t.Fatalf("leave-running SaveResult mutated: %+v", resLeave)
+	}
+
+	// True core save failure returns non-nil RPC error (RemoteError) with empty result.
+	var resCoreFail control.SaveResult
+	if err := handleCheckpointSaveError(false, fmt.Errorf("core state save failed"), &resCoreFail); err == nil {
+		t.Fatal("handleCheckpointSaveError(stopping, coreFail) = nil, want error")
+	}
+	if resCoreFail.CoreSaved || resCoreFail.PostSaveError != "" {
+		t.Fatalf("core-fail SaveResult mutated: %+v", resCoreFail)
 	}
 }

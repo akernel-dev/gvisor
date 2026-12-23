@@ -37,6 +37,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/proc"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/state"
 	"gvisor.dev/gvisor/pkg/sentry/time"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -494,15 +495,7 @@ func (r *restorer) restore(l *Loader) error {
 	l.watchdog.Start()
 
 	// Release the kernel and replace it with a new one that will be restored into.
-	var oldNvidiaDriverVersion nvconf.DriverVersion
-	if l.k != nil {
-		oldNvidiaDriverVersion = l.k.NvidiaDriverVersion
-		l.k.Release()
-	}
-	l.k = &kernel.Kernel{
-		Platform: p,
-	}
-	l.k.SetMemoryFile(r.mainMF)
+	oldNvidiaDriverVersion := l.replaceKernel(p, r.mainMF)
 
 	if l.root.conf.ProfileEnable {
 		// pprof.Initialize opens /proc/self/maps, so has to be called before
@@ -814,10 +807,14 @@ func (r *restorer) calculateWallTimeSavings(s *Savings) error {
 func (l *Loader) save(o *control.SaveOpts) error {
 	saveOpts, err := control.ConvertToStateSaveOpts(o)
 	if err != nil {
-		l.k.OnCheckpointAttempt(err)
-		if len(o.SplitFSCheckpointPaths) > 0 {
-			l.k.SignalAllFSSaveWaiters(err)
+		l.saveMu.Lock()
+		if k, kerr := l.activeKernel(); kerr == nil {
+			k.OnCheckpointAttempt(err)
+			if len(o.SplitFSCheckpointPaths) > 0 {
+				k.SignalAllFSSaveWaiters(err)
+			}
 		}
+		l.saveMu.Unlock()
 		return err
 	}
 	defer saveOpts.Close()
@@ -832,12 +829,17 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *control.SaveRe
 	l.saveMu.Lock()
 	defer l.saveMu.Unlock()
 
+	k, err := l.activeKernel()
+	if err != nil {
+		return err
+	}
+
 	hasFSSave := saveOpts.FSSaveOpts != nil
 	defer func() {
 		// This closure is required to capture the final value of err.
-		l.k.OnCheckpointAttempt(err)
+		k.OnCheckpointAttempt(err)
 		if hasFSSave {
-			l.k.SignalAllFSSaveWaiters(err)
+			k.SignalAllFSSaveWaiters(err)
 		}
 	}()
 
@@ -869,10 +871,114 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *control.SaveRe
 	}
 
 	state := control.State{
-		Kernel:   l.k,
+		Kernel:   k,
 		Watchdog: l.watchdog,
 	}
 	return state.SaveWithOpts(saveOpts, execOpts)
+}
+
+var releaseKernelFn = func(k *kernel.Kernel) {
+	k.Release()
+}
+
+// replaceKernel drains in-flight saveMu readers, releases the old kernel while
+// l.state is restoringUnstarted (and cm.restoreMu is held), and then installs
+// the new restore kernel under saveMu -> mu without exposing a nil l.k window
+// or publishing newK before oldK.Release completes.
+func (l *Loader) replaceKernel(p platform.Platform, mf *pgalloc.MemoryFile) nvconf.DriverVersion {
+	newK := &kernel.Kernel{
+		Platform: p,
+	}
+	newK.SetMemoryFile(mf)
+
+	l.saveMu.Lock()
+	l.mu.Lock()
+	oldK := l.k
+	l.mu.Unlock()
+	l.saveMu.Unlock()
+
+	var oldNvidiaDriverVersion nvconf.DriverVersion
+	if oldK != nil {
+		oldNvidiaDriverVersion = oldK.NvidiaDriverVersion
+		releaseKernelFn(oldK)
+	}
+
+	l.saveMu.Lock()
+	l.mu.Lock()
+	l.k = newK
+	l.mu.Unlock()
+	l.saveMu.Unlock()
+	return oldNvidiaDriverVersion
+}
+
+// activeKernelLocked returns the current kernel when the loader is not in a
+// restore transition or failed-restore state.
+//
+// +checklocks:l.mu
+func (l *Loader) activeKernelLocked() (*kernel.Kernel, error) {
+	if l.state == restoringUnstarted || l.state == restoreFailed {
+		return nil, fmt.Errorf("sandbox kernel unavailable while in state=%s", l.state)
+	}
+	if l.k == nil {
+		return nil, fmt.Errorf("sandbox kernel is not initialized")
+	}
+	return l.k, nil
+}
+
+// activeKernel returns the current kernel under l.mu, rejecting restore
+// transition and failed-restore states.
+//
+// +checklocksexclude:l.mu
+func (l *Loader) activeKernel() (*kernel.Kernel, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.activeKernelLocked()
+}
+
+// activeMemoryFileForDelta returns the active kernel's MemoryFile while
+// rejecting unstarted, restoring, or failed-restore states.
+//
+// +checklocksexclude:l.mu
+func (l *Loader) activeMemoryFileForDelta() (*pgalloc.MemoryFile, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.state != started && l.state != restoringStarted && l.state != restored {
+		return nil, fmt.Errorf("cannot update memory delta while sandbox is in state=%s", l.state)
+	}
+	if l.k == nil {
+		return nil, fmt.Errorf("sandbox kernel is not initialized")
+	}
+	mf := l.k.MemoryFile()
+	if mf == nil {
+		return nil, fmt.Errorf("sandbox has no memory file")
+	}
+	return mf, nil
+}
+
+func (l *Loader) commitMemoryDelta(args *MemoryDeltaArgs) error {
+	if args == nil || args.MemoryGeneration == "" {
+		return fmt.Errorf("memory generation must be non-empty")
+	}
+	l.saveMu.Lock()
+	defer l.saveMu.Unlock()
+	mf, err := l.activeMemoryFileForDelta()
+	if err != nil {
+		return err
+	}
+	return mf.CommitPendingMemoryDelta(args.MemoryGeneration)
+}
+
+func (l *Loader) discardMemoryDelta(args *MemoryDeltaArgs) error {
+	if args == nil || args.MemoryGeneration == "" {
+		return fmt.Errorf("memory generation must be non-empty")
+	}
+	l.saveMu.Lock()
+	defer l.saveMu.Unlock()
+	mf, err := l.activeMemoryFileForDelta()
+	if err != nil {
+		return err
+	}
+	return mf.DiscardPendingMemoryDelta(args.MemoryGeneration)
 }
 
 func procFiles(conf *config.Config) []string {

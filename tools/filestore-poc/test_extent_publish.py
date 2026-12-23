@@ -12,11 +12,13 @@ import mmap
 import os
 from pathlib import Path
 import random
+import subprocess
+import sys
 import tempfile
 import unittest
 
 from extent_publish import LAST, SHARED, UNWRITTEN, LocalSnapshot, capture_digests, plan, publish
-from publish import fingerprint, punch
+from publish import compose, fingerprint, punch
 
 PAGE = 4096
 FICLONE = 0x40049409
@@ -337,6 +339,93 @@ class Generations(unittest.TestCase):
             )
             self.assertEqual(os.pread(first.file.fileno(), 1, PAGE), b"A")
             self.assertEqual(os.pread(second.file.fileno(), 1, PAGE), b"X")
+
+    def test_ordinary_publisher_rejects_tracked_memory(self):
+        base = self.origin
+        size = base.stat().st_size
+        snap = self.root / "legacy-snap"
+        snap.mkdir()
+        snap_file = snap / "filestore-0"
+        with snap_file.open("xb") as clone:
+            fcntl.ioctl(clone, FICLONE, self.live.fileno())
+            os.pwrite(clone.fileno(), b"D" * PAGE, PAGE)
+        entry = {
+            "file": "filestore-0",
+            "size_bytes": size,
+            "fingerprint": fingerprint(snap_file),
+            "delta": {
+                "base_size": size,
+                "base_fingerprint": fingerprint(base),
+                "extents": [{"offset": PAGE, "length": PAGE, "zero": False}],
+            },
+        }
+        (snap / "filestores.json").write_text(json.dumps({"filestores": [entry]}))
+        (self.root / ".stats").touch()
+
+        image = self.root / "tracked-image"
+        image.mkdir()
+        for name in ("checkpoint.img", "pages_meta.img", "pages.img"):
+            (image / name).write_bytes(os.urandom(PAGE))
+        marker = image / "memory-delta.json"
+        marker.write_text(json.dumps({"generation": "G1", "parent": "G0", "main_logical_bytes": PAGE}))
+
+        output = self.root / "published-out"
+        script = Path(__file__).with_name("publish.py")
+        proc = subprocess.run(
+            [sys.executable, str(script), str(base), str(snap), str(image), str(output), str(self.root)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("memory-delta.json", proc.stderr)
+        self.assertIn("inherited pages", proc.stderr)
+        self.assertFalse(output.exists())
+        self.assertEqual(list(output.parent.glob(f".{output.name}.pending-*")), [])
+
+        # Also reject broken-symlink and valid-symlink markers before staging.
+        marker.unlink()
+        marker.symlink_to(self.root / "missing-delta-target")
+        with mock.patch("publish.tempfile.mkdtemp") as mkdtemp:
+            with self.assertRaisesRegex(ValueError, "inherited pages"):
+                compose(base, snap_file, entry, image, output, self.root)
+            mkdtemp.assert_not_called()
+        self.assertFalse(output.exists())
+
+        real_target = self.root / "real-delta-target.json"
+        real_target.write_text("{}")
+        marker.unlink()
+        marker.symlink_to(real_target)
+        with mock.patch("publish.tempfile.mkdtemp") as mkdtemp:
+            with self.assertRaisesRegex(ValueError, "inherited pages"):
+                compose(base, snap_file, entry, image, output, self.root)
+            mkdtemp.assert_not_called()
+        self.assertFalse(output.exists())
+
+        # Also reject when memory-delta.json is present only in the capture receipt.
+        marker.unlink()
+        receipt = {
+            "images": {
+                "checkpoint.img": "a",
+                "pages_meta.img": "b",
+                "pages.img": "c",
+                "memory-delta.json": "d",
+            }
+        }
+        with mock.patch("publish.tempfile.mkdtemp") as mkdtemp:
+            with self.assertRaisesRegex(ValueError, "inherited pages"):
+                compose(base, snap_file, entry, image, output, self.root, receipt=receipt)
+            mkdtemp.assert_not_called()
+        self.assertFalse(output.exists())
+
+        # Removing the tracked marker proves the synthetic input is otherwise publishable.
+        ok = subprocess.run(
+            [sys.executable, str(script), str(base), str(snap), str(image), str(output), str(self.root)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertTrue((output / "filestores/filestore-0").is_file())
+        self.assertTrue((output / "image/pages.img").is_file())
 
 
 if __name__ == "__main__":

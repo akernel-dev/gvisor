@@ -17,8 +17,11 @@ package pgalloc
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -409,5 +412,613 @@ func TestParentMappingRejectsWritableFD(t *testing.T) {
 	defer r.Close()
 	if err := r.EnableParentMapping(); err == nil {
 		t.Fatal("accepted writable parent")
+	}
+}
+
+func composeDeltaPages(t *testing.T, parent, packed []byte, delta *MemoryDelta) []byte {
+	t.Helper()
+	var out []byte
+	cursor := uint64(0)
+	for _, r := range delta.Inherited {
+		gap := r.OutLogicalOff - uint64(len(out))
+		if cursor+gap > uint64(len(packed)) || r.ParentPagesOff+r.Length > uint64(len(parent)) {
+			t.Fatalf("invalid delta range %+v (packed=%d parent=%d)", r, len(packed), len(parent))
+		}
+		out = append(out, packed[cursor:cursor+gap]...)
+		cursor += gap
+		out = append(out, parent[r.ParentPagesOff:r.ParentPagesOff+r.Length]...)
+	}
+	out = append(out, packed[cursor:]...)
+	if uint64(len(out)) != delta.LogicalBytes {
+		t.Fatalf("composed %d bytes, want %d", len(out), delta.LogicalBytes)
+	}
+	return out
+}
+
+func writeTestPageErr(mf *MemoryFile, base uint64, pageIdx int, fill byte) error {
+	fr := memmap.FileRange{
+		Start: base + uint64(pageIdx)*hostarch.PageSize,
+		End:   base + uint64(pageIdx+1)*hostarch.PageSize,
+	}
+	bs, err := mf.MapInternalForPMA(fr, hostarch.ReadWrite)
+	if err != nil {
+		return fmt.Errorf("MapInternalForPMA(%d): %w", pageIdx, err)
+	}
+	buf := bytes.Repeat([]byte{fill}, hostarch.PageSize)
+	if _, err := safemem.CopySeq(bs, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(buf))); err != nil {
+		return fmt.Errorf("CopySeq(%d): %w", pageIdx, err)
+	}
+	return nil
+}
+
+func writeTestPage(t *testing.T, mf *MemoryFile, base uint64, pageIdx int, fill byte) {
+	t.Helper()
+	if err := writeTestPageErr(mf, base, pageIdx, fill); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readLiveMemoryRange(t *testing.T, mf *MemoryFile, fr memmap.FileRange) []byte {
+	t.Helper()
+	live := make([]byte, fr.Length())
+	bs, err := mf.MapInternalForPMA(fr, hostarch.Read)
+	if err != nil {
+		t.Fatalf("MapInternalForPMA(Read): %v", err)
+	}
+	if _, err := safemem.CopySeq(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(live)), bs); err != nil {
+		t.Fatalf("CopySeq(Read): %v", err)
+	}
+	return live
+}
+
+func TestStagedMemoryDeltaDiscardAndRetry(t *testing.T) {
+	dir := t.TempDir()
+	mf := newTestMemoryFile(t, filepath.Join(dir, "mf"), false)
+	defer mf.Destroy()
+	mf.EnableDirtyTracking()
+
+	// SetRestoreGeneration must NOT make CommitPendingMemoryDelta succeed as an
+	// idempotent replay before any staged commit occurred.
+	mf.SetRestoreGeneration("restored-G0")
+	if err := mf.CommitPendingMemoryDelta("restored-G0"); err == nil {
+		t.Fatal("CommitPendingMemoryDelta accepted a restore baseline without a prior staged commit")
+	}
+	mf.SetRestoreGeneration("")
+
+	// Allocate 5 pages: pages 0..3 non-zero, page 4 left zero (zeroLayout).
+	const numPages = 5
+	fr, err := mf.Allocate(numPages*hostarch.PageSize, AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.DecRef(fr)
+	for i := range 4 {
+		writeTestPage(t, mf, fr.Start, i, byte(0x10+i))
+	}
+
+	// First tracked capture G0 staged then discarded must strictly validate
+	// generation IDs, disarm write protection, and never expose unpublished G0.
+	g0Fail := &MemoryDelta{Generation: "G0"}
+	_ = captureTestPages(t, mf, g0Fail)
+	mf.StageMemoryDelta(g0Fail)
+	if !mf.DirtyWriteProtectionActive() {
+		t.Fatal("staged G0 did not arm write protection")
+	}
+	if err := mf.DiscardPendingMemoryDelta(""); err == nil {
+		t.Fatal("empty generation discarded staged G0")
+	}
+	if err := mf.DiscardPendingMemoryDelta("wrong-gen"); err == nil {
+		t.Fatal("wrong generation discarded staged G0")
+	}
+	if !mf.DirtyWriteProtectionActive() {
+		t.Fatal("rejected discards disarmed write protection")
+	}
+	if err := mf.DiscardPendingMemoryDelta("G0"); err != nil {
+		t.Fatalf("DiscardPendingMemoryDelta(G0): %v", err)
+	}
+	if err := mf.DiscardPendingMemoryDelta("G0"); err == nil {
+		t.Fatal("duplicate DiscardPendingMemoryDelta(G0) succeeded")
+	}
+	if mf.DirtyWriteProtectionActive() {
+		t.Fatal("discarded G0 left write protection armed without a committed baseline")
+	}
+	rogue := &MemoryDelta{Generation: "G1", Parent: "G0"}
+	_ = captureTestPages(t, mf, rogue)
+	if rogue.Parent != "" || len(rogue.Inherited) != 0 {
+		t.Fatalf("capture inherited from discarded G0: %+v", rogue)
+	}
+
+	// Commit G0 cleanly as the published parent baseline (4 non-zero + 1 zero page).
+	g0 := &MemoryDelta{Generation: "G0"}
+	g0Pages := captureTestPages(t, mf, g0)
+	if len(g0Pages) != 4*hostarch.PageSize {
+		t.Fatalf("G0 packed %d bytes, want %d (page 4 zero excluded)", len(g0Pages), 4*hostarch.PageSize)
+	}
+	mf.StageMemoryDelta(g0)
+	if err := mf.CommitPendingMemoryDelta(""); err == nil {
+		t.Fatal("empty generation committed staged G0")
+	}
+	if err := mf.CommitPendingMemoryDelta("wrong-gen"); err == nil {
+		t.Fatal("wrong generation committed staged G0")
+	}
+	if err := mf.CommitPendingMemoryDelta("G0"); err != nil {
+		t.Fatalf("CommitPendingMemoryDelta(G0): %v", err)
+	}
+	// Exact replay of just-committed G0 is idempotent before another stage starts.
+	if err := mf.CommitPendingMemoryDelta("G0"); err != nil {
+		t.Fatalf("idempotent replay CommitPendingMemoryDelta(G0): %v", err)
+	}
+	if err := mf.DiscardPendingMemoryDelta("G0"); err == nil {
+		t.Fatal("late DiscardPendingMemoryDelta(G0) succeeded after commit")
+	}
+
+	// Dirty page 1 before G1 attempt 1, then stage G1.
+	writeTestPage(t, mf, fr.Start, 1, 0xA1)
+	mf.MarkDirty(memmap.FileRange{Start: fr.Start + hostarch.PageSize, End: fr.Start + 2*hostarch.PageSize})
+	g1Attempt1 := &MemoryDelta{Generation: "G1", Parent: "G0"}
+	_ = captureTestPages(t, mf, g1Attempt1)
+	if g1Attempt1.Parent != "G0" {
+		t.Fatalf("attempt 1 parent = %q, want G0", g1Attempt1.Parent)
+	}
+	mf.StageMemoryDelta(g1Attempt1)
+	// Once G1 is staged, replaying G0 must fail without disturbing G1.
+	if err := mf.CommitPendingMemoryDelta("G0"); err == nil {
+		t.Fatal("stale CommitPendingMemoryDelta(G0) succeeded while G1 is staged")
+	}
+
+	// Guest dirties page 2 and turns preexisting zero page 4 non-zero during
+	// the host-side publication window before failure.
+	writeTestPage(t, mf, fr.Start, 2, 0xA2)
+	mf.MarkDirty(memmap.FileRange{Start: fr.Start + 2*hostarch.PageSize, End: fr.Start + 3*hostarch.PageSize})
+	writeTestPage(t, mf, fr.Start, 4, 0xA4)
+	mf.MarkDirty(memmap.FileRange{Start: fr.Start + 4*hostarch.PageSize, End: fr.Start + 5*hostarch.PageSize})
+
+	if err := mf.DiscardPendingMemoryDelta("G1"); err != nil {
+		t.Fatalf("DiscardPendingMemoryDelta(G1): %v", err)
+	}
+	// Even after discarding G1, stale replay of G0 must remain rejected.
+	if err := mf.CommitPendingMemoryDelta("G0"); err == nil {
+		t.Fatal("stale CommitPendingMemoryDelta(G0) succeeded after G1 was staged and discarded")
+	}
+	if !mf.DirtyWriteProtectionActive() {
+		t.Fatal("discarding G1 disarmed write protection despite committed parent G0")
+	}
+
+	// Retry G1 against G0 must inherit clean pages 0 and 3 from G0 and capture
+	// page 1 (pre-attempt-1), page 2 (in-window), and page 4 (preexisting zero
+	// dirtied in-window).
+	g1Retry := &MemoryDelta{Generation: "G1", Parent: "G0"}
+	g1RetryPacked := captureTestPages(t, mf, g1Retry)
+	if g1Retry.Parent != "G0" {
+		t.Fatalf("retry parent = %q, want G0", g1Retry.Parent)
+	}
+	if got := len(g1RetryPacked); got != 3*hostarch.PageSize {
+		t.Fatalf("retry packed %d bytes, want %d (pages 1, 2, 4)", got, 3*hostarch.PageSize)
+	}
+	gotG1 := composeDeltaPages(t, g0Pages, g1RetryPacked, g1Retry)
+	wantG1 := bytes.Join([][]byte{
+		bytes.Repeat([]byte{0x10}, hostarch.PageSize),
+		bytes.Repeat([]byte{0xA1}, hostarch.PageSize),
+		bytes.Repeat([]byte{0xA2}, hostarch.PageSize),
+		bytes.Repeat([]byte{0x13}, hostarch.PageSize),
+		bytes.Repeat([]byte{0xA4}, hostarch.PageSize),
+	}, nil)
+	if !bytes.Equal(gotG1, wantG1) {
+		t.Fatal("reconstructed G1 retry pages do not match live memory")
+	}
+
+	// Stage G1 again and leave it orphaned (simulating host SIGKILL before
+	// Commit/Discard). The next SaveTo must self-heal by clearing the orphaned
+	// pending delta while keeping G0 and all accumulated writes intact.
+	mf.StageMemoryDelta(g1Retry)
+	writeTestPage(t, mf, fr.Start, 0, 0xA0)
+	mf.MarkDirty(memmap.FileRange{Start: fr.Start, End: fr.Start + hostarch.PageSize})
+	g1OrphanHeal := &MemoryDelta{Generation: "G1-healed", Parent: "G0"}
+	g1HealPacked := captureTestPages(t, mf, g1OrphanHeal)
+	if g1OrphanHeal.Parent != "G0" {
+		t.Fatalf("orphan-healed parent = %q, want G0", g1OrphanHeal.Parent)
+	}
+	if got := len(g1HealPacked); got != 4*hostarch.PageSize {
+		t.Fatalf("orphan-healed packed %d bytes, want %d (pages 0, 1, 2, 4)", got, 4*hostarch.PageSize)
+	}
+	if err := mf.CommitPendingMemoryDelta("G1"); err == nil {
+		t.Fatal("stale orphaned G1 committed after subsequent SaveTo cleared it")
+	}
+	gotHeal := composeDeltaPages(t, g0Pages, g1HealPacked, g1OrphanHeal)
+	wantHeal := bytes.Join([][]byte{
+		bytes.Repeat([]byte{0xA0}, hostarch.PageSize),
+		bytes.Repeat([]byte{0xA1}, hostarch.PageSize),
+		bytes.Repeat([]byte{0xA2}, hostarch.PageSize),
+		bytes.Repeat([]byte{0x13}, hostarch.PageSize),
+		bytes.Repeat([]byte{0xA4}, hostarch.PageSize),
+	}, nil)
+	if !bytes.Equal(gotHeal, wantHeal) {
+		t.Fatal("orphan-healed pages do not match live memory")
+	}
+}
+
+func TestStagedMemoryDeltaCommitPreservesWindowWritesAndRaceSafety(t *testing.T) {
+	dir := t.TempDir()
+	mf := newTestMemoryFile(t, filepath.Join(dir, "mf"), false)
+	defer mf.Destroy()
+	mf.EnableDirtyTracking()
+
+	const numPages = 5
+	fr, err := mf.Allocate(numPages*hostarch.PageSize, AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.DecRef(fr)
+	for i := range numPages {
+		writeTestPage(t, mf, fr.Start, i, byte(0x20+i))
+	}
+
+	g0 := &MemoryDelta{Generation: "G0"}
+	g0Pages := captureTestPages(t, mf, g0)
+	mf.CommitMemoryDelta(g0)
+
+	// Dirty page 1 before G1.
+	writeTestPage(t, mf, fr.Start, 1, 0xB1)
+	mf.MarkDirty(memmap.FileRange{Start: fr.Start + hostarch.PageSize, End: fr.Start + 2*hostarch.PageSize})
+	g1 := &MemoryDelta{Generation: "G1", Parent: "G0"}
+	g1Packed := captureTestPages(t, mf, g1)
+	g1Pages := composeDeltaPages(t, g0Pages, g1Packed, g1)
+	mf.StageMemoryDelta(g1)
+
+	// Deterministic handshakes ensure concurrent background writes happen BOTH
+	// inside the staging window (before commit) AND after commit. All exit
+	// paths release waiters and deliver errors back to the main test goroutine.
+	inWindowDone := make(chan struct{})
+	commitDone := make(chan struct{})
+	postCommitDone := make(chan struct{})
+	bgErr := make(chan error, 1)
+	var inWindowOnce, postCommitOnce sync.Once
+	signalInWindow := func() { inWindowOnce.Do(func() { close(inWindowDone) }) }
+	signalPostCommit := func() { postCommitOnce.Do(func() { close(postCommitDone) }) }
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer signalInWindow()
+		defer signalPostCommit()
+
+		// Inside staging window: dirty page 2 and mark page 3 untracked-writable.
+		if err := writeTestPageErr(mf, fr.Start, 2, 0xB2); err != nil {
+			bgErr <- err
+			return
+		}
+		mf.MarkDirty(memmap.FileRange{Start: fr.Start + 2*hostarch.PageSize, End: fr.Start + 3*hostarch.PageSize})
+		if err := writeTestPageErr(mf, fr.Start, 3, 0xB3); err != nil {
+			bgErr <- err
+			return
+		}
+		mf.MarkUntrackedWritable(memmap.FileRange{Start: fr.Start + 3*hostarch.PageSize, End: fr.Start + 4*hostarch.PageSize})
+		signalInWindow()
+
+		<-commitDone
+		// Post-commit: dirty page 4 and reallocate page 3 (reclaiming its retained entry).
+		if err := writeTestPageErr(mf, fr.Start, 4, 0xB4); err != nil {
+			bgErr <- err
+			return
+		}
+		mf.MarkDirty(memmap.FileRange{Start: fr.Start + 4*hostarch.PageSize, End: fr.Start + 5*hostarch.PageSize})
+		if err := writeTestPageErr(mf, fr.Start, 3, 0xC3); err != nil {
+			bgErr <- err
+			return
+		}
+		mf.dirty.Reallocated(memmap.FileRange{Start: fr.Start + 3*hostarch.PageSize, End: fr.Start + 4*hostarch.PageSize})
+		signalPostCommit()
+	}()
+
+	<-inWindowDone
+	if err := mf.CommitPendingMemoryDelta(""); err == nil {
+		close(commitDone)
+		wg.Wait()
+		t.Fatal("committed empty generation")
+	}
+	if err := mf.CommitPendingMemoryDelta("wrong-gen"); err == nil {
+		close(commitDone)
+		wg.Wait()
+		t.Fatal("committed wrong generation")
+	}
+	if err := mf.CommitPendingMemoryDelta("G1"); err != nil {
+		close(commitDone)
+		wg.Wait()
+		t.Fatalf("CommitPendingMemoryDelta(G1): %v", err)
+	}
+	close(commitDone)
+	<-postCommitDone
+	wg.Wait()
+	select {
+	case err := <-bgErr:
+		t.Fatalf("background writer failed: %v", err)
+	default:
+	}
+
+	// G2 against G1 must inherit pages 0 and 1, and capture pages 2, 3, and 4.
+	g2 := &MemoryDelta{Generation: "G2", Parent: "G1"}
+	g2Packed := captureTestPages(t, mf, g2)
+	if g2.Parent != "G1" {
+		t.Fatalf("G2 parent = %q, want G1", g2.Parent)
+	}
+	if got := len(g2Packed); got != 3*hostarch.PageSize {
+		t.Fatalf("G2 packed %d bytes, want %d (pages 2, 3, 4)", got, 3*hostarch.PageSize)
+	}
+	gotG2 := composeDeltaPages(t, g1Pages, g2Packed, g2)
+	wantG2 := bytes.Join([][]byte{
+		bytes.Repeat([]byte{0x20}, hostarch.PageSize),
+		bytes.Repeat([]byte{0xB1}, hostarch.PageSize),
+		bytes.Repeat([]byte{0xB2}, hostarch.PageSize),
+		bytes.Repeat([]byte{0xC3}, hostarch.PageSize),
+		bytes.Repeat([]byte{0xB4}, hostarch.PageSize),
+	}, nil)
+	if !bytes.Equal(gotG2, wantG2) {
+		t.Fatal("reconstructed G2 pages lost writes from staging or post-commit window")
+	}
+	mf.CommitMemoryDelta(g2)
+
+	// Because Reallocated cleared page 3 from retained, G3 with no new writes
+	// must inherit ALL 5 pages cleanly from G2 (0 packed bytes).
+	g3 := &MemoryDelta{Generation: "G3", Parent: "G2"}
+	g3Packed := captureTestPages(t, mf, g3)
+	if g3.Parent != "G2" || len(g3Packed) != 0 {
+		t.Fatalf("G3 after retained reclamation: parent=%q packed=%d, want G2 and 0", g3.Parent, len(g3Packed))
+	}
+	if gotG3 := composeDeltaPages(t, gotG2, g3Packed, g3); !bytes.Equal(gotG3, wantG2) {
+		t.Fatal("reconstructed G3 pages differ from G2")
+	}
+}
+
+func TestStagedMemoryDeltaUnserializedConcurrentStress(t *testing.T) {
+	dir := t.TempDir()
+	mf := newTestMemoryFile(t, filepath.Join(dir, "mf"), false)
+	defer mf.Destroy()
+	mf.EnableDirtyTracking()
+
+	// 8 pages: workers mutate pages 0..5 while pages 6..7 remain untouched to
+	// verify clean inheritance alongside concurrent mutations.
+	const numPages = 8
+	fr, err := mf.Allocate(numPages*hostarch.PageSize, AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.DecRef(fr)
+	for i := range numPages {
+		writeTestPage(t, mf, fr.Start, i, byte(0x10+i))
+	}
+
+	g0 := &MemoryDelta{Generation: "G0"}
+	g0Pages := captureTestPages(t, mf, g0)
+	mf.CommitMemoryDelta(g0)
+
+	runConcurrentWriters := func(numWorkers int, rounds func(waitInterleaved func(string))) {
+		stop := make(chan struct{})
+		errCh := make(chan error, numWorkers)
+		var readyWG sync.WaitGroup
+		readyWG.Add(numWorkers)
+		writes := make([]atomic.Int64, numWorkers)
+		var wg sync.WaitGroup
+		for worker := range numWorkers {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				var readyOnce sync.Once
+				signalReady := func() { readyOnce.Do(func() { readyWG.Done() }) }
+				defer signalReady()
+
+				pA := w * 2
+				pB := w*2 + 1
+				frA := memmap.FileRange{
+					Start: fr.Start + uint64(pA)*hostarch.PageSize,
+					End:   fr.Start + uint64(pA+1)*hostarch.PageSize,
+				}
+				frB := memmap.FileRange{
+					Start: fr.Start + uint64(pB)*hostarch.PageSize,
+					End:   fr.Start + uint64(pB+1)*hostarch.PageSize,
+				}
+				for iter := 0; ; iter++ {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					fill := byte(0x40 + ((w*31 + iter) & 0x3f))
+					if err := writeTestPageErr(mf, fr.Start, pA, fill); err != nil {
+						errCh <- err
+						return
+					}
+					mf.MarkDirty(frA)
+					switch iter % 3 {
+					case 0:
+						if err := writeTestPageErr(mf, fr.Start, pB, fill^0x55); err != nil {
+							errCh <- err
+							return
+						}
+						mf.MarkUntrackedWritable(frB)
+					case 1:
+						mf.dirty.Reallocated(frB)
+					}
+					writes[w].Add(1)
+					signalReady()
+				}
+			}(worker)
+		}
+
+		readyWG.Wait()
+		before := make([]int64, numWorkers)
+		for i := range numWorkers {
+			before[i] = writes[i].Load()
+		}
+		waitInterleaved := func(label string) {
+			snap := make([]int64, numWorkers)
+			for i := range numWorkers {
+				snap[i] = writes[i].Load()
+			}
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				allAdvanced := true
+				for i := range numWorkers {
+					if writes[i].Load() <= snap[i] {
+						allAdvanced = false
+						break
+					}
+				}
+				if allAdvanced {
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+			cur := make([]int64, numWorkers)
+			for i := range numWorkers {
+				cur[i] = writes[i].Load()
+			}
+			t.Errorf("timed out waiting for all %d concurrent writers to advance during %s (before=%v after=%v)", numWorkers, label, snap, cur)
+		}
+		rounds(waitInterleaved)
+		// Snapshot writes immediately when rounds() returns (before stopping
+		// writers) so the assertion proves writes genuinely interleaved with
+		// the Stage/Commit/Discard transition loop.
+		afterRounds := make([]int64, numWorkers)
+		for i := range numWorkers {
+			afterRounds[i] = writes[i].Load()
+		}
+		close(stop)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("concurrent writer error: %v", err)
+		}
+		for i := range numWorkers {
+			if got := afterRounds[i] - before[i]; got <= 0 {
+				t.Fatalf("writer %d performed %d concurrent writes during transition rounds, want > 0", i, got)
+			}
+		}
+	}
+
+	// Phase A: unserialized Stage + Discard transitions under 3 continuous
+	// writers on pages 0..5. Before rebuilding any baseline, verify the live
+	// delta against G0 inherits untouched pages 6..7 and reconstructs exact
+	// live bytes without losing any concurrent write.
+	runConcurrentWriters(3, func(waitInterleaved func(string)) {
+		for round := 1; round <= 40; round++ {
+			gen := fmt.Sprintf("D%d", round)
+			mf.StageMemoryDelta(&MemoryDelta{Generation: gen, Parent: "G0"})
+			if round == 1 || round == 20 {
+				waitInterleaved(fmt.Sprintf("phase-A-%s", gen))
+			}
+			if err := mf.DiscardPendingMemoryDelta(gen); err != nil {
+				t.Errorf("round %d: DiscardPendingMemoryDelta(%q): %v", round, gen, err)
+				return
+			}
+		}
+	})
+	postDiscard := &MemoryDelta{Generation: "PostDiscard", Parent: "G0"}
+	postDiscardPacked := captureTestPages(t, mf, postDiscard)
+	if postDiscard.Parent != "G0" {
+		t.Fatalf("PostDiscard parent = %q, want G0", postDiscard.Parent)
+	}
+	var inheritedBytes uint64
+	for _, r := range postDiscard.Inherited {
+		inheritedBytes += r.Length
+	}
+	if inheritedBytes != 2*hostarch.PageSize {
+		t.Fatalf("PostDiscard inherited %d bytes, want %d (clean pages 6..7)", inheritedBytes, 2*hostarch.PageSize)
+	}
+	liveAfterDiscard := readLiveMemoryRange(t, mf, fr)
+	if got := composeDeltaPages(t, g0Pages, postDiscardPacked, postDiscard); !bytes.Equal(got, liveAfterDiscard) {
+		t.Fatal("PostDiscard reconstruction lost concurrent writes against G0")
+	}
+
+	// Phase B: unserialized alternating Stage/Commit/Discard transitions under
+	// continuous concurrent writers to stress lock/race safety.
+	committedGen := "G0"
+	runConcurrentWriters(3, func(waitInterleaved func(string)) {
+		for round := 1; round <= 40; round++ {
+			gen := fmt.Sprintf("S%d", round)
+			mf.StageMemoryDelta(&MemoryDelta{Generation: gen, Parent: committedGen})
+			if round == 1 || round == 20 {
+				waitInterleaved(fmt.Sprintf("phase-B-%s", gen))
+			}
+			if round%2 == 0 {
+				if err := mf.DiscardPendingMemoryDelta(gen); err != nil {
+					t.Errorf("round %d: DiscardPendingMemoryDelta(%q): %v", round, gen, err)
+					return
+				}
+			} else {
+				if err := mf.CommitPendingMemoryDelta(gen); err != nil {
+					t.Errorf("round %d: CommitPendingMemoryDelta(%q): %v", round, gen, err)
+					return
+				}
+				committedGen = gen
+			}
+		}
+	})
+
+	// Rebuild a clean baseline B1 and verify staged-discard-retry against B1.
+	baseline := &MemoryDelta{Generation: "B1"}
+	committedPages := captureTestPages(t, mf, baseline)
+	mf.CommitMemoryDelta(baseline)
+	live := readLiveMemoryRange(t, mf, fr)
+	if !bytes.Equal(committedPages, live) {
+		t.Fatal("baseline capture diverged from live MemoryFile bytes after concurrent stress")
+	}
+
+	writeTestPage(t, mf, fr.Start, 0, 0xEE)
+	mf.MarkDirty(memmap.FileRange{Start: fr.Start, End: fr.Start + hostarch.PageSize})
+	staged := &MemoryDelta{Generation: "B2", Parent: "B1"}
+	_ = captureTestPages(t, mf, staged)
+	mf.StageMemoryDelta(staged)
+	writeTestPage(t, mf, fr.Start, 1, 0xDD)
+	mf.MarkDirty(memmap.FileRange{Start: fr.Start + hostarch.PageSize, End: fr.Start + 2*hostarch.PageSize})
+	if err := mf.DiscardPendingMemoryDelta("B2"); err != nil {
+		t.Fatalf("DiscardPendingMemoryDelta(B2): %v", err)
+	}
+
+	retry := &MemoryDelta{Generation: "B2", Parent: "B1"}
+	retryPacked := captureTestPages(t, mf, retry)
+	if retry.Parent != "B1" {
+		t.Fatalf("retry parent = %q, want B1", retry.Parent)
+	}
+	gotRetry := composeDeltaPages(t, committedPages, retryPacked, retry)
+	copy(live[0:hostarch.PageSize], bytes.Repeat([]byte{0xEE}, hostarch.PageSize))
+	copy(live[hostarch.PageSize:2*hostarch.PageSize], bytes.Repeat([]byte{0xDD}, hostarch.PageSize))
+	if !bytes.Equal(gotRetry, live) {
+		t.Fatal("retried capture after stress+discard does not match live MemoryFile bytes")
+	}
+}
+
+func TestStagedMemoryDeltaFirstStageAbandonedDisarmsOnInheritedRuns(t *testing.T) {
+	mf := newTestMemoryFile(t, filepath.Join(t.TempDir(), "mf"), false)
+	defer mf.Destroy()
+	mf.EnableDirtyTracking()
+
+	fr, err := mf.Allocate(4*hostarch.PageSize, AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.DecRef(fr)
+	for i := range 4 {
+		writeTestPage(t, mf, fr.Start, i, byte(0x10+i))
+	}
+
+	if mf.dirty.armed.Load() {
+		t.Fatal("fresh MemoryFile armed before first stage")
+	}
+	g0 := &MemoryDelta{Generation: "G0"}
+	_ = captureTestPages(t, mf, g0)
+	mf.StageMemoryDelta(g0)
+	if !mf.dirty.armed.Load() {
+		t.Fatal("MemoryFile not armed after first StageMemoryDelta")
+	}
+	// Host dies before Commit/Discard; next capture enters inheritedRuns and
+	// then fails before Stage/Commit. Self-healing must clear pending AND
+	// disarm write-protection because no committed baseline exists.
+	retry := &MemoryDelta{Generation: "G0-retry", Parent: "G0"}
+	inh, zeroInh := mf.dirty.inheritedRuns(retry)
+	if retry.Parent != "" || len(inh) != 0 || len(zeroInh) != 0 {
+		t.Fatalf("unexpected inheritance after abandoned first stage: parent=%q inh=%v zero=%v", retry.Parent, inh, zeroInh)
+	}
+	if mf.dirty.armed.Load() {
+		t.Fatal("MemoryFile remained armed after self-healing abandoned first stage with empty committed generation")
 	}
 }

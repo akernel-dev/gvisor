@@ -216,6 +216,19 @@ func (t *Task) StartTime() ktime.Time {
 	return t.startTime
 }
 
+// OOMResidentSize returns a snapshot of the task's RSS in bytes for OOM
+// scoring. As in MaxRSS, the MM may be replaced or torn down between the
+// two locks. ResidentSetSize reads only the MM's protected RSS counter.
+func (t *Task) OOMResidentSize() uint64 {
+	t.mu.Lock()
+	mm := t.MemoryManager()
+	t.mu.Unlock()
+	if mm == nil {
+		return 0
+	}
+	return mm.ResidentSetSize()
+}
+
 // MaxRSS returns the maximum resident set size of the task in bytes. which
 // should be one of RUSAGE_SELF, RUSAGE_CHILDREN, RUSAGE_THREAD, or
 // RUSAGE_BOTH. See getrusage(2) for documentation on the behavior of these

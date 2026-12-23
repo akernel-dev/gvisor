@@ -313,7 +313,10 @@ func (c *cgroup) RmDir(ctx context.Context, name string, child kernfs.Inode) err
 	c.InodeAttrs.DecLinks()
 
 	delete(c.children, childCgroup)
-	childCgroup.deleted.Store(true) // +checklocksforce: c.fs.treeMu is locked
+	childCgroup.deleted.Store(true)                                 // +checklocksforce: c.fs.treeMu is locked
+	if mem := childCgroup.ctrls[kernel.Cgroup2Memory]; mem != nil { // +checklocksforce: c.fs.treeMu is locked
+		mem.detach()
+	}
 
 	// Walk up the ancestry to keep nrDescendants up to date.
 	for curr := c; curr != nil; curr = curr.parent {
@@ -694,10 +697,16 @@ func (c *cgroup) CanEnter(ctx context.Context, t *kernel.Task) (func(), func(), 
 		// or a concurrent thaw could miss t and never freeze it.
 		delta, creditCg := t.ApplyFreezeTasksLocked(c, c.freezeOrderedLocked())
 		applyFreezeCreditDeltaLocked(ctx, delta, creditCg, true)
+		// Memory has no canEnter reservation. Publish its current owner
+		// under the same lock as updateTaskMemoryCgIDsLocked so a racing
+		// controller change cannot leave t using an obsolete memory ID.
+		if mem := c.memoryController(); mem != nil {
+			mem.enter(ctx, t)
+		}
 		c.fs.tasksMu.Unlock()
 
-		for _, ctrl := range curSet {
-			if ctrl != nil {
+		for i, ctrl := range curSet {
+			if ctrl != nil && i != int(kernel.Cgroup2Memory) {
 				ctrl.enter(ctx, t)
 			}
 		}
@@ -1361,7 +1370,7 @@ func (c *cgroup) stealController(ctx context.Context, cType kernel.Cgroup2Ctrl) 
 	if c.parent != nil {
 		panic("Unified cgroups inconsistency: stealController called on non-root")
 	}
-	if c.subtreeCtrls[cType] {
+	if c.subtreeCtrls[cType] || (cType == kernel.Cgroup2Memory && c.fs.accounting != nil) {
 		return linuxerr.EBUSY
 	}
 
@@ -1417,13 +1426,18 @@ func (c *cgroup) returnController(ctx context.Context, cType kernel.Cgroup2Ctrl)
 // +checklocks:c.fs.treeMu
 // +checklocks:c.fs.tasksMu
 func (c *cgroup) updateTaskMemoryCgIDsLocked() {
-	var memCgID uint32
-	if mem := c.closestCtrls.Load()[kernel.Cgroup2Memory]; mem != nil {
-		memCgID = mem.(*memory).id
-	}
+	memCgID := c.MemoryCgroupID()
 	for t := range c.tasks {
 		t.SetMemCgID(memCgID)
 	}
+}
+
+// MemoryCgroupID implements kernel.Cgroup2.MemoryCgroupID.
+func (c *cgroup) MemoryCgroupID() uint32 {
+	if mem := c.closestCtrls.Load()[kernel.Cgroup2Memory]; mem != nil {
+		return mem.(*memory).id
+	}
+	return 0
 }
 
 // ReadControl implements kernel.Cgroup2.ReadControl.
@@ -1432,6 +1446,9 @@ func (c *cgroup) ReadControl(ctx context.Context, name string) (string, error) {
 	// The true root cgroup does not expose memory.current as a file, but
 	// external queries of the root's usage are still answered here.
 	if c.parent == nil && name == "memory.current" {
+		if a := c.fs.accounting; a != nil {
+			return fmt.Sprintf("%d\n", a.current(c.MemoryCgroupID())), nil
+		}
 		memCgIDs := make(map[uint32]struct{})
 		c.fs.treeMu.RLock()
 		collectMemCgIDs(c, memCgIDs)

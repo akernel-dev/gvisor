@@ -866,6 +866,53 @@ func (d *dentry) InvalidateUnsavable(ctx context.Context) error {
 	return nil
 }
 
+// EvictCgroupCache reclaims clean, unmapped pages charged to ids. Avoid
+// blocking a fault on gofer I/O, including I/O holding the inode locks.
+func (i *inode) EvictCgroupCache(ctx context.Context, ids map[uint32]struct{}) {
+	if !i.mapsMu.TryLock() {
+		return
+	}
+	defer i.mapsMu.Unlock() // +checklocksforce: TryLock succeeded.
+	if !i.dataMu.TryLock() {
+		return
+	}
+	defer i.dataMu.Unlock() // +checklocksforce: TryLock succeeded.
+
+	mf := i.fs.mf
+	for gap := i.mappings.FirstGap(); gap.Ok(); gap = gap.NextGap() {
+		for clean := i.dirty.LowerBoundGap(gap.Start()); clean.Ok() && clean.Start() < gap.End(); clean = clean.NextGap() {
+			mr := gap.Range().Intersect(clean.Range())
+			// Dirty regions can be byte-granular. Preserve the entire page
+			// even when only one byte still needs writeback.
+			start, ok := hostarch.PageRoundUp(mr.Start)
+			end := hostarch.PageRoundDown(mr.End)
+			if !ok || start >= end {
+				continue
+			}
+			mr = memmap.MappableRange{Start: start, End: end}
+			for seg := i.cache.LowerBoundSegment(start); seg.Ok() && seg.Start() < end; {
+				if ctx.Err() != nil {
+					return
+				}
+				cached := seg.Range().Intersect(mr)
+				drop, ok := mf.TakeCgroupCacheRange(i, cached, seg.FileRangeOf(cached), ids)
+				if !ok {
+					seg = seg.NextSegment()
+					continue
+				}
+				i.cache.Drop(drop, mf)
+				if i.cache.IsEmpty() {
+					// Read-ahead can register gaps beyond the cached extent.
+					mf.MarkAllUnevictable(i)
+					return
+				}
+				// Drop invalidates iterators and may split this cache segment.
+				seg = i.cache.LowerBoundSegment(drop.End)
+			}
+		}
+	}
+}
+
 // Evict implements pgalloc.EvictableMemoryUser.Evict.
 func (i *inode) Evict(ctx context.Context, er pgalloc.EvictableRange) {
 	mr := memmap.MappableRange{er.Start, er.End}

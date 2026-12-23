@@ -1506,7 +1506,16 @@ func (ctx *createProcessContext) getMemoryCgroupID() uint32 {
 			}
 		}
 	}
-	return InvalidCgroupID
+	// The executable and its stack are populated before TaskSet.newTask
+	// commits the task's cgroup membership. Mirror its choice of v2 node.
+	if cg := ctx.args.InitialCgroupV2; cg != nil {
+		return cg.MemoryCgroupID()
+	}
+	ns := ctx.args.CgroupNamespace
+	if ns == nil {
+		ns = ctx.kernel.RootCgroupNamespace()
+	}
+	return ns.Root().MemoryCgroupID()
 }
 
 // CreateProcess creates a new task in a new thread group with the given

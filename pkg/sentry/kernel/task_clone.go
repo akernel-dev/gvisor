@@ -314,7 +314,10 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 			t.tg.pidns.owner.mu.RUnlock()
 		}
 		tg = t.k.NewThreadGroup(pidns, sh, termSig, tg.limits.GetCopy())
+		t.tg.signalHandlers.mu.Lock()
 		tg.oomScoreAdj = atomicbitops.FromInt32(t.tg.oomScoreAdj.Load())
+		tg.oomScoreAdjMin = t.tg.oomScoreAdjMin
+		t.tg.signalHandlers.mu.Unlock()
 		tg.coredumpFilter = atomicbitops.FromUint32(t.tg.coredumpFilter.Load())
 		rseqAddr = t.rseqAddr
 		rseqSignature = t.rseqSignature

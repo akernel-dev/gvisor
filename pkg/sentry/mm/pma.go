@@ -262,6 +262,11 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 
 	// Limit the range we allocate to ar, aligned to hugepage boundaries.
 	hugeMaskAR := hugepageAligned(ar)
+	// With allocation-based cgroup limits, speculative pages would consume
+	// budget even when an application never touches them.
+	if mm.mf.InSandboxOOMKillerEnabled() {
+		hugeMaskAR = ar
+	}
 	// The range in which we iterate vmas and pmas is still limited to ar, to
 	// ensure that we don't allocate or COW-break a pma we don't need.
 	pseg, pgap := mm.pmas.Find(ar.Start)
@@ -463,6 +468,9 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						// Hugepage-align the range to be copied, for the same
 						// reasons as for private anonymous allocations.
 						copyAR = pseg.Range().Intersect(hugeMaskAR)
+					}
+					if mm.mf.InSandboxOOMKillerEnabled() {
+						copyAR = copyAR.Intersect(ar)
 					}
 					// Get internal mappings from the pma to copy from.
 					if err := pseg.getInternalMappingsLocked(); err != nil {

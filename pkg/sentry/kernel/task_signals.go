@@ -446,6 +446,38 @@ func (tg *ThreadGroup) SendSignal(info *linux.SignalInfo) error {
 	return tg.leader.sendSignalLocked(info, true /* group */)
 }
 
+// OOMKilled reports whether the in-sandbox OOM killer initiated tg's exit.
+func (tg *ThreadGroup) OOMKilled() bool {
+	return tg.oomKilled.Load()
+}
+
+// SendOOMKill sends a privileged SIGKILL if tg is still an eligible OOM
+// victim. It returns true only for a newly initiated group exit. Callers
+// can hold the cgroup membership lock to exclude migrations, so this must
+// not acquire the TaskSet mutex.
+func (tg *ThreadGroup) SendOOMKill() bool {
+	sh := tg.signalLock()
+	defer sh.mu.Unlock()
+	if tg.exiting || tg.oomScoreAdj.Load() == -1000 || (tg.pidns == tg.pidns.Root() && tg.ID() == initTID) {
+		return false
+	}
+	// The leader can have exited with other threads still alive. The signal
+	// mutex stabilizes the task list and serializes with SetOOMScoreAdj.
+	for t := tg.tasks.Front(); t != nil; t = t.Next() {
+		if t.ExitState() != TaskExitNone || t.killedLocked() {
+			continue
+		}
+		// signalLock returned tg's current handler with sh.mu held, as in
+		// SendGroupSignal. SIGKILL sets tg.exiting synchronously.
+		if err := t.sendSignalLocked(SignalInfoPriv(linux.SIGKILL), true /* group */); err != nil || !tg.exiting { // +checklocksignore
+			return false
+		}
+		tg.oomKilled.Store(true)
+		return true
+	}
+	return false
+}
+
 // +checklocks:t.tg.signalHandlers.mu
 func (t *Task) sendSignalLocked(info *linux.SignalInfo, group bool) error {
 	return t.sendSignalTimerLocked(info, group, nil)

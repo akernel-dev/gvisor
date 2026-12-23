@@ -111,6 +111,10 @@ func (s *FileRangeSet) PagesToFill(required, optional memmap.MappableRange) uint
 //   - optional.IsSupersetOf(required).
 //   - required and optional must be page-aligned.
 func (s *FileRangeSet) Fill(ctx context.Context, required, optional memmap.MappableRange, fileSize uint64, mf *pgalloc.MemoryFile, opts pgalloc.AllocOpts, readAt func(ctx context.Context, dsts safemem.BlockSeq, offset uint64) (uint64, error)) (uint64, error) {
+	// Do not reject a required page because of speculative read-ahead.
+	if mf.InSandboxOOMKillerEnabled() {
+		optional = required
+	}
 	gap := s.LowerBoundGap(required.Start)
 	var pagesAlloced uint64
 	for gap.Ok() && gap.Start() < required.End {

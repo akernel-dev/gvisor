@@ -18,6 +18,8 @@ go_library(
         "event.go",
         "filesystem.go",
         "memory.go",
+        "memory_accounting.go",
+        "memory_oom.go",
         "pids.go",
         "pids_mutex.go",
         "save_restore.go",
@@ -38,6 +40,7 @@ go_library(
         "//pkg/sentry/fsimpl/kernfs",
         "//pkg/sentry/kernel",
         "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/pgalloc",
         "//pkg/sentry/usage",
         "//pkg/sentry/vfs",
         "//pkg/sentry/vfs/memxattr",
@@ -51,11 +54,19 @@ go_library(
 go_test(
     name = "cgroup2fs_test",
     size = "small",
-    srcs = ["cgroup_freeze_credit_test.go"],
+    srcs = [
+        "cgroup_freeze_credit_test.go",
+        "memory_oom_test.go",
+    ],
     embed = [":cgroup2fs"],
     deps = [
         "//pkg/context",
+        "//pkg/errors/linuxerr",
+        "//pkg/hostarch",
         "//pkg/sentry/kernel",
+        "//pkg/sentry/memmap",
+        "//pkg/sentry/pgalloc",
+        "//pkg/sentry/usage",
     ],
 )
 

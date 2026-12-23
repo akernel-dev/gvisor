@@ -947,11 +947,20 @@ func (t *Task) OOMScoreAdj() int32 {
 	return t.tg.oomScoreAdj.Load()
 }
 
-// SetOOMScoreAdj sets the task's thread group's OOM score adjustment. The
-// value should be between -1000 and 1000 inclusive.
-func (t *Task) SetOOMScoreAdj(adj int32) error {
+// SetOOMScoreAdj sets the task's thread group's OOM score adjustment.
+// As in Linux fs/proc/base.c:__set_oom_adj, only a privileged caller may
+// lower it below the value last set by a privileged caller.
+func (t *Task) SetOOMScoreAdj(adj int32, creds *auth.Credentials) error {
 	if adj > 1000 || adj < -1000 {
 		return linuxerr.EINVAL
+	}
+	privileged := creds.HasRootCapability(linux.CAP_SYS_RESOURCE)
+	sh := t.tg.signalLock()
+	defer sh.mu.Unlock()
+	if privileged {
+		t.tg.oomScoreAdjMin = adj
+	} else if adj < t.tg.oomScoreAdjMin {
+		return linuxerr.EACCES
 	}
 	t.tg.oomScoreAdj.Store(adj)
 	return nil

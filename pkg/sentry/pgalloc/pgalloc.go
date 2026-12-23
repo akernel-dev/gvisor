@@ -34,6 +34,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
@@ -46,6 +47,32 @@ import (
 )
 
 const pagesPerHugePage = hostarch.HugePageSize / hostarch.PageSize
+
+// MemoryCgroupLimitError identifies the original charge and the ancestor
+// that rejected it. Never infer the OOM domain from a task's later location.
+type MemoryCgroupLimitError struct {
+	Owner, Domain uint32
+	Bytes         uint64
+}
+
+func (*MemoryCgroupLimitError) Error() string { return "memory cgroup limit exceeded" }
+
+func init() {
+	// Non-faulting allocation paths may propagate this error to userspace.
+	linuxerr.AddErrorUnwrapper(func(err error) (*errors.Error, bool) {
+		_, ok := err.(*MemoryCgroupLimitError)
+		return linuxerr.ENOMEM, ok
+	})
+}
+
+// MemoryCgroupAccounting accounts live allocations, independently of host
+// page commitment. Both methods run under MemoryFile.mu and must not block
+// on reclaim, signal delivery, the cgroup tree, or any memory manager lock.
+type MemoryCgroupAccounting interface {
+	// TryCharge returns the rejecting controller's ID, or zero on success.
+	TryCharge(id uint32, bytes uint64) uint32
+	Uncharge(id uint32, bytes uint64)
+}
 
 // MemoryFile is a memmap.File whose pages may be allocated to arbitrary
 // users.
@@ -169,6 +196,7 @@ type MemoryFile struct {
 	//
 	// All of these fields are protected by mu.
 	memAcct             memAcctSet
+	cgroups             MemoryCgroupAccounting // protected by mu
 	knownCommittedBytes uint64
 	commitSeq           uint64
 	nextCommitScan      time.Time
@@ -362,6 +390,10 @@ type evictableMemoryUserInfo struct {
 
 // MemoryFileOpts provides options to NewMemoryFile.
 type MemoryFileOpts struct {
+	// InSandboxOOMKiller enables synchronous memory cgroup admission for
+	// the primary application MemoryFile.
+	InSandboxOOMKiller bool
+
 	// DelayedEviction controls the extent to which the MemoryFile may delay
 	// eviction of evictable allocations.
 	DelayedEviction DelayedEvictionType
@@ -764,6 +796,21 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange, 
 	return fr, nil
 }
 
+// InSandboxOOMKillerEnabled reports whether allocations are limited by
+// in-sandbox memory cgroups.
+func (f *MemoryFile) InSandboxOOMKillerEnabled() bool {
+	return f.opts.InSandboxOOMKiller
+}
+
+// SetMemoryCgroupAccounting connects the controller during boot or restore,
+// before application tasks run. The controller's counters are checkpointed
+// with the cgroup hierarchy, not rebuilt from host residency information.
+func (f *MemoryFile) SetMemoryCgroupAccounting(cgroups MemoryCgroupAccounting) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cgroups = cgroups
+}
+
 func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.FileRange, err error) {
 	unwaste := &f.unwasteSmall
 	unfree := &f.unfreeSmall
@@ -775,6 +822,13 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	// Charge both new and recycled ranges. DecRef returns the charge as
+	// soon as the last reference disappears, before recycling is possible.
+	if id := alloc.opts.MemCgID; f.cgroups != nil && id != 0 {
+		if domain := f.cgroups.TryCharge(id, alloc.length); domain != 0 {
+			return memmap.FileRange{}, &MemoryCgroupLimitError{Owner: id, Domain: domain, Bytes: alloc.length}
+		}
+	}
 	if alloc.willCommit {
 		// Try to recycle waste pages, since this avoids the overhead of
 		// decommitting and then committing them again.
@@ -846,6 +900,9 @@ retryFree:
 		// Extend the file to create more chunks.
 		err = f.extendChunksLocked(alloc)
 		if err != nil {
+			if id := alloc.opts.MemCgID; f.cgroups != nil && id != 0 {
+				f.cgroups.Uncharge(id, alloc.length)
+			}
 			return
 		}
 		// Retry the allocation using new chunks.
@@ -1263,6 +1320,9 @@ func (f *MemoryFile) DecRef(fr memmap.FileRange) {
 				// released.
 				f.memAcct.MutateFullRange(wasteFR, func(maseg memAcctIterator) bool {
 					ma := maseg.ValuePtr()
+					if f.cgroups != nil && ma.memCgID != 0 {
+						f.cgroups.Uncharge(ma.memCgID, maseg.Range().Length())
+					}
 					if !f.opts.DisableMemoryAccounting && ma.knownCommitted {
 						usage.MemoryAccounting.Move(maseg.Range().Length(), usage.System, ma.kind, ma.memCgID)
 					}

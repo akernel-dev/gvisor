@@ -61,48 +61,38 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
 		// while doing so causes problems.
 		platformEffect = memmap.PlatformEffectPopulate
 	}
-	// By default, map entire pmas at a time, under the assumption that there
-	// is no cost to mapping more of a pma than necessary.
-	mapAR := hostarch.AddrRange{0, ^hostarch.Addr(hostarch.PageSize - 1)}
-	setMapUnit := func(mapUnit uint64) {
-		mapMask := hostarch.Addr(mapUnit - 1)
-		mapAR.Start = ar.Start &^ mapMask
-		// If rounding ar.End up overflows, just keep the existing mapAR.End.
-		if end := (ar.End + mapMask) &^ mapMask; end >= ar.End {
-			mapAR.End = end
-		}
-	}
-	if platformEffect != memmap.PlatformEffectDefault {
-		// When explicitly committing, only map ar, since overmapping may incur
-		// unexpected resource usage. When explicitly populating, do the same
-		// since an underlying device file may be sensitive to the mapped
-		// range.
-		mapAR = ar
-	} else if mapUnit := mm.p.MapUnit(); mapUnit != 0 {
-		// Limit the range we map to ar, aligned to mapUnit.
-		setMapUnit(mapUnit)
-	} else if mf, ok := pseg.ValuePtr().file.(*pgalloc.MemoryFile); ok && mf.UsesLazyFilestore() {
-		// Leave unrequested pages unmapped so their first access can fault
-		// back to the Sentry instead of exposing empty local backing.
-		mapAR = ar
-	} else if mf, ok := pseg.ValuePtr().file.(*pgalloc.MemoryFile); ok && mf.IsAsyncLoading() {
-		// Impose an arbitrary mapUnit in order to avoid calling
-		// platform.AddressSpace.MapFile() => mf.DataFD() or mf.MapInternal()
-		// with unnecessarily large ranges, resulting in unnecessarily long
-		// waits.
-		setMapUnit(32 << 20)
-	}
-	if checkInvariants {
-		if !mapAR.IsSupersetOf(ar) {
-			panic(fmt.Sprintf("mapAR %#v is not a superset of ar %#v", mapAR, ar))
-		}
-	}
-
-	// Since this checks ar.End and not mapAR.End, we will never map a pma that
-	// is not required.
+	// Only map PMAs overlapping ar. Adjacent PMAs can have different
+	// backing files, so decide how far to overmap each one separately.
 	for pseg.Ok() && pseg.Start() < ar.End {
 		pma := pseg.ValuePtr()
 		pmaAR := pseg.Range()
+		mf, _ := pma.file.(*pgalloc.MemoryFile)
+		mapAR := hostarch.AddrRange{0, ^hostarch.Addr(hostarch.PageSize - 1)}
+		if platformEffect != memmap.PlatformEffectDefault || (mf != nil && mf.UsesLazyFilestore()) {
+			// Explicit population can incur resource costs. Lazy filestores
+			// must fault on unrequested pages to populate local backing.
+			mapAR = ar
+		} else {
+			unit := mm.p.MapUnit()
+			if mf != nil {
+				// MapFile awaits the entire range, even on a platform
+				// that would normally map a larger window.
+				if limit := mf.AsyncLoadMapUnit(); limit != 0 && (unit == 0 || limit < unit) {
+					unit = limit
+				}
+			}
+			if unit != 0 {
+				mask := hostarch.Addr(unit - 1)
+				mapAR.Start = ar.Start &^ mask
+				// Keep the maximum end if rounding up overflows.
+				if end := (ar.End + mask) &^ mask; end >= ar.End {
+					mapAR.End = end
+				}
+			}
+		}
+		if checkInvariants && !mapAR.IsSupersetOf(ar) {
+			panic(fmt.Sprintf("mapAR %#v is not a superset of ar %#v", mapAR, ar))
+		}
 		pmaMapAR := pmaAR.Intersect(mapAR)
 		perms := pma.effectivePerms
 		if pma.needCOW {

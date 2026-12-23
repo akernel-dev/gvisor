@@ -36,6 +36,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fscheckpoint"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/erofs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netstack"
 	"gvisor.dev/gvisor/pkg/sentry/socket/plugin"
@@ -661,7 +662,7 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error) 
 		return err
 	}
 
-	stateFile, pagesMetadata, pagesFile, err := getRestoreReaders(o)
+	stateFile, pagesMetadata, pagesFile, err := getRestoreReaders(o, cm.l.root.conf)
 	if err != nil {
 		return err
 	}
@@ -704,7 +705,11 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error) 
 	timer.Reached("created MemoryFile")
 
 	if o.HavePagesFile {
-		cm.restorer.asyncMFLoader = kernel.NewAsyncMFLoader(pagesMetadata, pagesFile, cm.restorer.mainMF, timer.Fork("PagesFileLoader")) // transfers ownership
+		// This immediately starts loading the main MemoryFile asynchronously.
+		cm.restorer.asyncMFLoader = kernel.NewAsyncMFLoaderWithOptions(pagesMetadata, pagesFile, cm.restorer.mainMF, timer.Fork("PagesFileLoader"), pgalloc.AsyncPagesFileLoadOptions{
+			Prefetch: cm.l.root.conf.RestorePagePrefetch != "none" || !o.Background,
+			MapUnit:  cm.l.root.conf.RestoreMapUnit,
+		}) // transfers ownership
 		pagesMetadata = nil
 		pagesFile = nil
 		timer.Reached("created async MF loader")
@@ -766,14 +771,14 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error) 
 	return nil
 }
 
-func getRestoreReaders(o *RestoreOpts) (io.ReadCloser, io.ReadCloser, stateio.AsyncReader, error) {
+func getRestoreReaders(o *RestoreOpts, conf *config.Config) (io.ReadCloser, io.ReadCloser, stateio.AsyncReader, error) {
 	if o.UseCheckpointGofer {
 		return getRestoreReadersForCheckpointGofer(o)
 	}
-	return getRestoreReadersForLocalCheckpointFiles(o)
+	return getRestoreReadersForLocalCheckpointFiles(o, conf)
 }
 
-func getRestoreReadersForLocalCheckpointFiles(o *RestoreOpts) (io.ReadCloser, io.ReadCloser, stateio.AsyncReader, error) {
+func getRestoreReadersForLocalCheckpointFiles(o *RestoreOpts, conf *config.Config) (io.ReadCloser, io.ReadCloser, stateio.AsyncReader, error) {
 	stateFile, err := o.ReleaseFD(0)
 	if err != nil {
 		return nil, nil, nil, err
@@ -806,9 +811,10 @@ func getRestoreReadersForLocalCheckpointFiles(o *RestoreOpts) (io.ReadCloser, io
 	// pagesMetadataFile to avoid making one syscall per read. For the state
 	// file, this buffering is handled by statefile.NewReader() =>
 	// compressio.Reader or compressio.NewSimpleReader().
+	maxReadBytes, maxParallel := conf.RestorePageReadParams()
 	return stateFile,
 		stateio.NewBufioReadCloser(pagesMetadataFile),
-		stateio.NewPagesFileFDReaderDefault(int32(pagesFile.Release())),
+		stateio.NewPagesFileFDReader(int32(pagesFile.Release()), maxReadBytes, maxParallel),
 		nil
 }
 
@@ -866,11 +872,11 @@ func (cm *containerManager) onRestoreFailed(err error) {
 	cm.l.state = restoreFailed
 	cm.l.restoreErr = err
 	r := cm.restorer
-	if r != nil {
-		r.closeFilestoreBaselines()
-	}
 	cm.restorer = nil
 	cm.l.mu.Unlock()
+	if r != nil {
+		r.abort()
+	}
 	cm.l.restoreDone.Broadcast()
 }
 
@@ -928,7 +934,13 @@ func (cm *containerManager) RestoreSubcontainer(args *StartArgs, _ *struct{}) (r
 	specutils.LogSpecDebug(args.Spec, args.Conf.OCISeccomp)
 
 	goferFiles := args.Files
-	var stdios []*fd.FD
+	var stdios, goferFilestoreFDs, goferFDs []*fd.FD
+	var devGoferFD *fd.FD
+	defer func() {
+		if retErr != nil {
+			closeRestoreFDs(stdios, goferFDs, goferFilestoreFDs, devGoferFD)
+		}
+	}()
 	if !args.Spec.Process.Terminal {
 		// When not using a terminal, stdios come as the first 3 files in the
 		// payload.
@@ -940,7 +952,6 @@ func (cm *containerManager) RestoreSubcontainer(args *StartArgs, _ *struct{}) (r
 		goferFiles = goferFiles[3:]
 	}
 
-	var goferFilestoreFDs []*fd.FD
 	for i := 0; i < args.NumGoferFilestoreFDs; i++ {
 		overlayFilestoreFD, err := fd.NewFromFile(goferFiles[i])
 		if err != nil {
@@ -950,7 +961,6 @@ func (cm *containerManager) RestoreSubcontainer(args *StartArgs, _ *struct{}) (r
 	}
 	goferFiles = goferFiles[args.NumGoferFilestoreFDs:]
 
-	var devGoferFD *fd.FD
 	if args.IsDevIoFilePresent {
 		var err error
 		devGoferFD, err = fd.NewFromFile(goferFiles[0])
@@ -960,7 +970,8 @@ func (cm *containerManager) RestoreSubcontainer(args *StartArgs, _ *struct{}) (r
 		goferFiles = goferFiles[1:]
 	}
 
-	goferFDs, err := fd.NewFromFiles(goferFiles)
+	var err error
+	goferFDs, err = fd.NewFromFiles(goferFiles)
 	if err != nil {
 		return fmt.Errorf("error dup'ing gofer files: %w", err)
 	}
@@ -1021,6 +1032,13 @@ func (cm *containerManager) WaitCheckpoint(*struct{}, *struct{}) error {
 
 func (cm *containerManager) WaitRestore(*struct{}, *struct{}) error {
 	log.Debugf("containerManager.WaitRestore")
+	// An explicit completion wait must finish even if some application pages
+	// are never accessed. Internal postRestore.Wait remains passive.
+	cm.l.mu.Lock()
+	if cm.restorer != nil && cm.restorer.asyncMFLoader != nil {
+		cm.restorer.asyncMFLoader.PrefetchAll()
+	}
+	cm.l.mu.Unlock()
 	err := cm.l.waitRestore()
 	log.Debugf("containerManager.WaitRestore done, err = %v", err)
 	return err

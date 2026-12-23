@@ -193,6 +193,8 @@ type MemoryFile struct {
 	// destroyed is set by Destroy to instruct the releaser goroutine to
 	// release all MemoryFile resources and exit. destroyed is protected by mu.
 	destroyed bool
+	// destroyDone, if set during rollback, joins the releaser.
+	destroyDone chan struct{}
 
 	// contentExternal is set when SaveTo() has been called with
 	// ExternalContent, i.e. page contents were intentionally left in the
@@ -219,6 +221,11 @@ type MemoryFile struct {
 	// If asyncPageLoad is non-nil, it tracks the state of in-progress or
 	// failed async page loading.
 	asyncPageLoad atomic.Pointer[asyncMemoryFileLoad]
+
+	// saving excludes new speculative page references under mu. prefetchRefs
+	// counts coalesced ranges until DecRef, even after asyncPageLoad clears.
+	saving       bool
+	prefetchRefs sync.WaitGroup
 
 	// lazy is immutable after creation, and non-nil on a layered restore.
 	lazy *lazyFilestore
@@ -527,6 +534,41 @@ func (f *MemoryFile) initFields() {
 	f.chunks.Store(&chunks)
 }
 
+// DiscardRestore synchronously destroys an orphaned restore target. Unlike
+// Destroy, this abandons imported allocations whose owners were never restored.
+// The caller must have stopped metadata loading and excluded all users.
+func (f *MemoryFile) DiscardRestore() {
+	// Split filesystem restores may use a separate shared page loader.
+	f.pausePrefetch()
+	if amfl := f.asyncPageLoad.Load(); amfl != nil {
+		if err := f.AwaitLoadAll(); err != nil {
+			<-amfl.pf.drained
+		}
+	}
+	f.mu.Lock()
+	// LoadFrom charges committed segments in order. A short stream may
+	// have imported the entire table but charged only its prefix.
+	if !f.opts.DisableMemoryAccounting {
+		for seg := f.memAcct.FirstSegment(); seg.Ok() && f.knownCommittedBytes != 0; seg = seg.NextSegment() {
+			ma := seg.ValuePtr()
+			if ma.knownCommitted {
+				n := seg.Range().Length()
+				usage.MemoryAccounting.Dec(n, ma.kind, ma.memCgID)
+				f.knownCommittedBytes -= n
+			}
+		}
+	}
+	// Metadata may describe chunks that were never mapped or allocated.
+	// Don't punch holes in an adopted file during rollback.
+	f.opts.DecommitOnDestroy = false
+	done := make(chan struct{})
+	f.destroyDone = done
+	f.destroyed = true
+	f.releaseCond.Signal()
+	f.mu.Unlock()
+	<-done
+}
+
 // Destroy releases all resources used by f.
 //
 // Preconditions: All pages allocated by f have been freed.
@@ -563,6 +605,9 @@ func (f *MemoryFile) releaserDestroyLocked() {
 	chunks := f.chunksLoad()
 	for i := range chunks {
 		chunk := &chunks[i]
+		if chunk.mapping == 0 {
+			continue
+		}
 		_, _, errno := unix.Syscall(unix.SYS_MUNMAP, chunk.mapping, chunkSize, 0)
 		if errno != 0 {
 			log.Warningf("Failed to unmap mapping %#x for MemoryFile chunk %d: %v", chunk.mapping, i, errno)
@@ -1104,6 +1149,11 @@ func (f *MemoryFile) Decommit(fr memmap.FileRange) {
 		panic(fmt.Sprintf("invalid range: %v", fr))
 	}
 
+	// The loader writes directly into the backing file. Don't hold f.mu
+	// while draining it: prefetch takes f.mu before the loader lock.
+	if amfl := f.asyncPageLoad.Load(); amfl != nil {
+		amfl.prepareDecommit(fr)
+	}
 	f.decommitOrManuallyZero(fr)
 
 	f.mu.Lock()
@@ -1332,6 +1382,9 @@ MainLoop:
 				// ordering.
 				if f.stopNotifyPressure != nil {
 					f.stopNotifyPressure()
+				}
+				if f.destroyDone != nil {
+					close(f.destroyDone)
 				}
 				return
 			}

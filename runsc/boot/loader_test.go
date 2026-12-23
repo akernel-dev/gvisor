@@ -15,6 +15,7 @@
 package boot
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
 	"net"
@@ -34,8 +35,10 @@ import (
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -66,6 +69,75 @@ func TestRestoreBaselineRequiresSystrap(t *testing.T) {
 	}
 	if err := o.validate(&config.Config{Platform: "kvm"}); err == nil {
 		t.Error("accepted donated baseline on kvm")
+	}
+}
+
+// waitObserver signals when Cond.Wait has registered a waiter. This avoids
+// relying on scheduling delays to race container startup with the waiters.
+type waitObserver struct {
+	sync.Locker
+	waiting chan struct{}
+}
+
+// +checklocksrelease:o.Locker
+func (o *waitObserver) Unlock() {
+	o.Locker.Unlock()
+	o.waiting <- struct{}{}
+}
+
+func TestWaitContainerDuringBackgroundRestore(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fail=%t", fail), func(t *testing.T) {
+			l := &Loader{state: restoringUnstarted}
+			waiting := make(chan struct{}, 3)
+			l.restoreDone = sync.NewCond(&waitObserver{&l.mu, waiting})
+			container, restore := make(chan error, 1), make(chan error, 1)
+			// A missing container returns a lookup error as soon as startup
+			// completes, without requiring a running kernel.
+			go func() { container <- l.waitContainer("missing", new(uint32)) }()
+			go func() { restore <- l.waitRestore() }()
+			deadline := time.After(5 * time.Second)
+			awaitWait := func() {
+				t.Helper()
+				select {
+				case <-waiting:
+				case err := <-restore:
+					t.Fatalf("waitRestore returned early: %v", err)
+				case <-deadline:
+					t.Fatal("waiter did not block")
+				}
+			}
+			awaitWait()
+			awaitWait()
+			l.mu.Lock()
+			l.markStartedLocked()
+			l.mu.Unlock()
+			select {
+			case err := <-container:
+				if err == nil {
+					t.Fatal("missing container unexpectedly found")
+				}
+			case <-deadline:
+				t.Fatal("waitContainer blocked after startup")
+			}
+			awaitWait()
+			cm := &containerManager{l: l}
+			var want error
+			if fail {
+				want = fmt.Errorf("background restore failed")
+				cm.onRestoreFailed(want)
+			} else {
+				cm.onRestoreDone(Savings{})
+			}
+			select {
+			case err := <-restore:
+				if err != want {
+					t.Fatalf("waitRestore = %v, want %v", err, want)
+				}
+			case <-deadline:
+				t.Fatal("waitRestore blocked after completion")
+			}
+		})
 	}
 }
 
@@ -702,6 +774,59 @@ func TestNetworkConfig(t *testing.T) {
 	}
 	if diff := cmp.Diff(networkArgs.LoopbackLinks, args.LoopbackLinks); diff != "" {
 		t.Errorf("Network config content mismatch (-want +got):\n%s", diff)
+	}
+}
+
+type restoreTestReader struct{ *os.File }
+
+func (*restoreTestReader) Verify() error { return nil }
+
+func TestRestoreRollbackOwnership(t *testing.T) {
+	open := func() *os.File {
+		f, err := os.CreateTemp(t.TempDir(), "restore")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	newMF := func() *pgalloc.MemoryFile {
+		mf, err := pgalloc.NewMemoryFile(open(), pgalloc.MemoryFileOpts{DisableMemoryAccounting: true, DisableIMAWorkAround: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return mf
+	}
+	a, b := checkpoint.ResourceID{Path: "/"}, checkpoint.ResourceID{Path: "/data"}
+	main, private, adopted := newMF(), newMF(), newMF()
+	defer adopted.Destroy()
+	state := open()
+	raw, err := unix.Dup(int(state.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &restorer{mainMF: main, stateFile: &restoreTestReader{state}, mounts: &restoreMounts{
+		mfmap: map[checkpoint.ResourceID]*pgalloc.MemoryFile{a: private, b: adopted},
+		fdmap: map[checkpoint.ResourceID]int{a: raw, b: int(adopted.File().Fd())},
+	}, adoptedMFs: make(map[*pgalloc.MemoryFile]bool), adoptedFDs: make(map[int]bool)}
+	ctx := context.WithValue(context.Background(), pgalloc.CtxAdoptedMemoryFiles, r.adoptedMFs)
+	ctx = context.WithValue(ctx, vfs.CtxAdoptedFDs, r.adoptedFDs)
+	pgalloc.AdoptRestoreMemoryFile(ctx, adopted)
+	vfs.AdoptRestoreFD(ctx, r.mounts.fdmap[b])
+	l := &Loader{}
+	l.restoreDone = sync.NewCond(&l.mu)
+	cm := containerManager{l: l, restorer: r}
+	files := []*os.File{main.File(), private.File(), state}
+	cm.onRestoreFailed(fmt.Errorf("invalid metadata"))
+	for _, f := range files {
+		if _, err := f.Stat(); err == nil {
+			t.Errorf("orphan %q remains open", f.Name())
+		}
+	}
+	if _, err := unix.FcntlInt(uintptr(raw), unix.F_GETFD, 0); err != unix.EBADF {
+		t.Errorf("orphan raw FD: %v", err)
+	}
+	if _, err := adopted.File().Stat(); err != nil {
+		t.Fatalf("adopted file closed: %v", err)
 	}
 }
 

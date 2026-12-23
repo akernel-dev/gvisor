@@ -53,12 +53,21 @@ generation, in the same checkpoint call:
 
 ```sh
 runsc checkpoint --leave-running --skip-filestore-pages --filestore-extent-snapshot \
+  --filestore-extent-publisher=standalone \
   --filestore-snapshot-dir="$local/s2" --image-path="$local/i2" "$container"
 
 python3 tools/filestore-poc/extent_publish.py \
   --origin "$shared/g0" --parent "$shared/g1" --previous "$local/s1" \
   --snapshot "$local/s2" --image "$local/i2" --output "$shared/g2" --mount "$shared_mount"
 ```
+
+Select standalone mode for extent_publish.py to reject tracked G0 and later
+captures before the checkpoint RPC. This tool requires a lazy flat origin
+and a complete compressed or split process image. The default external
+mode preserves sandboxd's four-file capture contract. Its publisher resolves
+tracked memory against the parent and composes complete files. For a
+fresh sandbox without a lazy origin, omit the extent flag and capture a full
+inode.
 
 For generation one, pass the origin as the parent and omit `--previous`.
 The snapshot flag records a per-capture ID and sorted ranges owned by XFS.

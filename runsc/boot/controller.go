@@ -565,6 +565,7 @@ func (cm *containerManager) PortForward(opts *PortForwardOpts, _ *struct{}) erro
 
 // RestoreOpts contains options related to restoring a container's file system.
 type RestoreOpts struct {
+	MemoryGeneration string `json:"memory_generation,omitempty"`
 	// FilePayload contains, in order:
 	// 1. checkpoint state file.
 	// 2. optional checkpoint pages metadata file.
@@ -597,14 +598,17 @@ type RestoreOpts struct {
 // validate checks the wire layout before transferring any descriptors.
 func (o *RestoreOpts) validate(conf *config.Config) error {
 	baseline := o.FilestoreBaselineFile
-	if o.UseCheckpointGofer && baseline {
-		return fmt.Errorf("a checkpoint gofer cannot supply a local baseline")
+	if o.UseCheckpointGofer && (baseline || o.MemoryGeneration != "") {
+		return fmt.Errorf("a checkpoint gofer cannot supply local baselines or memory generations")
 	}
 	if baseline && conf.Platform != "systrap" {
 		return fmt.Errorf("a donated filestore baseline requires systrap")
 	}
 	if baseline && (conf.FilestoreLazyRestore == config.RestoreLazy || conf.FilestoreAdoptDir != "") {
 		return fmt.Errorf("a donated root filestore baseline conflicts with a create-time baseline")
+	}
+	if o.MemoryGeneration != "" && (!o.HavePagesFile || conf.MemoryDirtyTracking != "write-protect") {
+		return fmt.Errorf("a restore memory generation requires tracked split pages")
 	}
 	want := 1
 	if o.HavePagesFile && !o.UseCheckpointGofer {
@@ -701,6 +705,10 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error) 
 	cm.restorer.mainMF, err = createMemoryFile(cm.l.root.conf.AppHugePages, cm.l.hostTHP)
 	if err != nil {
 		return fmt.Errorf("creating memory file: %v", err)
+	}
+	if cm.l.root.conf.MemoryDirtyTracking == "write-protect" {
+		cm.restorer.mainMF.EnableDirtyTracking()
+		cm.restorer.mainMF.SetRestoreGeneration(o.MemoryGeneration)
 	}
 	timer.Reached("created MemoryFile")
 
@@ -806,12 +814,12 @@ func getRestoreReadersForLocalCheckpointFiles(o *RestoreOpts, conf *config.Confi
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	maxReadBytes, maxParallel := conf.RestorePageReadParams()
 	cu.Release()
 	// //pkg/state/wire reads one byte at a time; buffer reads from
 	// pagesMetadataFile to avoid making one syscall per read. For the state
 	// file, this buffering is handled by statefile.NewReader() =>
 	// compressio.Reader or compressio.NewSimpleReader().
-	maxReadBytes, maxParallel := conf.RestorePageReadParams()
 	return stateFile,
 		stateio.NewBufioReadCloser(pagesMetadataFile),
 		stateio.NewPagesFileFDReader(int32(pagesFile.Release()), maxReadBytes, maxParallel),
@@ -878,6 +886,7 @@ func (cm *containerManager) onRestoreFailed(err error) {
 		r.abort()
 	}
 	cm.l.restoreDone.Broadcast()
+
 }
 
 func (cm *containerManager) onRestoreDone(s Savings) {

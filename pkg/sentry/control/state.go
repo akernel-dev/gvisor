@@ -82,6 +82,8 @@ type FilestoreSnapshotTarget struct {
 
 // SaveOpts contains options for the Save RPC call.
 type SaveOpts struct {
+	MemoryGeneration, MemoryParent string
+	SkipColdPages                  bool
 	// Key is used to enable state integrity check.
 	Key []byte `json:"key"`
 
@@ -212,6 +214,9 @@ func setSaveOptsForLocalCheckpointFiles(o *SaveOpts, saveOpts *state.SaveOpts) e
 	if haveFilestoreSidecar {
 		wantFiles++ // sidecar
 	}
+	if o.MemoryGeneration != "" {
+		wantFiles++
+	}
 	if gotFiles := len(o.Files); gotFiles != wantFiles {
 		return fmt.Errorf("got %d files, wanted %d", gotFiles, wantFiles)
 	}
@@ -219,6 +224,19 @@ func setSaveOptsForLocalCheckpointFiles(o *SaveOpts, saveOpts *state.SaveOpts) e
 		return fmt.Errorf("invalid filestore sidecar FD index %d", o.FilestoreSidecarFDIndex)
 	}
 
+	if o.MemoryGeneration != "" {
+		if !o.HavePagesFile || o.MemoryGeneration == o.MemoryParent {
+			return fmt.Errorf("invalid memory delta request")
+		}
+		fd, err := o.ReleaseFD(wantFiles - 1)
+		if err != nil {
+			return err
+		}
+		saveOpts.MemoryDelta = fd.ReleaseToFile("memory-delta")
+		saveOpts.MemoryGeneration = o.MemoryGeneration
+		saveOpts.MemoryParent = o.MemoryParent
+		saveOpts.SkipColdPages = o.SkipColdPages
+	}
 	// Save to the first provided stream.
 	stateFile, err := o.ReleaseFD(0)
 	if err != nil {

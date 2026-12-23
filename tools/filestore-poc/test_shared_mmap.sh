@@ -37,3 +37,12 @@ b=("${common[@]}" "--overlay2=root:dir=$scratch/live-b,size=128M"
 "${a[@]}" delete --force source
 "${b[@]}" restore --detach --bundle="$scratch/bundle" --image-path="$scratch/image" reader </dev/null
 "${b[@]}" exec reader /workload aliases
+
+"${b[@]}" delete --force reader
+
+# Bind the same immutable baseline at restore time on a fresh writable overlay.
+b=("${common[@]}" "--overlay2=root:dir=$scratch/live-b,size=128M")
+"${b[@]}" restore --detach --bundle="$scratch/bundle" --image-path="$scratch/image" \
+    --filestore-baseline-file="$scratch/g0/filestore-0" reader </dev/null
+"${b[@]}" exec reader /workload aliases
+"${b[@]}" delete --force reader

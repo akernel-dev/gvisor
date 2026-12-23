@@ -1134,3 +1134,93 @@ func TestSealedMapping(t *testing.T) {
 	defer mm2.DecUsers(ctx)
 	wantError(t, linuxerr.EPERM, "child MUnmap(sealed)", mm2.MUnmap(ctx, sealedAddr, hostarch.PageSize))
 }
+
+// A write through a cached Sentry mapping dirties this epoch only. A writable
+// pin can be used after the next checkpoint without another call into MM.
+func TestDirtyTrackingCachedCopyOutAndPin(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	mm.mf.EnableDirtyTracking()
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length: 2 * hostarch.PageSize, Private: true,
+		Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mm.CopyOut(ctx, addr, make([]byte, 2*hostarch.PageSize), usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.WriteProtectForDirtyTracking(); err != nil {
+		t.Fatal(err)
+	}
+	mm.mf.CommitMemoryDelta(&pgalloc.MemoryDelta{Generation: "G0"})
+	if _, err := mm.CopyOut(ctx, addr, []byte{1}, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	// A read-only pin exposes the actual backing offset for the assertion.
+	ar := hostarch.AddrRange{Start: addr, End: addr + hostarch.PageSize}
+	read, err := mm.Pin(ctx, ar, hostarch.Read, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Unpin(read)
+	if got := mm.mf.SnapshotDirtyAndReset(); len(got) != 1 || got[0] != read[0].FileRange() {
+		t.Fatalf("cached CopyOut dirtied %v, want %v", got, read[0].FileRange())
+	}
+	ar.Start, ar.End = ar.End, ar.End+hostarch.PageSize
+	write, err := mm.Pin(ctx, ar, hostarch.Write, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Unpin(write)
+	mm.mf.CommitMemoryDelta(&pgalloc.MemoryDelta{Parent: "G0", Generation: "G1"})
+	if got := mm.mf.SnapshotDirtyAndReset(); len(got) != 1 || got[0] != write[0].FileRange() {
+		t.Fatalf("next epoch retained %v, want %v", got, write[0].FileRange())
+	}
+}
+
+type recordingAddressSpace struct {
+	platform.AddressSpace
+	unmapped []hostarch.AddrRange
+}
+
+func (as *recordingAddressSpace) Unmap(addr hostarch.Addr, length uint64) {
+	as.unmapped = append(as.unmapped, hostarch.AddrRange{Start: addr, End: addr + hostarch.Addr(length)})
+}
+
+func TestDirtyTrackingCoalescesAdjacentWritablePMAs(t *testing.T) {
+	as := &recordingAddressSpace{}
+	mm := &MemoryManager{as: as, mf: &pgalloc.MemoryFile{}}
+	const page = hostarch.PageSize
+	writable := pma{file: mm.mf, effectivePerms: hostarch.ReadWrite}
+	readOnly := pma{file: mm.mf, effectivePerms: hostarch.Read}
+	other := pma{file: &pgalloc.MemoryFile{}, effectivePerms: hostarch.ReadWrite}
+	mm.activeMu.Lock()
+	for i, p := range []pma{writable, writable, readOnly, writable, other, writable, {}, writable, writable} {
+		if p.file == nil {
+			continue // Unmapped gap.
+		}
+		start := hostarch.Addr(i * page)
+		mm.pmas.InsertWithoutMergingRange(hostarch.AddrRange{Start: start, End: start + page}, p)
+	}
+	mm.activeMu.Unlock()
+	if err := mm.WriteProtectForDirtyTracking(); err != nil {
+		t.Fatal(err)
+	}
+	want := []hostarch.AddrRange{
+		{Start: 0, End: 2 * page},
+		{Start: 3 * page, End: 4 * page},
+		{Start: 5 * page, End: 6 * page},
+		{Start: 7 * page, End: 9 * page},
+	}
+	if len(as.unmapped) != len(want) {
+		t.Fatalf("unmapped %v, want %v", as.unmapped, want)
+	}
+	for i, r := range want {
+		if as.unmapped[i] != r {
+			t.Fatalf("unmapped %v, want %v", as.unmapped, want)
+		}
+	}
+}

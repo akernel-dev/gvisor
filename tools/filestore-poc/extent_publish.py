@@ -177,6 +177,8 @@ def capture_digests(snapshot, snapshot_id):
     if capture["snapshot_id"] != snapshot_id:
         raise ValueError("wrong process image capture ID")
     images = capture["images"]
+    if "memory-delta.json" in images:
+        raise ValueError("tracked memory requires an external publisher such as sandboxd")
     if set(images) not in (
         {"checkpoint.img"},
         {"checkpoint.img", "pages_meta.img", "pages.img"},

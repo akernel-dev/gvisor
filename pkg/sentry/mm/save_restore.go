@@ -19,6 +19,7 @@ import (
 	"fmt"
 
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
@@ -62,6 +63,39 @@ func (mm *MemoryManager) ResetFilestoreMappings() error {
 		ar := seg.Range()
 		mm.invalidateLocked(ar, false, true)
 		seg = mm.pmas.LowerBoundSegment(ar.End)
+	}
+	return nil
+}
+
+// WriteProtectForDirtyTracking invalidates writable AddressSpace PTEs for
+// main-MemoryFile PMAs so the next guest write after a leave-running checkpoint
+// traps into mm fault handling and marks the written page in MemoryFile.dirty.
+// Works natively on Linux 5.10.x (including 5.10.134) without UFFD-WP or PAGEMAP_SCAN.
+func (mm *MemoryManager) WriteProtectForDirtyTracking() error {
+	mm.activeMu.Lock()
+	defer mm.activeMu.Unlock()
+	if mm.as == nil {
+		return nil
+	}
+	// Adjacent PMAs can have different file offsets or other attributes
+	// but still need the same PTE invalidation. Coalesce only touching
+	// ranges, avoiding a separate Systrap syscall for each fragment.
+	var pending hostarch.AddrRange
+	for seg := mm.pmas.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		p := seg.ValuePtr()
+		if !p.effectivePerms.Write || p.file != mm.mf {
+			continue
+		}
+		if pending.End != seg.Start() {
+			if pending.Length() != 0 {
+				mm.as.Unmap(pending.Start, uint64(pending.Length()))
+			}
+			pending.Start = seg.Start()
+		}
+		pending.End = seg.End()
+	}
+	if pending.Length() != 0 {
+		mm.as.Unmap(pending.Start, uint64(pending.Length()))
 	}
 	return nil
 }

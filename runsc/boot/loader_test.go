@@ -874,3 +874,36 @@ func TestSignalUnkillablePolicyMapping(t *testing.T) {
 		}
 	}
 }
+
+func TestRestoreFailureClosesDonatedBaseline(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "baseline")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := &Loader{}
+	l.restoreDone = sync.NewCond(&l.mu)
+	cm := containerManager{l: l, restorer: &restorer{filestoreBaselineFile: f}}
+	cm.onRestoreFailed(fmt.Errorf("invalid state file"))
+	if _, err := f.Stat(); err == nil {
+		t.Errorf("restore failure left %s open", f.Name())
+	}
+}
+
+func TestRestoreRejectsConflictingBaselineSources(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		gofer bool
+		conf  config.Config
+	}{
+		{"checkpoint-gofer", true, config.Config{}},
+		{"lazy-adopt", false, config.Config{Platform: "systrap", FilestoreLazyRestore: config.RestoreLazy}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := RestoreOpts{UseCheckpointGofer: tc.gofer, FilestoreBaselineFile: true}
+			o.Files = make([]*os.File, 2)
+			if err := o.validate(&tc.conf); err == nil {
+				t.Fatal("accepted conflicting restore sources")
+			}
+		})
+	}
+}

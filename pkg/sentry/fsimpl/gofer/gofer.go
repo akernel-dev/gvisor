@@ -1583,17 +1583,32 @@ func (d *dentry) checkPermissions(creds *auth.Credentials, ats vfs.AccessTypes) 
 	return vfs.GenericCheckPermissions(creds, ats, linux.FileMode(d.inode.mode.Load()), nil, auth.KUID(d.inode.uid.Load()), auth.KGID(d.inode.gid.Load()))
 }
 
-// Preconditions: d.inode.metadataMu must be locked.
-func (d *dentry) checkXattrPermissions(creds *auth.Credentials, name string, ats vfs.AccessTypes) error {
+// isUnsupportedXattrNamespace returns true if gofer always rejects accesses to
+// the given xattr namespace regardless of file metadata or credentials.
+func isUnsupportedXattrNamespace(name string) bool {
 	// Deny access to the "system" namespaces since applications may expect these
 	// to affect kernel behavior in unimplemented ways (b/148380782).
-	if strings.HasPrefix(name, linux.XATTR_SYSTEM_PREFIX) {
-		return linuxerr.EOPNOTSUPP
-	}
 	// Disallow the "trusted" namespace because neither the gofer nor the sentry
 	// processes have the capability to set these. It requires CAP_SYS_ADMIN in
 	// the host's root user namespace.
-	if strings.HasPrefix(name, linux.XATTR_TRUSTED_PREFIX) {
+	return strings.HasPrefix(name, linux.XATTR_SYSTEM_PREFIX) || strings.HasPrefix(name, linux.XATTR_TRUSTED_PREFIX)
+}
+
+// skipEmptyPathRevalidate returns true if revalidating an already-resolved
+// dentry (rp.Done()) cannot return an error:
+//   - outside InteropModeShared, revalidatePath is a no-op;
+//   - synthetic dentries skip revalidation;
+//   - under DirectFS, doRevalidationDirectfs ignores start.updateMetadata errors.
+//
+// Shared non-synthetic LISAFS dentries return false so WalkStat([""]) error
+// propagation (e.g. EIO, ESTALE) is preserved.
+func (fs *filesystem) skipEmptyPathRevalidate(d *dentry) bool {
+	return fs.opts.interop != InteropModeShared || fs.opts.directfs.enabled || d.inode.isSynthetic()
+}
+
+// Preconditions: d.inode.metadataMu must be locked.
+func (d *dentry) checkXattrPermissions(creds *auth.Credentials, name string, ats vfs.AccessTypes) error {
+	if isUnsupportedXattrNamespace(name) {
 		return linuxerr.EOPNOTSUPP
 	}
 	// Do not allow writes to the "security" namespace on the host filesystem.

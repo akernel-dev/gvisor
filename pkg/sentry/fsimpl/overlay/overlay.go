@@ -893,15 +893,24 @@ func (d *dentry) OnZeroWatches(ctx context.Context) {
 }
 
 // iterLayers invokes yield on each layer comprising d, from top to bottom. If
-// any call to yield returns false, iterLayer stops iteration.
+// any call to yield returns false, iterLayers stops iteration.
 func (d *dentry) iterLayers(yield func(vd vfs.VirtualDentry, isUpper bool) bool) {
+	d.iterLayersWithMore(func(vd vfs.VirtualDentry, isUpper, _ bool) bool {
+		return yield(vd, isUpper)
+	})
+}
+
+// iterLayersWithMore invokes yield on each layer comprising d, from top to
+// bottom, passing whether at least one lower layer follows the current layer.
+// If any call to yield returns false, iteration stops.
+func (d *dentry) iterLayersWithMore(yield func(vd vfs.VirtualDentry, isUpper, hasMore bool) bool) {
 	if d.isCopiedUp() {
-		if !yield(d.upperVD, true) {
+		if !yield(d.upperVD, true, len(d.lowerVDs) > 0) {
 			return
 		}
 	}
-	for _, lowerVD := range d.lowerVDs {
-		if !yield(lowerVD, false) {
+	for i, lowerVD := range d.lowerVDs {
+		if !yield(lowerVD, false, i+1 < len(d.lowerVDs)) {
 			return
 		}
 	}

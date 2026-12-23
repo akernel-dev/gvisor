@@ -1906,6 +1906,21 @@ func (fs *filesystem) ListXattrAt(ctx context.Context, rp *vfs.ResolvingPath, si
 
 // GetXattrAt implements vfs.FilesystemImpl.GetXattrAt.
 func (fs *filesystem) GetXattrAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.GetXattrOptions) (string, error) {
+	// When the target dentry is already resolved and empty-path revalidation
+	// cannot return an error, avoid revalidating it for xattr namespaces that
+	// gofer unconditionally rejects without consulting metadata or credentials.
+	if rp.Done() && isUnsupportedXattrNamespace(opts.Name) {
+		d := rp.Start().Impl().(*dentry)
+		if fs.skipEmptyPathRevalidate(d) {
+			if rp.MustBeDir() && !d.isDir() {
+				return "", linuxerr.ENOTDIR
+			}
+			if d.inode.isSynthetic() {
+				return "", linuxerr.ENODATA
+			}
+			return "", linuxerr.EOPNOTSUPP
+		}
+	}
 	var ds *[]*dentry
 	fs.renameMu.RLock()
 	defer fs.renameMuRUnlockAndCheckCaching(ctx, &ds)
@@ -1952,6 +1967,18 @@ func (fs *filesystem) RemoveXattrAt(ctx context.Context, rp *vfs.ResolvingPath, 
 
 // GetPosixACLAt implements vfs.FilesystemImpl.GetPosixACLAt.
 func (fs *filesystem) GetPosixACLAt(ctx context.Context, rp *vfs.ResolvingPath, t vfs.ACLType) (*vfs.PosixACL, error) {
+	// gofer does not currently support POSIX ACLs. When the target dentry is
+	// already resolved and empty-path revalidation cannot return an error,
+	// avoid revalidating it only to discard the result.
+	if rp.Done() {
+		d := rp.Start().Impl().(*dentry)
+		if fs.skipEmptyPathRevalidate(d) {
+			if rp.MustBeDir() && !d.isDir() {
+				return nil, linuxerr.ENOTDIR
+			}
+			return nil, nil
+		}
+	}
 	var ds *[]*dentry
 	fs.renameMu.RLock()
 	defer fs.renameMuRUnlockAndCheckCaching(ctx, &ds)

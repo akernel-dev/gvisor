@@ -31,8 +31,9 @@ type sourceCandidate struct {
 	DirFD int
 }
 type sourceSpec struct {
-	Version    int
-	Candidates []sourceCandidate
+	Version     int
+	VerifyDirFD int
+	Candidates  []sourceCandidate
 }
 
 func sourceIdentity(f *os.File) (sourceID, error) {
@@ -92,40 +93,47 @@ func (s sourceCandidate) open(dev uint64) (*os.File, error) {
 	return f, nil
 }
 
-func parseSources(raw string) ([]sourceCandidate, error) {
+func parseSources(raw string) (sourceSpec, error) {
 	var spec sourceSpec
+	if raw == "" {
+		return spec, nil
+	}
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&spec); err != nil {
-		return nil, err
+		return sourceSpec{}, err
+	}
+	if spec.VerifyDirFD != 0 {
+		var st unix.Stat_t
+		if spec.VerifyDirFD < 3 || unix.Fstat(spec.VerifyDirFD, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR {
+			return sourceSpec{}, fmt.Errorf("invalid verification directory")
+		}
 	}
 	if dec.Decode(new(any)) != io.EOF || spec.Version != 1 || len(spec.Candidates) > 128 {
-		return nil, fmt.Errorf("invalid copy source specification")
+		return sourceSpec{}, fmt.Errorf("invalid copy source specification")
 	}
 	seen := make(map[[2]string]bool)
 	for _, c := range spec.Candidates {
 		key := [2]string{c.Role, c.Generation}
 		if seen[key] || c.Generation == "" || len(c.Digest) != 64 || (c.Role != "pages.img" && c.Role != "filestore-0") {
-			return nil, fmt.Errorf("invalid or duplicate copy candidate")
+			return sourceSpec{}, fmt.Errorf("invalid or duplicate copy candidate")
 		}
 		seen[key] = true
 	}
-	return spec.Candidates, nil
+	return spec, nil
 }
 
 // Bind before pausing. Only copyAt sees the new descriptors. A stopping
 // replay has no Sentry, so bind fresh descriptors to the saved receipt.
-func bindSources(raw, dir string, head *boot.CheckpointHead, replay []sourceBinding) ([]sourceBinding, map[*os.File]*os.File, error) {
-	if raw == "" {
+func (spec sourceSpec) bind(dir string, head *boot.CheckpointHead, replay []sourceBinding) ([]sourceBinding, map[*os.File]*os.File, error) {
+	if spec.Version == 0 {
 		if replay != nil {
 			return nil, nil, fmt.Errorf("stopping checkpoint requires retained copy sources")
 		}
 		return nil, nil, nil
 	}
-	candidates, err := parseSources(raw)
-	if err != nil {
-		return nil, nil, err
-	}
+	candidates := spec.Candidates
+	var err error
 	var st unix.Stat_t
 	if err := unix.Stat(dir, &st); err != nil {
 		return nil, nil, err

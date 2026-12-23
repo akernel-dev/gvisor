@@ -22,6 +22,7 @@ type imageManifest = boot.ImageManifest
 type copyStats = boot.CopyStats
 
 type imageCopier struct {
+	verifyDirFD   int
 	sources       map[*os.File]*os.File
 	stats         *copyStats
 	buf           []byte
@@ -250,7 +251,7 @@ func (c *imageCopier) root(dst, local *os.File, e *checkpoint.FilestoreSidecarEn
 			}); err != nil {
 				return err
 			}
-			return verifyComposedRoot(dst, e)
+			return c.verifyComposedRoot(dst, e)
 		}
 		if !unavailable(err) {
 			return err
@@ -393,10 +394,32 @@ func (c *imageCopier) composeRoot(dst, local *os.File, e *checkpoint.FilestoreSi
 	if err := gap(size); err != nil {
 		return err
 	}
-	return verifyComposedRoot(dst, e)
+	return c.verifyComposedRoot(dst, e)
 }
 
-func verifyComposedRoot(dst *os.File, e *checkpoint.FilestoreSidecarEntry) error {
+func (c *imageCopier) verifyComposedRoot(dst *os.File, e *checkpoint.FilestoreSidecarEntry) error {
+	if c.verifyDirFD != 0 {
+		if err := dst.Sync(); err != nil {
+			return err
+		}
+		name := filepath.Base(filepath.Dir(dst.Name()))
+		dir, err := unix.Openat(c.verifyDirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return err
+		}
+		defer unix.Close(dir)
+		fd, err := unix.Openat(dir, "filestore-0", unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return err
+		}
+		view := os.NewFile(uintptr(fd), "filestore-0")
+		defer view.Close()
+		id, err := sourceIdentity(view)
+		if err != nil || id.Size != int64(e.SizeBytes) {
+			return fmt.Errorf("invalid verification file")
+		}
+		dst = view
+	}
 	fp, err := checkpoint.FingerprintFile(dst)
 	if err != nil {
 		return err

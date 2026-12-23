@@ -79,7 +79,7 @@ func prepareStop(work string, head *boot.CheckpointHead, gen string, sources []s
 
 // resumeStop never re-enters Save. Recovery requires either the completed
 // private sidecar or the original paired, instance-bound completion receipts.
-func (s *Sandbox) resumeStop(work, cid, path string, opts *CheckpointOpts, head *boot.CheckpointHead) (uint64, error) {
+func (s *Sandbox) resumeStop(work, cid, path string, provider sourceSpec, opts *CheckpointOpts, head *boot.CheckpointHead) (uint64, error) {
 	var intent stopIntent
 	data, err := os.ReadFile(filepath.Join(work, "intent"))
 	if err != nil {
@@ -108,10 +108,10 @@ func (s *Sandbox) resumeStop(work, cid, path string, opts *CheckpointOpts, head 
 		if len(intent.Sources) != n {
 			return 0, fmt.Errorf("invalid stopping receipt count")
 		}
-		if _, _, err := bindSources(opts.CopySources, path, head, intent.Sources); err != nil {
+		if _, _, err := provider.bind(path, head, intent.Sources); err != nil {
 			return 0, err
 		}
-	} else if opts.CopySources != "" {
+	} else if provider.Version != 0 {
 		return 0, fmt.Errorf("unexpected copy sources on stopping replay")
 	}
 	opts.MemoryGeneration = intent.Generation

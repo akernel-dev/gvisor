@@ -93,6 +93,10 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 	if work == "" || !s.IsRootContainer(cid) {
 		return fmt.Errorf("automatic checkpoint requires the sandbox root")
 	}
+	provider, err := parseSources(opts.CopySources)
+	if err != nil {
+		return err
+	}
 	var head boot.CheckpointHead
 	defer head.Close()
 	var originalInode uint64
@@ -104,7 +108,7 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 			return fmt.Errorf("stopping checkpoint pending")
 		}
 		pending = true
-		originalInode, err = s.resumeStop(work, cid, path, &opts, &head)
+		originalInode, err = s.resumeStop(work, cid, path, provider, &opts, &head)
 		if err != nil {
 			return fmt.Errorf("resume stopping checkpoint at %s: %w", work, err)
 		}
@@ -144,7 +148,7 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 		if err := head.Validate(); err != nil {
 			return fmt.Errorf("validate checkpoint baseline: %w", err)
 		}
-		receipts, aliases, err = bindSources(opts.CopySources, out, &head, nil)
+		receipts, aliases, err = provider.bind(out, &head, nil)
 		if err != nil {
 			return err
 		}
@@ -229,7 +233,7 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 	im := imageManifest{Version: 1, Generation: opts.MemoryGeneration}
 	var next boot.CheckpointHead
 	defer next.Close()
-	if err := assembleImage(out, raw, frozen, &head, &im, &next, originalInode, aliases); err != nil {
+	if err := assembleImage(out, raw, frozen, &head, &im, &next, originalInode, aliases, provider.VerifyDirFD); err != nil {
 		return fmt.Errorf("compose checkpoint: %w", err)
 	}
 	if opts.Resume && s.CheckpointPins != "" {
@@ -292,8 +296,8 @@ func syncImageDir(path string) error {
 	return d.Sync()
 }
 
-func assembleImage(out, raw, frozen string, head *boot.CheckpointHead, im *imageManifest, next *boot.CheckpointHead, originalInode uint64, aliases map[*os.File]*os.File) error {
-	c := imageCopier{sources: aliases, stats: &im.Stats, originalInode: originalInode}
+func assembleImage(out, raw, frozen string, head *boot.CheckpointHead, im *imageManifest, next *boot.CheckpointHead, originalInode uint64, aliases map[*os.File]*os.File, verifyDirFD int) error {
+	c := imageCopier{verifyDirFD: verifyDirFD, sources: aliases, stats: &im.Stats, originalInode: originalInode}
 	for name, size := range map[string]*int64{"checkpoint.img": &im.StateBytes, "pages_meta.img": &im.MetaBytes} {
 		src, err := os.Open(filepath.Join(raw, name))
 		if err != nil {

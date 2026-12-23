@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/runsc/boot"
 )
 
@@ -70,11 +71,19 @@ func TestCopySources(t *testing.T) {
 	} {
 		s := sourceSpec{Version: 1, Candidates: append([]sourceCandidate(nil), spec.Candidates...)}
 		bad(&s.Candidates[1])
-		if _, _, err := bindSources(raw(s), dir, &h, nil); err == nil {
+		candidate, err := parseSources(raw(s))
+		if err != nil {
+			continue
+		}
+		if _, _, err := candidate.bind(dir, &h, nil); err == nil {
 			t.Errorf("accepted invalid candidate %+v", s)
 		}
 	}
-	receipts, aliases, err := bindSources(raw(spec), dir, &h, nil)
+	decoded, err := parseSources(raw(spec))
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipts, aliases, err := decoded.bind(dir, &h, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +127,7 @@ func TestCopySources(t *testing.T) {
 	var restored boot.CheckpointHead
 	defer restored.Close()
 	opts := CheckpointOpts{CopySources: raw(spec)}
-	if _, err := s.resumeStop(work, "id", dir, &opts, &restored); err != nil {
+	if _, err := s.resumeStop(work, "id", dir, decoded, &opts, &restored); err != nil {
 		t.Fatal(err)
 	}
 	if len(restored.Files) != 2 || opts.MemoryParent != "G2" || opts.MemoryGeneration != "G3" {
@@ -126,7 +135,55 @@ func TestCopySources(t *testing.T) {
 	}
 	check(restored.Files[1], "copy")
 	write("manifest.json", "replaced")
-	if _, err := s.resumeStop(work, "id", dir, &opts, &boot.CheckpointHead{}); err == nil {
+	if _, err := s.resumeStop(work, "id", dir, decoded, &opts, &boot.CheckpointHead{}); err == nil {
 		t.Fatal("replayed from a replaced manifest")
+	}
+}
+
+func TestVerificationView(t *testing.T) {
+	base := t.TempDir()
+	dir, err := os.Open(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	path, err := os.MkdirTemp(base, ".runsc-publish-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, err := os.Create(filepath.Join(path, "filestore-0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	if _, err := dst.WriteString("good"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseSources(fmt.Sprintf(`{"Version":1,"VerifyDirFD":%d}`, dst.Fd())); err == nil {
+		t.Fatal("accepted file as directory")
+	}
+	fp, err := checkpoint.FingerprintFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := checkpoint.FilestoreSidecarEntry{SizeBytes: 4, Fingerprint: fp}
+	c := imageCopier{verifyDirFD: int(dir.Fd())}
+	if err := c.verifyComposedRoot(dst, &entry); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dst.WriteAt([]byte("oops"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.verifyComposedRoot(dst, &entry); err == nil {
+		t.Fatal("accepted mismatched readback")
+	}
+	if err := os.Remove(dst.Name()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/dev/null", dst.Name()); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.verifyComposedRoot(dst, &entry); err == nil {
+		t.Fatal("accepted substituted symlink")
 	}
 }

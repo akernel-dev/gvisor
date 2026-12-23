@@ -754,8 +754,13 @@ func routesForIface(iface net.Interface, disableIPv6 bool) ([]boot.Route, *boot.
 	for _, r := range rs {
 		mtu := uint32(r.MTU)
 
-		// Is it a default route?
-		if r.Dst == nil {
+		// Netlink may return a default gateway with an explicit /0.
+		isDefault := r.Dst == nil
+		if r.Dst != nil && r.Gw != nil && r.Dst.IP.IsUnspecified() {
+			ones, bits := r.Dst.Mask.Size()
+			isDefault = bits != 0 && ones == 0
+		}
+		if isDefault {
 			if r.Gw == nil {
 				return nil, nil, nil, fmt.Errorf("default route with no gateway %q: %+v", iface.Name, r)
 			}

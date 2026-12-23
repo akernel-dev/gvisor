@@ -204,7 +204,7 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 	var lookupErr error
 
 	vfsObj := fs.vfsfs.VirtualFilesystem()
-	parent.iterLayers(func(parentVD vfs.VirtualDentry, isUpper bool) bool {
+	parent.iterLayersWithMore(func(parentVD vfs.VirtualDentry, isUpper, hasMoreLayers bool) bool {
 		childVD, err := vfsObj.GetDentryAt(ctx, fs.creds, &vfs.PathOperation{
 			Root:  parentVD,
 			Start: parentVD,
@@ -311,11 +311,12 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 		child.ino = atomicbitops.FromUint64(stat.Ino)
 
 		// Directories are merged with directories from lower layers if they
-		// are not explicitly opaque.
-		opaqueVal, err := vfsObj.GetXattrAt(ctx, fs.creds, &vfs.PathOperation{
-			Root:  childVD,
-			Start: childVD,
-		}, &vfs.GetXattrOptions{
+		// are not explicitly opaque. If no lower layers remain, there is
+		// nothing below to hide or merge with.
+		if !hasMoreLayers {
+			return false
+		}
+		opaqueVal, err := vfsObj.GetXattrAt(ctx, fs.creds, childPop, &vfs.GetXattrOptions{
 			Name: fs.xattrOpaque,
 			Size: 1,
 		})

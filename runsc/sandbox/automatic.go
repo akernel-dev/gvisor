@@ -255,7 +255,6 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 // with capture material must survive even when the RPC itself failed.
 func (s *Sandbox) captureAutomatic(conf *config.Config, cid, work string, opts *CheckpointOpts, targets []checkpoint.ResourceID, receipts []sourceBinding, head *boot.CheckpointHead) (bool, error) {
 	raw, frozen := filepath.Join(work, "capture"), filepath.Join(work, "frozen")
-	var err error
 	for _, d := range []string{raw, frozen} {
 		if err := os.Mkdir(d, 0700); err != nil {
 			return false, err
@@ -268,25 +267,17 @@ func (s *Sandbox) captureAutomatic(conf *config.Config, cid, work string, opts *
 	opts.SkipFilestorePages = true
 	opts.FilestoreSnapshotDir = frozen
 	opts.ExtentSnapshot = head.Origin
-	opts.PinnedImageDir, opts.PinnedSnapshotDir, err = OpenPinnedCheckpointDirs(raw, frozen, opts.ExtentSnapshot, true)
-	if err != nil {
-		return false, err
-	}
-	defer opts.PinnedImageDir.Close()
-	defer opts.PinnedSnapshotDir.Close()
+	opts.FilestoreSnapshotTargets = targets
 	if !opts.Resume {
 		opts.stopDir = work
 		if err := prepareStop(work, head, opts.MemoryGeneration, receipts); err != nil {
 			return false, err
 		}
 	}
-	if err := opts.PrepareFilestoreSnapshot(targets); err != nil {
-		return false, err
-	}
 	cfg := *conf
 	cfg.MemoryDirtyTracking = "write-protect"
 
-	err = s.Checkpoint(&cfg, cid, raw, *opts)
+	err := s.Checkpoint(&cfg, cid, raw, *opts)
 	if opts.Resume {
 		return false, err
 	}

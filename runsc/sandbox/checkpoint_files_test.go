@@ -125,7 +125,6 @@ func TestCheckpointRenameNoReplaceFallback(t *testing.T) {
 							return origSyncDir(dirFD, dir)
 						}
 
-						fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 						err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 							Compression:              "none",
 							Resume:                   false,
@@ -133,8 +132,6 @@ func TestCheckpointRenameNoReplaceFallback(t *testing.T) {
 							ExtentSnapshot:           true,
 							FilestoreSnapshotDir:     snapDir,
 							FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-							FilestoreSnapshotFiles:   []*os.File{fsFile},
-							FilestoreSidecarFile:     tmpFile,
 						})
 						if !errors.Is(err, syscall.EPERM) {
 							t.Fatalf("Checkpoint = %v, want EPERM", err)
@@ -378,15 +375,12 @@ func TestCheckpointStoppingPostCoreAuxiliaryFailurePreservesCore(t *testing.T) {
 					sb = startFakeCheckpointControlServer(t, cm)
 				}
 
-				fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 				err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 					Compression:              "none",
 					Resume:                   false,
 					SkipFilestorePages:       true,
 					FilestoreSnapshotDir:     snapDir,
 					FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-					FilestoreSnapshotFiles:   []*os.File{fsFile},
-					FilestoreSidecarFile:     tmpFile,
 				})
 				if err == nil {
 					t.Fatal("Checkpoint succeeded despite post-core auxiliary failure")
@@ -496,16 +490,11 @@ func TestCheckpointStoppingPostCoreAuxiliaryFailurePreservesCore(t *testing.T) {
 			return io.ErrUnexpectedEOF
 		}
 
-		tmpFile, err := os.OpenFile(filepath.Join(snapDir, "filestores.json.tmp"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
+		err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:          "none",
 			Resume:               false,
 			SkipFilestorePages:   true,
 			FilestoreSnapshotDir: snapDir,
-			FilestoreSidecarFile: tmpFile,
 		})
 		if err == nil {
 			t.Fatal("expected EOF error")
@@ -546,15 +535,12 @@ func TestCheckpointStoppingPostCoreAuxiliaryFailurePreservesCore(t *testing.T) {
 		}
 		sb := startFakeCheckpointControlServer(t, cm)
 		imgDir, snapDir := t.TempDir(), t.TempDir()
-		fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 		err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   false,
 			SkipFilestorePages:       true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile},
-			FilestoreSidecarFile:     tmpFile,
 		})
 		if err == nil {
 			t.Fatal("expected RemoteError")
@@ -595,28 +581,15 @@ func TestCheckpointStoppingTooManyFilesRealURPCCleansUp(t *testing.T) {
 
 	const numFilestores = 123
 	targets := make([]checkpoint.ResourceID, numFilestores)
-	files := make([]*os.File, numFilestores)
 	for i := 0; i < numFilestores; i++ {
 		targets[i] = checkpoint.ResourceID{ContainerName: "c", Path: fmt.Sprintf("/m%d", i)}
-		f, err := os.OpenFile(filepath.Join(snapDir, fmt.Sprintf("filestore-%d", i)), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
-		if err != nil {
-			t.Fatalf("create filestore-%d: %v", i, err)
-		}
-		files[i] = f
 	}
-	tmpFile, err := os.OpenFile(filepath.Join(snapDir, "filestores.json.tmp"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		t.Fatalf("create filestores.json.tmp: %v", err)
-	}
-
-	err = sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
+	err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 		Compression:              "none",
 		Resume:                   false,
 		SkipFilestorePages:       true,
 		FilestoreSnapshotDir:     snapDir,
 		FilestoreSnapshotTargets: targets,
-		FilestoreSnapshotFiles:   files,
-		FilestoreSidecarFile:     tmpFile,
 	})
 	if !errors.Is(err, urpc.ErrTooManyFiles) {
 		t.Fatalf("Checkpoint = %v, want urpc.ErrTooManyFiles", err)
@@ -709,35 +682,50 @@ func TestCheckpointFirstFstatFailure(t *testing.T) {
 
 func TestCheckpointFirstFstatSnapshotRollback(t *testing.T) {
 	dir := t.TempDir()
-	pinned, err := os.Open(dir)
-	if err != nil {
-		t.Fatal(err)
+	resetCheckpointTestHooks(t)
+	image := t.TempDir()
+	save := func() error {
+		return (&Sandbox{}).Checkpoint(&config.Config{}, "c", image, CheckpointOpts{
+			Compression: "none", Resume: true, SkipFilestorePages: true,
+			FilestoreSnapshotDir: dir, FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "root", Path: "/"}},
+		})
 	}
-	defer pinned.Close()
-	o := CheckpointOpts{PinnedSnapshotDir: pinned, FilestoreSnapshotDir: dir}
+	var donated []*os.File
+	checkpointCallFn = func(_ *Sandbox, _ string, arg, _ any) error {
+		o := arg.(*control.SaveOpts)
+		donated = o.Files
+		return simulateSentrySaveFiles(o, 1, false)
+	}
 	orig := checkpointFstat
 	t.Cleanup(func() { checkpointFstat = orig })
 	stats := 0
 	checkpointFstat = func(fd int, st *unix.Stat_t) error {
 		stats++
-		if stats == 2 { // First stat of the sidecar after creating filestore-0.
+		if stats == 5 { // Three image files, filestore-0, then the sidecar.
 			return unix.EIO
 		}
 		return orig(fd, st)
 	}
-	targets := []checkpoint.ResourceID{{ContainerName: "root", Path: "/"}}
-	if err := o.PrepareFilestoreSnapshot(targets); !errors.Is(err, unix.EIO) {
+	if err := save(); !errors.Is(err, unix.EIO) {
 		t.Fatalf("preparing sidecar: %v", err)
 	}
-	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
-		t.Fatalf("snapshot rollback left %v: %v", files, err)
+	for _, path := range []string{image, dir} {
+		if files, err := os.ReadDir(path); err != nil || len(files) != 0 {
+			t.Fatalf("rollback left %v in %s: %v", files, path, err)
+		}
 	}
-	if err := o.PrepareFilestoreSnapshot(targets); err != nil {
+	if donated != nil {
+		t.Fatal("sent a partial capture")
+	}
+	if err := save(); err != nil {
 		t.Fatal(err)
 	}
-	defer o.FilestoreSnapshotFiles[0].Close()
-	defer o.FilestoreSidecarFile.Close()
-	if len(o.snapshotIDs) != 2 || stats != 5 {
-		t.Fatalf("got %d file identities after %d stats", len(o.snapshotIDs), stats)
+	if len(donated) != 5 || stats != 11 {
+		t.Fatalf("got %d descriptors after %d stats", len(donated), stats)
+	}
+	for _, f := range donated {
+		if _, err := f.Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Errorf("descriptor %q still open: %v", f.Name(), err)
+		}
 	}
 }

@@ -72,15 +72,12 @@ func TestCheckpointPreRPCResumableLayoutGuards(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 				err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 					Compression:              "none",
 					Resume:                   false,
 					SkipFilestorePages:       true,
 					FilestoreSnapshotDir:     snapDir,
 					FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-					FilestoreSnapshotFiles:   []*os.File{fsFile},
-					FilestoreSidecarFile:     tmpFile,
 				})
 				if err == nil || !strings.Contains(err.Error(), "disjoint") {
 					t.Fatalf("Checkpoint(%s) = %v, want disjoint directory error", tc, err)
@@ -88,9 +85,9 @@ func TestCheckpointPreRPCResumableLayoutGuards(t *testing.T) {
 				if rpcCalls.Load() != 0 {
 					t.Fatal("Sentry RPC called despite overlapping directories")
 				}
-				for _, f := range []*os.File{fsFile, tmpFile} {
-					if _, serr := os.Lstat(f.Name()); !errors.Is(serr, fs.ErrNotExist) {
-						t.Errorf("snapshot file %s left behind: %v", f.Name(), serr)
+				for _, name := range []string{"filestore-0", "filestores.json.tmp"} {
+					if _, serr := os.Lstat(filepath.Join(snapDir, name)); !errors.Is(serr, fs.ErrNotExist) {
+						t.Errorf("snapshot file %s left behind: %v", name, serr)
 					}
 				}
 			})
@@ -123,15 +120,12 @@ func TestCheckpointPreRPCResumableLayoutGuards(t *testing.T) {
 				if err := os.WriteFile(existing, []byte("keep-artifact"), 0600); err != nil {
 					t.Fatal(err)
 				}
-				fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 				err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 					Compression:              "none",
 					Resume:                   false,
 					SkipFilestorePages:       true,
 					FilestoreSnapshotDir:     snapDir,
 					FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-					FilestoreSnapshotFiles:   []*os.File{fsFile},
-					FilestoreSidecarFile:     tmpFile,
 				})
 				if !errors.Is(err, fs.ErrExist) {
 					t.Fatalf("Checkpoint(%s) = %v, want fs.ErrExist", artifact, err)
@@ -142,9 +136,9 @@ func TestCheckpointPreRPCResumableLayoutGuards(t *testing.T) {
 				if b, rerr := os.ReadFile(existing); rerr != nil || string(b) != "keep-artifact" {
 					t.Fatalf("preexisting %s modified: %q %v", artifact, b, rerr)
 				}
-				for _, f := range []*os.File{fsFile, tmpFile} {
-					if _, serr := os.Lstat(f.Name()); !errors.Is(serr, fs.ErrNotExist) {
-						t.Errorf("snapshot file %s left behind: %v", f.Name(), serr)
+				for _, name := range []string{"filestore-0", "filestores.json.tmp"} {
+					if _, serr := os.Lstat(filepath.Join(snapDir, name)); !errors.Is(serr, fs.ErrNotExist) {
+						t.Errorf("snapshot file %s left behind: %v", name, serr)
 					}
 				}
 			})
@@ -164,7 +158,6 @@ func TestCheckpointPreRPCResumableLayoutGuards(t *testing.T) {
 		sb := startFakeCheckpointControlServer(t, cm)
 		imgDir, snapDir := t.TempDir(), t.TempDir()
 		publishFileAtFn = failPublishSidecarEPERM
-		fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 		err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   false,
@@ -172,8 +165,6 @@ func TestCheckpointPreRPCResumableLayoutGuards(t *testing.T) {
 			SplitFSCheckpointPaths:   []string{"/"},
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile},
-			FilestoreSidecarFile:     tmpFile,
 		})
 		if err == nil {
 			t.Fatal("expected rename EPERM error")
@@ -242,15 +233,12 @@ func TestCheckpointPreRPCResumableLayoutGuards(t *testing.T) {
 						snapArg += string(filepath.Separator)
 					}
 				}
-				fsFile, tmpFile := openTestSnapshotFiles(t, snapArg)
 				err := sb.Checkpoint(&config.Config{}, "c", imgArg, CheckpointOpts{
 					Compression:              "none",
 					Resume:                   false,
 					SkipFilestorePages:       true,
 					FilestoreSnapshotDir:     snapArg,
 					FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-					FilestoreSnapshotFiles:   []*os.File{fsFile},
-					FilestoreSidecarFile:     tmpFile,
 				})
 				if err == nil {
 					t.Fatalf("Checkpoint(%s) succeeded despite symlink directory", tc.name)
@@ -286,15 +274,12 @@ func TestCheckpointPreRPCResumableLayoutGuards(t *testing.T) {
 		if err := os.WriteFile(extraPath, []byte("foreign-filestore"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 		err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   false,
 			SkipFilestorePages:       true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile},
-			FilestoreSidecarFile:     tmpFile,
 		})
 		if err == nil || !strings.Contains(err.Error(), "filestore-99") {
 			t.Fatalf("Checkpoint = %v, want unexpected filestore-99 error", err)
@@ -350,15 +335,12 @@ func TestCheckpointStoppingRealURPCSendBoundaryClassification(t *testing.T) {
 			return urpc.NewClient(clientSock), nil
 		}
 
-		fsFile1, tmpFile1 := openTestSnapshotFiles(t, snapDir)
 		err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   false,
 			SkipFilestorePages:       true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile1},
-			FilestoreSidecarFile:     tmpFile1,
 		})
 		if err == nil {
 			t.Fatal("Attempt 1 unexpectedly succeeded on closed peer socket")
@@ -381,15 +363,12 @@ func TestCheckpointStoppingRealURPCSendBoundaryClassification(t *testing.T) {
 		// Attempt 2: restore real control server connection and retry in the
 		// EXACT same imgDir and snapDir -> must succeed!
 		sandboxConnectFn = origConnect
-		fsFile2, tmpFile2 := openTestSnapshotFiles(t, snapDir)
 		if err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   false,
 			SkipFilestorePages:       true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile2},
-			FilestoreSidecarFile:     tmpFile2,
 		}); err != nil {
 			t.Fatalf("same-directory retry after zero-byte NotSentError failed: %v", err)
 		}
@@ -424,7 +403,6 @@ func TestCheckpointStoppingRealURPCSendBoundaryClassification(t *testing.T) {
 			return urpc.NewClient(clientSock), nil
 		}
 
-		fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 		err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   false,
@@ -432,8 +410,6 @@ func TestCheckpointStoppingRealURPCSendBoundaryClassification(t *testing.T) {
 			CudaCheckpointPath:       strings.Repeat("x", 2<<20),
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile},
-			FilestoreSidecarFile:     tmpFile,
 		})
 		wg.Wait()
 		if err == nil {
@@ -488,15 +464,12 @@ func TestCheckpointStoppingRealURPCSendBoundaryClassification(t *testing.T) {
 			return urpc.NewClient(clientSock), nil
 		}
 
-		fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 		err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   false,
 			SkipFilestorePages:       true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile},
-			FilestoreSidecarFile:     tmpFile,
 		})
 		wg.Wait()
 		if err == nil {
@@ -549,15 +522,12 @@ func TestCheckpointNestedFilestoresSubdirCompat(t *testing.T) {
 		}
 		sb := startFakeCheckpointControlServer(t, cm)
 
-		fsFile1, tmpFile1 := openTestSnapshotFiles(t, snapDir)
 		err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   true,
 			SkipFilestorePages:       true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile1},
-			FilestoreSidecarFile:     tmpFile1,
 		})
 		if !errors.Is(err, os.ErrExist) {
 			t.Fatalf("attempt 1 Checkpoint(D, D/filestores) = %v, want os.ErrExist", err)
@@ -580,15 +550,12 @@ func TestCheckpointNestedFilestoresSubdirCompat(t *testing.T) {
 		if err := os.Remove(blockerPath); err != nil {
 			t.Fatal(err)
 		}
-		fsFile2, tmpFile2 := openTestSnapshotFiles(t, snapDir)
 		if err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   true,
 			SkipFilestorePages:       true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile2},
-			FilestoreSidecarFile:     tmpFile2,
 		}); err != nil {
 			t.Fatalf("attempt 2 same-dir retry in (D, D/filestores) failed: %v", err)
 		}
@@ -615,15 +582,12 @@ func TestCheckpointNestedFilestoresSubdirCompat(t *testing.T) {
 			if err := os.Mkdir(snapDir, 0700); err != nil {
 				t.Fatal(err)
 			}
-			fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 			if err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 				Compression:              "none",
 				Resume:                   false,
 				SkipFilestorePages:       true,
 				FilestoreSnapshotDir:     snapDir,
 				FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-				FilestoreSnapshotFiles:   []*os.File{fsFile},
-				FilestoreSidecarFile:     tmpFile,
 			}); err != nil {
 				t.Fatalf("clean stopping Checkpoint(D, D/filestores) failed: %v", err)
 			}
@@ -659,15 +623,12 @@ func TestCheckpointNestedFilestoresSubdirCompat(t *testing.T) {
 			}
 			origRename := publishFileAtFn
 			publishFileAtFn = failPublishSidecarEPERM
-			fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 			err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 				Compression:              "none",
 				Resume:                   false,
 				SkipFilestorePages:       true,
 				FilestoreSnapshotDir:     snapDir,
 				FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-				FilestoreSnapshotFiles:   []*os.File{fsFile},
-				FilestoreSidecarFile:     tmpFile,
 			})
 			if !errors.Is(err, syscall.EPERM) {
 				t.Fatalf("Checkpoint = %v, want EPERM", err)
@@ -739,7 +700,6 @@ func TestCheckpointNestedFilestoresSubdirCompat(t *testing.T) {
 			if err := os.Mkdir(snapDir, 0700); err != nil {
 				t.Fatal(err)
 			}
-			fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 			err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 				Compression:              "none",
 				Resume:                   false,
@@ -747,8 +707,6 @@ func TestCheckpointNestedFilestoresSubdirCompat(t *testing.T) {
 				ExtentSnapshot:           true,
 				FilestoreSnapshotDir:     snapDir,
 				FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-				FilestoreSnapshotFiles:   []*os.File{fsFile},
-				FilestoreSidecarFile:     tmpFile,
 			})
 			if err == nil || !strings.Contains(err.Error(), "disjoint") {
 				t.Fatalf("extent Checkpoint(D, D/filestores) = %v, want disjoint error", err)
@@ -773,15 +731,12 @@ func TestCheckpointNestedFilestoresSubdirCompat(t *testing.T) {
 				if err := os.MkdirAll(snapDir, 0700); err != nil {
 					t.Fatal(err)
 				}
-				fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 				err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 					Compression:              "none",
 					Resume:                   false,
 					SkipFilestorePages:       true,
 					FilestoreSnapshotDir:     snapDir,
 					FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-					FilestoreSnapshotFiles:   []*os.File{fsFile},
-					FilestoreSidecarFile:     tmpFile,
 				})
 				if err == nil || !strings.Contains(err.Error(), "disjoint") {
 					t.Fatalf("Checkpoint(D, D/%s) = %v, want disjoint error", rel, err)
@@ -811,15 +766,12 @@ func TestCheckpointNestedFilestoresSubdirCompat(t *testing.T) {
 				if err := os.Symlink(targetDir, snapLink); err != nil {
 					t.Fatal(err)
 				}
-				fsFile, tmpFile := openTestSnapshotFiles(t, snapLink)
 				err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 					Compression:              "none",
 					Resume:                   resume,
 					SkipFilestorePages:       true,
 					FilestoreSnapshotDir:     snapLink,
 					FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-					FilestoreSnapshotFiles:   []*os.File{fsFile},
-					FilestoreSidecarFile:     tmpFile,
 				})
 				if err == nil {
 					t.Fatalf("Checkpoint(resume=%t) accepted symlink D/filestores", resume)
@@ -851,15 +803,12 @@ func TestCheckpointNestedFilestoresSubdirCompat(t *testing.T) {
 			if err := os.WriteFile(staleArtifact, []byte("stale-pages"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 			err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 				Compression:              "none",
 				Resume:                   false,
 				SkipFilestorePages:       true,
 				FilestoreSnapshotDir:     snapDir,
 				FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-				FilestoreSnapshotFiles:   []*os.File{fsFile},
-				FilestoreSidecarFile:     tmpFile,
 			})
 			if !errors.Is(err, fs.ErrExist) {
 				t.Fatalf("Checkpoint = %v, want fs.ErrExist", err)
@@ -885,15 +834,12 @@ func TestCheckpointNestedFilestoresSubdirCompat(t *testing.T) {
 			if err := os.Mkdir(filepath.Join(imgDir, "filestores"), 0700); err != nil {
 				t.Fatal(err)
 			}
-			fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 			err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 				Compression:              "none",
 				Resume:                   false,
 				SkipFilestorePages:       true,
 				FilestoreSnapshotDir:     snapDir,
 				FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-				FilestoreSnapshotFiles:   []*os.File{fsFile},
-				FilestoreSidecarFile:     tmpFile,
 			})
 			if !errors.Is(err, fs.ErrExist) {
 				t.Fatalf("Checkpoint = %v, want fs.ErrExist for unrelated D/filestores when snapDir is disjoint", err)
@@ -942,7 +888,6 @@ func TestCheckpointRejectsSymlinkDotDotPathDivergence(t *testing.T) {
 		sb := startFakeCheckpointControlServer(t, &containerManager{
 			checkpointFn: func(*control.SaveOpts) error { rpcCalls.Add(1); return nil },
 		})
-		fsFile, tmpFile := openTestSnapshotFiles(t, workSnap)
 		// Raw OS resolution hits empty dataImages; lexical Clean hits workImages!
 		divergentImg := workAlias + "/../images"
 		err := sb.Checkpoint(&config.Config{}, "c", divergentImg, CheckpointOpts{
@@ -951,8 +896,6 @@ func TestCheckpointRejectsSymlinkDotDotPathDivergence(t *testing.T) {
 			SkipFilestorePages:       true,
 			FilestoreSnapshotDir:     workSnap,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile},
-			FilestoreSidecarFile:     tmpFile,
 		})
 		if err == nil || !strings.Contains(err.Error(), "resolves differently") {
 			t.Fatalf("Checkpoint(divergent imagePath) = %v, want path-divergence error", err)
@@ -977,7 +920,6 @@ func TestCheckpointRejectsSymlinkDotDotPathDivergence(t *testing.T) {
 		sb := startFakeCheckpointControlServer(t, &containerManager{
 			checkpointFn: func(*control.SaveOpts) error { rpcCalls.Add(1); return nil },
 		})
-		fsFile, tmpFile := openTestSnapshotFiles(t, workSnap)
 		divergentSnap := workAlias + "/../snap"
 		err := sb.Checkpoint(&config.Config{}, "c", dataImages, CheckpointOpts{
 			Compression:              "none",
@@ -985,8 +927,6 @@ func TestCheckpointRejectsSymlinkDotDotPathDivergence(t *testing.T) {
 			SkipFilestorePages:       true,
 			FilestoreSnapshotDir:     divergentSnap,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile},
-			FilestoreSidecarFile:     tmpFile,
 		})
 		if err == nil || !strings.Contains(err.Error(), "resolves differently") {
 			t.Fatalf("Checkpoint(divergent snapshotDir) = %v, want path-divergence error", err)

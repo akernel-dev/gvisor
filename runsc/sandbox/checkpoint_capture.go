@@ -58,25 +58,11 @@ type CheckpointOpts struct {
 	// must be captured out-of-band and adopted on restore.
 	SkipFilestorePages bool
 
-	// FilestoreSnapshotDir internalizes the filestore capture: inside the
-	// checkpoint's freeze window, each private MemoryFile's backing file is
-	// copied to FilestoreSnapshotFiles[i] (created by the container
-	// process under this directory), and the filestores.json manifest is
-	// written to FilestoreSidecarFile and renamed into place on success.
-	// Requires SkipFilestorePages.
+	// The caller identifies mounts. Only Checkpoint opens, owns and
+	// publishes their backing files and temporary manifest.
 	ExtentSnapshot           bool
 	FilestoreSnapshotDir     string
 	FilestoreSnapshotTargets []checkpoint.ResourceID
-	FilestoreSnapshotFiles   []*os.File
-	FilestoreSidecarFile     *os.File
-	snapshotIDs              map[*os.File]fileIdentityRef
-
-	// PinnedImageDir and PinnedSnapshotDir, if non-nil, supply caller-owned
-	// directory FDs opened once before artifact preparation so preparation,
-	// pre-checks, core writes, publication, and failure rollback all share a
-	// single pinned directory pair. Ownership remains with the caller.
-	PinnedImageDir    *os.File
-	PinnedSnapshotDir *os.File
 
 	// ContainerCreatedAt, if non-zero during Checkpoint, is recorded in
 	// stopping-capture completion receipts alongside Sandbox.StartTime to bind
@@ -99,58 +85,21 @@ type CheckpointOpts struct {
 	SplitFSCheckpointPaths     []string
 }
 
-// PrepareFilestoreSnapshot creates the targets and temporary sidecar in the
-// pinned snapshot directory. Checkpoint takes ownership of the files and
-// their identities on success.
-func (o *CheckpointOpts) PrepareFilestoreSnapshot(targets []checkpoint.ResourceID) (retErr error) {
-	if o.PinnedSnapshotDir == nil {
-		return fmt.Errorf("missing pinned filestore snapshot directory")
-	}
-	dirFD := int(o.PinnedSnapshotDir.Fd())
-	ids := make(map[*os.File]fileIdentityRef, len(targets)+1)
-	defer func() {
-		if retErr != nil {
-			for f, id := range ids {
-				retErr = errors.Join(retErr, f.Close(), unlinkIfSameIdentityAt(dirFD, filepath.Base(f.Name()), f.Name(), id.dev, id.ino))
-			}
-		}
-	}()
-	files := make([]*os.File, len(targets))
-	for i := range targets {
-		name := "filestore-" + strconv.Itoa(i)
-		f, id, err := createCheckpointFileAt(dirFD, name, filepath.Join(o.FilestoreSnapshotDir, name), unix.O_RDWR, 0600)
-		if err != nil {
-			return fmt.Errorf("creating filestore snapshot artifact: %w", err)
-		}
-		files[i], ids[f] = f, id
-	}
-	const tmp = "filestores.json.tmp"
-	sidecar, id, err := createCheckpointFileAt(dirFD, tmp, filepath.Join(o.FilestoreSnapshotDir, tmp), unix.O_WRONLY, 0600)
-	if err != nil {
-		return fmt.Errorf("creating filestore sidecar temp file: %w", err)
-	}
-	ids[sidecar] = id
-	o.snapshotIDs = ids
-	o.FilestoreSnapshotTargets = targets
-	o.FilestoreSnapshotFiles = files
-	o.FilestoreSidecarFile = sidecar
-	return nil
-}
-
-// captureDirs holds the pinned directories and their completion receipts.
-// A caller may donate the directory pair, but a partial pair is invalid.
+// captureDirs owns the directory pair through publication or rollback.
+// The RPC payload owns the open files. Only auxiliary metadata can be
+// rolled back separately after a successful stopping save.
 type captureDirs struct {
 	image, snapshot int
-	owned           bool
-	imageReceipt    fileIdentityRef
-	snapReceipt     fileIdentityRef
+	imageReceipt, snapReceipt, sidecarID fileIdentityRef
+	sidecar *os.File
 }
 
-func (d *captureDirs) close() {
-	if d.owned {
-		_ = unix.Close(d.image)
-		_ = unix.Close(d.snapshot)
+func (d *captureDirs) rollback(imagePath, snapshotDir string) error {
+	err := d.removeReceipts(imagePath, snapshotDir)
+	if id := d.sidecarID; id.ok {
+		err = errors.Join(err, unlinkIfSameIdentityAt(d.snapshot, "filestores.json.tmp", d.sidecar.Name(), id.dev, id.ino))
 	}
+	return err
 }
 
 // Checkpoint transfers one capture to the caller or publishes a full image.
@@ -158,84 +107,13 @@ func (d *captureDirs) close() {
 func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, opts CheckpointOpts) (retErr error) {
 	log.Debugf("Checkpoint sandbox %q, imagePath %q, opts %+v", s.ID, imagePath, opts)
 
-	// The container creates snapshot files with O_EXCL before calling us.
-	// Keep cleanup armed across host-side publication for leave-running
-	// captures (Resume=true) so pre-publish failures stay retryable in the
-	// same directory. For stopping captures (Resume=false), once the Sentry
-	// RPC succeeds and stops the source sandbox, preserve the captured files
-	// so publication can be resumed via --resume-publish instead of losing
-	// both the source and the capture.
-	// Direct Sandbox callers may supply their own open files.
-	var identityErr error
-	snapshotIdentity := func(f *os.File) fileIdentityRef {
-		if f == nil {
-			return fileIdentityRef{}
-		}
-		if id, ok := opts.snapshotIDs[f]; ok {
-			return id
-		}
-		dev, ino, err := fileIdentity(f)
-		if err != nil {
-			identityErr = errors.Join(identityErr, fmt.Errorf("stating snapshot file %q: %w", f.Name(), err))
-			return fileIdentityRef{}
-		}
-		return fileIdentityRef{dev: dev, ino: ino, ok: true}
-	}
-	snapFileIDs := make([]fileIdentityRef, len(opts.FilestoreSnapshotFiles))
-	for i, f := range opts.FilestoreSnapshotFiles {
-		snapFileIDs[i] = snapshotIdentity(f)
-	}
-	sidecarID := snapshotIdentity(opts.FilestoreSidecarFile)
-
 	dirs := captureDirs{image: -1, snapshot: -1}
-	if opts.PinnedImageDir != nil {
-		dirs.image = int(opts.PinnedImageDir.Fd())
-	}
-	if opts.PinnedSnapshotDir != nil {
-		dirs.snapshot = int(opts.PinnedSnapshotDir.Fd())
-	}
-	defer dirs.close()
-	snapshotInPayload := false
-	removeSnapshotFile := func(f *os.File, id fileIdentityRef) {
-		if !snapshotInPayload {
-			retErr = errors.Join(retErr, f.Close())
+	defer func() {
+		if dirs.image >= 0 {
+			_ = unix.Close(dirs.image)
+			_ = unix.Close(dirs.snapshot)
 		}
-		if !id.ok {
-			retErr = errors.Join(retErr, fmt.Errorf("refusing to remove %q without verified file identity", f.Name()))
-			return
-		}
-		dirFD := dirs.snapshot
-		if dirFD < 0 {
-			fd, err := unix.Open(filepath.Dir(f.Name()), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-			if err != nil {
-				retErr = errors.Join(retErr, err)
-				return
-			}
-			defer unix.Close(fd)
-			dirFD = fd
-		}
-		retErr = errors.Join(retErr, unlinkIfSameIdentityAt(dirFD, filepath.Base(f.Name()), f.Name(), id.dev, id.ino))
-	}
-	filestoreFilesCleanup := cleanup.Make(func() {
-		for i, f := range opts.FilestoreSnapshotFiles {
-			if f != nil {
-				removeSnapshotFile(f, snapFileIDs[i])
-			}
-		}
-	})
-	defer filestoreFilesCleanup.Clean()
-	sidecarTmpCleanup := cleanup.Make(func() {
-		if opts.FilestoreSidecarFile != nil {
-			removeSnapshotFile(opts.FilestoreSidecarFile, sidecarID)
-		}
-	})
-	defer sidecarTmpCleanup.Clean()
-	var receiptCleanup cleanup.Cleanup
-	defer receiptCleanup.Clean()
-
-	if identityErr != nil {
-		return identityErr
-	}
+	}()
 	if err := validateExtentCapture(opts); err != nil {
 		return err
 	}
@@ -279,44 +157,20 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		return err
 	}
 	defer localArtifacts.close()
+	// Once the source may have stopped, never undo its core capture.
+	// A visible publication also survives errors in the final barriers.
+	keep := false
 	defer func() {
-		if retErr != nil {
-			if rmErr := localArtifacts.cleanup(); rmErr != nil {
-				retErr = errors.Join(retErr, rmErr)
-			}
+		if retErr != nil && !keep {
+			retErr = errors.Join(retErr, dirs.rollback(imagePath, opts.FilestoreSnapshotDir), localArtifacts.cleanup())
 		}
 	}()
 
 	if opts.FilestoreSnapshotDir != "" {
-		if !opts.SkipFilestorePages {
-			return fmt.Errorf("--filestore-snapshot-dir requires --skip-filestore-pages")
+		if err := dirs.addFilestores(localArtifacts, &opts, &opt); err != nil {
+			return err
 		}
-		if opt.UseCheckpointGofer {
-			return fmt.Errorf("--filestore-snapshot-dir is not supported with the checkpoint gofer")
-		}
-		base := len(opt.FilePayload.Files)
-		for i, dest := range opts.FilestoreSnapshotFiles {
-			var snapshotID string
-			if opts.ExtentSnapshot {
-				snapshotID = rand.Text()
-			}
-			opt.FilestoreSnapshot = append(opt.FilestoreSnapshot, control.FilestoreSnapshotTarget{
-				SnapshotID: snapshotID,
-				Transient:  opts.automatic && opts.Resume,
-				ResourceID: opts.FilestoreSnapshotTargets[i],
-				Name:       fmt.Sprintf("filestore-%d", i),
-				FDIndex:    base + i,
-			})
-			opt.FilePayload.Files = append(opt.FilePayload.Files, dest)
-		}
-		opt.FilestoreSidecarFDIndex = base + len(opts.FilestoreSnapshotFiles)
-		opt.FilePayload.Files = append(opt.FilePayload.Files, opts.FilestoreSidecarFile)
-		snapshotInPayload = true
-
 		if !opts.Resume && len(bundles) == 0 {
-			receiptCleanup.Add(func() {
-				retErr = errors.Join(retErr, dirs.removeReceipts(imagePath, opts.FilestoreSnapshotDir))
-			})
 			if err := dirs.addReceipts(s, cid, imagePath, &opts, &opt); err != nil {
 				return err
 			}
@@ -350,10 +204,7 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 				remoteErr urpc.RemoteError
 			)
 			if !errors.As(err, &notSent) && !errors.As(err, &remoteErr) {
-				localArtifacts.release()
-				filestoreFilesCleanup.Release()
-				sidecarTmpCleanup.Release()
-				receiptCleanup.Release()
+				keep = true
 				if opts.automatic {
 					return fmt.Errorf("checkpointing container %q (outcome unknown, retry the stopping checkpoint after exit): %w", cid, err)
 				}
@@ -372,18 +223,12 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 	}
 	if !opts.Resume && saveRes.CoreSaved && saveRes.PostSaveError != "" {
 		localArtifacts.release()
-		filestoreFilesCleanup.Release()
-		if saveRes.SidecarWritten && opts.FilestoreSidecarFile != nil {
-			if syncErr := syncFilestoreSidecar(opts.FilestoreSidecarFile); syncErr == nil {
-				if closeErr := opts.FilestoreSidecarFile.Close(); closeErr == nil {
-					sidecarTmpCleanup.Release()
-				}
-			}
+		if saveRes.SidecarWritten && dirs.sidecar != nil && syncFilestoreSidecar(dirs.sidecar) == nil && dirs.sidecar.Close() == nil {
+			dirs.sidecarID = fileIdentityRef{}
 		}
 		return fmt.Errorf("checkpointing container %q (core checkpoint files completed and preserved on disk, but writing auxiliary publish metadata failed so --resume-publish is unavailable): %s", cid, saveRes.PostSaveError)
 	}
 	if opts.FilestoreSnapshotDir == "" {
-		localArtifacts.release()
 		s.Checkpointed = true
 		return nil
 	}
@@ -401,41 +246,22 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 
 	if !opts.Resume {
 		localArtifacts.release()
-		filestoreFilesCleanup.Release()
-		// A successful stopping RPC with receipts means the Sentry synced
-		// both receipts and the complete sidecar. Never unlink that evidence
-		// on a later host sync or close error. Replay verifies it first.
-		if opt.ResumePublish != nil {
-			sidecarTmpCleanup.Release()
-			receiptCleanup.Release()
-		}
+		// Sentry has synced both receipts and the complete sidecar.
+		keep = opt.ResumePublish != nil
 	}
 
-	if err := opts.closeSidecar(opt.ResumePublish != nil); err != nil {
+	if err := opts.closeSidecar(dirs.sidecar, opt.ResumePublish != nil); err != nil {
 		return err
 	}
 	if opts.automatic && opts.Resume {
-		localArtifacts.release()
-		filestoreFilesCleanup.Release()
-		sidecarTmpCleanup.Release()
 		discardPending.Release()
 		return nil
 	}
-	if !opts.Resume {
-		sidecarTmpCleanup.Release()
-	}
-
 	published, pubErr := dirs.publishSidecar(imagePath, &opts, &opt)
+	keep = !opts.Resume || published
 	if !published {
 		return pubErr
 	}
-	// The manifest became externally visible (via RENAME_NOREPLACE or hard
-	// link); preserve all published artifacts even if temp-name cleanup,
-	// post-publish directory fsync, receipt cleanup, or delta commit fails.
-	localArtifacts.release()
-	filestoreFilesCleanup.Release()
-	sidecarTmpCleanup.Release()
-	receiptCleanup.Release()
 	if !opts.automatic {
 		s.Checkpointed = true
 	}
@@ -458,16 +284,8 @@ func (dirs *captureDirs) preflight(imagePath string, opts *CheckpointOpts, split
 		opts.FilestoreSnapshotDir = cleanSnapDir
 
 		var nestedFilestores bool
-		switch {
-		case dirs.image >= 0 && dirs.snapshot >= 0:
-			nestedFilestores, err = pinnedCheckpointLayout(dirs.image, dirs.snapshot, opts.ExtentSnapshot)
-		case dirs.image < 0 && dirs.snapshot < 0:
-			requireNoFollow := !opts.Resume && !split
-			nestedFilestores, dirs.image, dirs.snapshot, err = validateCheckpointDirLayout(imagePath, opts.FilestoreSnapshotDir, opts.ExtentSnapshot, requireNoFollow)
-			dirs.owned = err == nil
-		default:
-			return fmt.Errorf("checkpoint directories must be pinned as a pair")
-		}
+		requireNoFollow := opts.automatic || (!opts.Resume && !split)
+		nestedFilestores, dirs.image, dirs.snapshot, err = validateCheckpointDirLayout(imagePath, cleanSnapDir, opts.ExtentSnapshot, requireNoFollow)
 		if err != nil {
 			return err
 		}
@@ -478,16 +296,7 @@ func (dirs *captureDirs) preflight(imagePath string, opts *CheckpointOpts, split
 			}
 		}
 		if !opts.Resume && !split {
-			// Verify snapshotDir contains no undeclared preexisting filestore-N
-			// artifacts (only the filestore-0..N-1 files created for this attempt).
-			declaredFilestores := make(map[string]int64, len(opts.FilestoreSnapshotFiles))
-			for i := range opts.FilestoreSnapshotFiles {
-				declaredFilestores[fmt.Sprintf("filestore-%d", i)] = 0
-			}
-			if err := checkNoUnexpectedFilestoreArtifacts(dirs.snapshot, opts.FilestoreSnapshotDir, declaredFilestores); err != nil {
-				return err
-			}
-			if err := rejectMarkerAt(dirs.image, checkpoint.ImageResumePublishReceiptName); err != nil {
+			if err := checkNoUnexpectedFilestoreArtifacts(dirs.snapshot, cleanSnapDir, nil); err != nil {
 				return err
 			}
 			if err := rejectMarkerAt(dirs.snapshot, checkpoint.SnapshotResumePublishReceiptName); err != nil {
@@ -518,6 +327,43 @@ func (dirs *captureDirs) preflight(imagePath string, opts *CheckpointOpts, split
 			return fmt.Errorf("split filesystem checkpoint is not supported with GCS/gofer")
 		}
 	}
+	return nil
+}
+
+func (d *captureDirs) addFilestores(files *localUncommittedArtifacts, opts *CheckpointOpts, opt *control.SaveOpts) error {
+	if !opts.SkipFilestorePages {
+		return fmt.Errorf("--filestore-snapshot-dir requires --skip-filestore-pages")
+	}
+	if opt.UseCheckpointGofer {
+		return fmt.Errorf("--filestore-snapshot-dir is not supported with the checkpoint gofer")
+	}
+	for i, target := range opts.FilestoreSnapshotTargets {
+		name := "filestore-" + strconv.Itoa(i)
+		f, err := files.createAt(d.snapshot, name, filepath.Join(opts.FilestoreSnapshotDir, name), unix.O_RDWR, 0600)
+		if err != nil {
+			return fmt.Errorf("creating filestore snapshot artifact: %w", err)
+		}
+		var id string
+		if opts.ExtentSnapshot {
+			id = rand.Text()
+		}
+		opt.FilestoreSnapshot = append(opt.FilestoreSnapshot, control.FilestoreSnapshotTarget{
+			SnapshotID: id,
+			Transient: opts.automatic && opts.Resume,
+			ResourceID: target,
+			Name: name,
+			FDIndex: len(opt.Files),
+		})
+		opt.Files = append(opt.Files, f)
+	}
+	const tmp = "filestores.json.tmp"
+	var err error
+	d.sidecar, d.sidecarID, err = createCheckpointFileAt(d.snapshot, tmp, filepath.Join(opts.FilestoreSnapshotDir, tmp), unix.O_WRONLY, 0600)
+	if err != nil {
+		return fmt.Errorf("creating filestore sidecar temp file: %w", err)
+	}
+	opt.FilestoreSidecarFDIndex = len(opt.Files)
+	opt.Files = append(opt.Files, d.sidecar)
 	return nil
 }
 
@@ -570,15 +416,15 @@ func (dirs *captureDirs) addReceipts(s *Sandbox, cid, imagePath string, opts *Ch
 	return nil
 }
 
-func (opts *CheckpointOpts) closeSidecar(recoverable bool) error {
+func (opts *CheckpointOpts) closeSidecar(sidecar *os.File, recoverable bool) error {
 	// Sentry writes the sidecar manifest after closing all required checkpoint
 	// writers. Keep a fallback empty-manifest write for zero filestore mounts
 	// only if the donated sidecar is still empty.
-	if len(opts.FilestoreSnapshotFiles) == 0 {
-		if fi, serr := opts.FilestoreSidecarFile.Stat(); serr != nil {
+	if len(opts.FilestoreSnapshotTargets) == 0 {
+		if fi, serr := sidecar.Stat(); serr != nil {
 			return fmt.Errorf("stating filestores.json.tmp: %w", serr)
 		} else if fi.Size() == 0 {
-			if err := checkpoint.WriteFilestoreSidecar(opts.FilestoreSidecarFile, nil); err != nil {
+			if err := checkpoint.WriteFilestoreSidecar(sidecar, nil); err != nil {
 				if !opts.Resume {
 					return fmt.Errorf("failed to write empty filestores.json (source container stopped; core checkpoint files preserved, filestore metadata incomplete): %w", err)
 				}
@@ -589,15 +435,15 @@ func (opts *CheckpointOpts) closeSidecar(recoverable bool) error {
 	if opts.automatic && opts.Resume {
 		// This private capture is consumed by assembleImage in this CLI.
 		// It has no public sidecar or durable replay contract.
-		if err := opts.FilestoreSidecarFile.Close(); err != nil {
+		if err := sidecar.Close(); err != nil {
 			return fmt.Errorf("close private filestore manifest: %w", err)
 		}
 		return nil
 	}
-	if err := syncFilestoreSidecar(opts.FilestoreSidecarFile); err != nil {
+	if err := syncFilestoreSidecar(sidecar); err != nil {
 		return opts.sidecarError("fsync", recoverable, err)
 	}
-	if err := opts.FilestoreSidecarFile.Close(); err != nil {
+	if err := sidecar.Close(); err != nil {
 		return opts.sidecarError("close", recoverable, err)
 	}
 	return nil
@@ -639,7 +485,7 @@ func (dirs *captureDirs) publishSidecar(imagePath string, opts *CheckpointOpts, 
 	}
 	final := filepath.Join(opts.FilestoreSnapshotDir, "filestores.json")
 	var pubErr error
-	published, pubErr = publishFileAtFn(dirs.snapshot, "filestores.json.tmp", "filestores.json", opts.FilestoreSidecarFile.Name(), final)
+	published, pubErr = publishFileAtFn(dirs.snapshot, "filestores.json.tmp", "filestores.json", dirs.sidecar.Name(), final)
 	if !published {
 		if !opts.Resume {
 			if opt.ResumePublish != nil {

@@ -88,7 +88,7 @@ func syncDirFD(dirFD int, displayDir string) error {
 }
 
 func validateExtentCapture(opts CheckpointOpts) error {
-	if opts.ExtentSnapshot && (opts.FilestoreSnapshotDir == "" || !opts.SkipFilestorePages || len(opts.FilestoreSnapshotFiles) != 1 || len(opts.FilestoreSnapshotTargets) != 1 || opts.FilestoreSnapshotTargets[0].Path != "/" || len(opts.SplitFSCheckpointPaths) != 0) {
+	if opts.ExtentSnapshot && (opts.FilestoreSnapshotDir == "" || !opts.SkipFilestorePages || len(opts.FilestoreSnapshotTargets) != 1 || opts.FilestoreSnapshotTargets[0].Path != "/" || len(opts.SplitFSCheckpointPaths) != 0) {
 		return fmt.Errorf("extent publication requires one root filestore snapshot and a local process image")
 	}
 	return nil
@@ -159,11 +159,9 @@ func writeExtentImageManifestFromDigestsAt(snapDirFD int, snapshotDir, id string
 }
 
 type trackedUncommittedFile struct {
-	inSubdir   bool
-	name       string
-	displayRel string
-	dev        uint64
-	ino        uint64
+	dirFD int
+	name, path string
+	id fileIdentityRef
 }
 
 type localUncommittedArtifacts struct {
@@ -183,13 +181,17 @@ func (u *localUncommittedArtifacts) create(name string, flags int, mode uint32, 
 	if inSubdir {
 		dirFD, rel = u.splitSubdirFD, filepath.Join(u.splitSubdirName, name)
 	}
-	f, id, err := createCheckpointFileAt(dirFD, name, filepath.Join(u.displayDir, rel), flags, mode)
+	return u.createAt(dirFD, name, filepath.Join(u.displayDir, rel), flags, mode)
+}
+
+// createAt records ownership before returning a file for donation to the
+// Sentry. Rollback uses the pinned parent and original inode for every file.
+func (u *localUncommittedArtifacts) createAt(dirFD int, name, path string, flags int, mode uint32) (*os.File, error) {
+	f, id, err := createCheckpointFileAt(dirFD, name, path, flags, mode)
 	if err != nil {
 		return nil, err
 	}
-	u.files = append(u.files, trackedUncommittedFile{
-		inSubdir: inSubdir, name: name, displayRel: rel, dev: id.dev, ino: id.ino,
-	})
+	u.files = append(u.files, trackedUncommittedFile{dirFD, name, path, id})
 	return f, nil
 }
 
@@ -227,16 +229,7 @@ func (u *localUncommittedArtifacts) cleanup() error {
 	// Remove in reverse order so checkpoint.img is removed last.
 	for i := len(u.files) - 1; i >= 0; i-- {
 		f := u.files[i]
-		parentFD := u.dirFD
-		if f.inSubdir {
-			parentFD = u.splitSubdirFD
-		}
-		displayPath := filepath.Join(u.displayDir, f.displayRel)
-		if parentFD < 0 {
-			retErr = errors.Join(retErr, fmt.Errorf("refusing to remove %q without pinned directory FD", displayPath))
-			continue
-		}
-		if err := unlinkIfSameIdentityAt(parentFD, f.name, displayPath, f.dev, f.ino); err != nil {
+		if err := unlinkIfSameIdentityAt(f.dirFD, f.name, f.path, f.id.dev, f.id.ino); err != nil {
 			retErr = errors.Join(retErr, err)
 		}
 	}

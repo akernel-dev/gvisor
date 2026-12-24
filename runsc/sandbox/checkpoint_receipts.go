@@ -226,7 +226,7 @@ func checkNoUnexpectedFilestoreArtifacts(snapDirFD int, snapshotDir string, decl
 		name := entry.Name()
 		if checkpoint.IsValidFilestoreArtifactName(name) {
 			if _, ok := declared[name]; !ok {
-				return fmt.Errorf("snapshot directory %q contains unexpected filestore artifact %q not listed in sidecar/receipt", snapshotDir, name)
+				return fmt.Errorf("snapshot directory %q contains unexpected filestore artifact %q: %w", snapshotDir, name, fs.ErrExist)
 			}
 		}
 	}

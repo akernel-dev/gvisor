@@ -163,25 +163,6 @@ func openDirNoFollow(dirPath string) (int, error) {
 	return fd, nil
 }
 
-// OpenPinnedCheckpointDirs validates imagePath and snapshotDir consistency and
-// directory layout, then returns caller-owned directory handles passed through
-// prepareFilestoreSnapshotAt and Sandbox.Checkpoint.
-func OpenPinnedCheckpointDirs(imagePath, snapshotDir string, extentSnapshot, requireNoFollow bool) (*os.File, *os.File, error) {
-	cleanImg, err := ValidateConsistentDirPath(imagePath)
-	if err != nil {
-		return nil, nil, fmt.Errorf("checking image directory %q: %w", imagePath, err)
-	}
-	cleanSnap, err := ValidateConsistentDirPath(snapshotDir)
-	if err != nil {
-		return nil, nil, fmt.Errorf("checking filestore snapshot directory %q: %w", snapshotDir, err)
-	}
-	_, imgFD, snapFD, err := validateCheckpointDirLayout(cleanImg, cleanSnap, extentSnapshot, requireNoFollow)
-	if err != nil {
-		return nil, nil, err
-	}
-	return os.NewFile(uintptr(imgFD), cleanImg), os.NewFile(uintptr(snapFD), cleanSnap), nil
-}
-
 func sameDirEntryAtNoFollow(parentDirFD int, name string, targetDirFD int) (bool, error) {
 	var childSt, targetSt unix.Stat_t
 	if err := unix.Fstatat(parentDirFD, name, &childSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {

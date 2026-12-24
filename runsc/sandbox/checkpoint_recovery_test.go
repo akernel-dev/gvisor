@@ -95,7 +95,6 @@ func TestResumePublishHardExitSubprocess(t *testing.T) {
 			t.Fatalf("unknown stage %q", stage)
 		}
 
-		fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 		opts := CheckpointOpts{
 			Compression:              "none",
 			Resume:                   false,
@@ -103,8 +102,6 @@ func TestResumePublishHardExitSubprocess(t *testing.T) {
 			ExtentSnapshot:           extent,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile},
-			FilestoreSidecarFile:     tmpFile,
 		}
 		if private {
 			opts.automatic = true
@@ -226,7 +223,6 @@ func TestResumePublishStateTableAndSecurity(t *testing.T) {
 		})
 		origPub := publishFileAtFn
 		publishFileAtFn = failPublishSidecarEPERM
-		fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 		err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   false,
@@ -234,8 +230,6 @@ func TestResumePublishStateTableAndSecurity(t *testing.T) {
 			ExtentSnapshot:           extent,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile},
-			FilestoreSidecarFile:     tmpFile,
 		})
 		publishFileAtFn = origPub
 		if !errors.Is(err, syscall.EPERM) {
@@ -424,7 +418,6 @@ func TestResumePublishStateTableAndSecurity(t *testing.T) {
 				sb := startFakeCheckpointControlServer(t, &containerManager{
 					checkpointFn: func(*control.SaveOpts) error { rpcCalls.Add(1); return nil },
 				})
-				fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 				err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 					Compression:              "none",
 					Resume:                   false,
@@ -432,8 +425,6 @@ func TestResumePublishStateTableAndSecurity(t *testing.T) {
 					ExtentSnapshot:           false,
 					FilestoreSnapshotDir:     snapDir,
 					FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-					FilestoreSnapshotFiles:   []*os.File{fsFile},
-					FilestoreSidecarFile:     tmpFile,
 				})
 				if !errors.Is(err, fs.ErrExist) || rpcCalls.Load() != 0 {
 					t.Fatalf("Checkpoint(non-extent + %s) = %v (rpc=%d), want ErrExist & 0 RPC", fname, err, rpcCalls.Load())
@@ -469,7 +460,6 @@ func TestResumePublishStateTableAndSecurity(t *testing.T) {
 					return origUnlink(dirFD, name)
 				}
 
-				fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 				err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 					Compression:              "none",
 					Resume:                   leaveRunning,
@@ -477,8 +467,6 @@ func TestResumePublishStateTableAndSecurity(t *testing.T) {
 					ExtentSnapshot:           true,
 					FilestoreSnapshotDir:     snapDir,
 					FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-					FilestoreSnapshotFiles:   []*os.File{fsFile},
-					FilestoreSidecarFile:     tmpFile,
 				})
 				if !errors.Is(err, syscall.EPERM) {
 					t.Fatalf("Checkpoint(capture link-ok/unlink-fail, resume=%t) = %v, want EPERM", leaveRunning, err)
@@ -493,7 +481,6 @@ func TestResumePublishStateTableAndSecurity(t *testing.T) {
 							t.Fatalf("leave-running left %s behind after capture unlink failure: %v", gone, serr)
 						}
 					}
-					fs2, tmp2 := openTestSnapshotFiles(t, snapDir)
 					if err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 						Compression:              "none",
 						Resume:                   true,
@@ -501,8 +488,6 @@ func TestResumePublishStateTableAndSecurity(t *testing.T) {
 						ExtentSnapshot:           true,
 						FilestoreSnapshotDir:     snapDir,
 						FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-						FilestoreSnapshotFiles:   []*os.File{fs2},
-						FilestoreSidecarFile:     tmp2,
 					}); err != nil {
 						t.Fatalf("leave-running same-dir retry failed: %v", err)
 					}
@@ -544,15 +529,12 @@ func TestResumePublishStateTableAndSecurity(t *testing.T) {
 			}
 			return origUnlinkRec(dirFD, name, displayPath, dev, ino)
 		}
-		fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 		err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   false,
 			SkipFilestorePages:       true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile},
-			FilestoreSidecarFile:     tmpFile,
 		})
 		unlinkReceiptAtFn = origUnlinkRec
 		if !errors.Is(err, syscall.EPERM) {

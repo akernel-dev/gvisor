@@ -46,30 +46,16 @@ func TestCheckpointCleansSnapshotBeforeRPC(t *testing.T) {
 			if err := os.WriteFile(blocker, []byte("keep"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			create := func(name string) *os.File {
-				f, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return f
-			}
-			data, side := create("filestore-0"), create("filestores.json.tmp")
 			opts := CheckpointOpts{
 				Compression: "none", MemoryGeneration: "child", SkipFilestorePages: true,
 				FilestoreSnapshotDir: dir, FilestoreSnapshotTargets: make([]checkpoint.ResourceID, 1),
-				FilestoreSnapshotFiles: []*os.File{data}, FilestoreSidecarFile: side,
 			}
 			err := (&Sandbox{}).Checkpoint(&config.Config{MemoryDirtyTracking: "write-protect"}, "test", image, opts)
 			if !errors.Is(err, os.ErrExist) {
 				t.Fatalf("Checkpoint = %v, want file exists", err)
 			}
-			for _, f := range []*os.File{data, side} {
-				if _, err := f.Stat(); !errors.Is(err, os.ErrClosed) {
-					t.Errorf("descriptor %q still open: %v", f.Name(), err)
-				}
-				if _, err := os.Stat(f.Name()); !os.IsNotExist(err) {
-					t.Errorf("left snapshot artifact %q: %v", f.Name(), err)
-				}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+				t.Fatalf("snapshot rollback left %v: %v", entries, err)
 			}
 			if b, err := os.ReadFile(blocker); err != nil || string(b) != "keep" {
 				t.Errorf("preexisting file modified: %q, %v", b, err)
@@ -107,7 +93,7 @@ func TestExtentImageManifestWriteFailure(t *testing.T) {
 }
 
 func TestExtentCaptureLayout(t *testing.T) {
-	opts := CheckpointOpts{ExtentSnapshot: true, SkipFilestorePages: true, FilestoreSnapshotDir: t.TempDir(), FilestoreSnapshotFiles: make([]*os.File, 1), FilestoreSnapshotTargets: []checkpoint.ResourceID{{Path: "/"}}}
+	opts := CheckpointOpts{ExtentSnapshot: true, SkipFilestorePages: true, FilestoreSnapshotDir: t.TempDir(), FilestoreSnapshotTargets: []checkpoint.ResourceID{{Path: "/"}}}
 	if err := validateExtentCapture(opts); err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +261,6 @@ func TestCheckpointLeaveRunningSameDirectoryRetryAfterPrePublishFailure(t *testi
 
 				conf := &config.Config{MemoryDirtyTracking: "write-protect"}
 				makeOpts := func() CheckpointOpts {
-					fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 					opts := CheckpointOpts{
 						Compression:              "none",
 						Resume:                   true,
@@ -283,8 +268,6 @@ func TestCheckpointLeaveRunningSameDirectoryRetryAfterPrePublishFailure(t *testi
 						ExtentSnapshot:           true,
 						FilestoreSnapshotDir:     snapDir,
 						FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-						FilestoreSnapshotFiles:   []*os.File{fsFile},
-						FilestoreSidecarFile:     tmpFile,
 					}
 					if tracked {
 						opts.MemoryGeneration = "G1"
@@ -423,7 +406,6 @@ func TestCheckpointStoppingPrePublishFailurePreservesFilesAndResumesPublish(t *t
 						}
 					}
 
-					fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 					opts := CheckpointOpts{
 						Compression:              "none",
 						Resume:                   false,
@@ -431,8 +413,6 @@ func TestCheckpointStoppingPrePublishFailurePreservesFilesAndResumesPublish(t *t
 						ExtentSnapshot:           extent,
 						FilestoreSnapshotDir:     snapDir,
 						FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-						FilestoreSnapshotFiles:   []*os.File{fsFile},
-						FilestoreSidecarFile:     tmpFile,
 					}
 					if tracked {
 						opts.MemoryGeneration = "G1"
@@ -516,15 +496,12 @@ func TestCheckpointStoppingRPCErrorHandling(t *testing.T) {
 		checkpointCallFn = func(_ *Sandbox, _ string, _, _ any) error {
 			return rpcNotSentError{err: errors.New("connect refused")}
 		}
-		fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 		err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   false,
 			SkipFilestorePages:       true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile},
-			FilestoreSidecarFile:     tmpFile,
 		})
 		if err == nil {
 			t.Fatal("expected connect error")
@@ -551,15 +528,12 @@ func TestCheckpointStoppingRPCErrorHandling(t *testing.T) {
 			_ = simulateSentrySaveFiles(o, 1, false)
 			return urpc.RemoteError{Message: "ENOSPC during state save"}
 		}
-		fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 		err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   false,
 			SkipFilestorePages:       true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile},
-			FilestoreSidecarFile:     tmpFile,
 		})
 		if err == nil {
 			t.Fatal("expected error")
@@ -600,15 +574,12 @@ func TestCheckpointStoppingRPCErrorHandling(t *testing.T) {
 				}
 				return io.ErrUnexpectedEOF
 			}
-			fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 			err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 				Compression:              "none",
 				Resume:                   false,
 				SkipFilestorePages:       true,
 				FilestoreSnapshotDir:     snapDir,
 				FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-				FilestoreSnapshotFiles:   []*os.File{fsFile},
-				FilestoreSidecarFile:     tmpFile,
 			})
 			if err == nil {
 				t.Fatal("expected transport EOF error")
@@ -662,15 +633,12 @@ func TestCheckpointStoppingRPCErrorHandling(t *testing.T) {
 			}})
 			return io.ErrUnexpectedEOF
 		}
-		fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 		err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:              "flate-best-speed",
 			Resume:                   false,
 			SkipFilestorePages:       true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile},
-			FilestoreSidecarFile:     tmpFile,
 		})
 		if err == nil {
 			t.Fatal("expected transport EOF error")
@@ -720,7 +688,6 @@ func TestCheckpointPostPublishFailurePreservesVisibleGeneration(t *testing.T) {
 		imgDir, snapDir := t.TempDir(), t.TempDir()
 		syncDirFDFn = func(int, string) error { return syscall.EIO }
 
-		fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 		err := sb.Checkpoint(&config.Config{MemoryDirtyTracking: "write-protect"}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   true,
@@ -730,8 +697,6 @@ func TestCheckpointPostPublishFailurePreservesVisibleGeneration(t *testing.T) {
 			ExtentSnapshot:           true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile},
-			FilestoreSidecarFile:     tmpFile,
 		})
 		if !errors.Is(err, syscall.EIO) {
 			t.Fatalf("Checkpoint = %v, want EIO", err)
@@ -760,7 +725,6 @@ func TestCheckpointPostPublishFailurePreservesVisibleGeneration(t *testing.T) {
 		imgDir, snapDir := t.TempDir(), t.TempDir()
 		syncDirFDFn = func(int, string) error { return syscall.EIO }
 
-		fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 		err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   false,
@@ -768,8 +732,6 @@ func TestCheckpointPostPublishFailurePreservesVisibleGeneration(t *testing.T) {
 			ExtentSnapshot:           true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile},
-			FilestoreSidecarFile:     tmpFile,
 		})
 		if !errors.Is(err, syscall.EIO) {
 			t.Fatalf("Checkpoint = %v, want EIO", err)
@@ -923,7 +885,6 @@ func TestCheckpointLeaveRunningCommitFailurePreservesDurableGeneration(t *testin
 	}
 	sb := startFakeCheckpointControlServer(t, cm)
 	imgDir, snapDir := t.TempDir(), t.TempDir()
-	fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 	if err := sb.Checkpoint(&config.Config{MemoryDirtyTracking: "write-protect"}, "c", imgDir, CheckpointOpts{
 		Compression:              "none",
 		Resume:                   true,
@@ -933,8 +894,6 @@ func TestCheckpointLeaveRunningCommitFailurePreservesDurableGeneration(t *testin
 		ExtentSnapshot:           true,
 		FilestoreSnapshotDir:     snapDir,
 		FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-		FilestoreSnapshotFiles:   []*os.File{fsFile},
-		FilestoreSidecarFile:     tmpFile,
 	}); err != nil {
 		t.Fatalf("Checkpoint returned error after durable publish: %v", err)
 	}
@@ -973,7 +932,6 @@ func TestCheckpointPreservesPreexistingManifestOnConflict(t *testing.T) {
 				if err := os.WriteFile(existingPath, []byte("preexisting-manifest"), 0600); err != nil {
 					t.Fatal(err)
 				}
-				fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 				err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 					Compression:              "none",
 					Resume:                   resume,
@@ -981,8 +939,6 @@ func TestCheckpointPreservesPreexistingManifestOnConflict(t *testing.T) {
 					ExtentSnapshot:           true,
 					FilestoreSnapshotDir:     snapDir,
 					FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-					FilestoreSnapshotFiles:   []*os.File{fsFile},
-					FilestoreSidecarFile:     tmpFile,
 				})
 				if !errors.Is(err, fs.ErrExist) {
 					t.Fatalf("Checkpoint = %v, want fs.ErrExist", err)

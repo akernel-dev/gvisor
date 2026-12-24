@@ -1075,23 +1075,8 @@ func (c *Container) Checkpoint(conf *config.Config, imagePath string, opts sandb
 			}
 		}
 
-		requireNoFollow := !opts.Resume && len(opts.SplitFSCheckpointPaths) == 0
-		imgDirFile, snapDirFile, err := sandbox.OpenPinnedCheckpointDirs(imagePath, opts.FilestoreSnapshotDir, opts.ExtentSnapshot, requireNoFollow)
+		opts.FilestoreSnapshotTargets, err = target.filestoreSnapshotTargets()
 		if err != nil {
-			return removeCreatedSnapDir(err)
-		}
-		defer func() {
-			_ = imgDirFile.Close()
-			_ = snapDirFile.Close()
-		}()
-
-		targets, err := target.filestoreSnapshotTargets()
-		if err != nil {
-			return removeCreatedSnapDir(err)
-		}
-		opts.PinnedImageDir = imgDirFile
-		opts.PinnedSnapshotDir = snapDirFile
-		if err := opts.PrepareFilestoreSnapshot(targets); err != nil {
 			return removeCreatedSnapDir(err)
 		}
 	}

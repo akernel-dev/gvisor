@@ -97,15 +97,12 @@ func TestCheckpointManagedRuntimeMetadataCoexistence(t *testing.T) {
 				return simulateSentrySaveFiles(o, 1, false)
 			},
 		})
-		fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 		if err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   false,
 			SkipFilestorePages:       true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile},
-			FilestoreSidecarFile:     tmpFile,
 		}); err != nil {
 			t.Fatalf("stopping Checkpoint with managed metadata failed: %v", err)
 		}
@@ -128,15 +125,12 @@ func TestCheckpointManagedRuntimeMetadataCoexistence(t *testing.T) {
 		})
 		origRename := publishFileAtFn
 		publishFileAtFn = failPublishSidecarEPERM
-		fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 		err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   false,
 			SkipFilestorePages:       true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile},
-			FilestoreSidecarFile:     tmpFile,
 		})
 		if !errors.Is(err, syscall.EPERM) {
 			t.Fatalf("Checkpoint = %v, want EPERM", err)
@@ -184,15 +178,12 @@ func TestCheckpointManagedRuntimeMetadataCoexistence(t *testing.T) {
 				return nil
 			},
 		})
-		fsFile1, tmpFile1 := openTestSnapshotFiles(t, snapDir)
 		err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   true,
 			SkipFilestorePages:       true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile1},
-			FilestoreSidecarFile:     tmpFile1,
 		})
 		if !errors.Is(err, os.ErrExist) {
 			t.Fatalf("attempt 1 = %v, want os.ErrExist", err)
@@ -201,15 +192,12 @@ func TestCheckpointManagedRuntimeMetadataCoexistence(t *testing.T) {
 		if err := os.Remove(blockerPath); err != nil {
 			t.Fatal(err)
 		}
-		fsFile2, tmpFile2 := openTestSnapshotFiles(t, snapDir)
 		if err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   true,
 			SkipFilestorePages:       true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile2},
-			FilestoreSidecarFile:     tmpFile2,
 		}); err != nil {
 			t.Fatalf("attempt 2 retry failed: %v", err)
 		}
@@ -232,15 +220,12 @@ func TestCheckpointManagedRuntimeMetadataCoexistence(t *testing.T) {
 				sb := startFakeCheckpointControlServer(t, &containerManager{
 					checkpointFn: func(*control.SaveOpts) error { rpcCalls.Add(1); return nil },
 				})
-				fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 				err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 					Compression:              "none",
 					Resume:                   false,
 					SkipFilestorePages:       true,
 					FilestoreSnapshotDir:     snapDir,
 					FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-					FilestoreSnapshotFiles:   []*os.File{fsFile},
-					FilestoreSidecarFile:     tmpFile,
 				})
 				if !errors.Is(err, fs.ErrExist) {
 					t.Fatalf("Checkpoint(%s) = %v, want fs.ErrExist", artifact, err)
@@ -266,15 +251,12 @@ func TestCheckpointManagedRuntimeMetadataCoexistence(t *testing.T) {
 				})
 				origRename := publishFileAtFn
 				publishFileAtFn = failPublishSidecarEPERM
-				fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 				if err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 					Compression:              "none",
 					Resume:                   false,
 					SkipFilestorePages:       true,
 					FilestoreSnapshotDir:     snapDir,
 					FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-					FilestoreSnapshotFiles:   []*os.File{fsFile},
-					FilestoreSidecarFile:     tmpFile,
 				}); !errors.Is(err, syscall.EPERM) {
 					t.Fatalf("Checkpoint = %v, want EPERM", err)
 				}
@@ -466,15 +448,12 @@ func TestCheckpointDirectSubdirFSManifestDetection(t *testing.T) {
 			sb := startFakeCheckpointControlServer(t, &containerManager{
 				checkpointFn: func(*control.SaveOpts) error { rpcCalls.Add(1); return nil },
 			})
-			fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 			err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 				Compression:              "none",
 				Resume:                   false,
 				SkipFilestorePages:       true,
 				FilestoreSnapshotDir:     snapDir,
 				FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-				FilestoreSnapshotFiles:   []*os.File{fsFile},
-				FilestoreSidecarFile:     tmpFile,
 			})
 			if !errors.Is(err, fs.ErrExist) {
 				t.Fatalf("Checkpoint(D/cache/fscheckpoint.pb, %s) = %v, want fs.ErrExist", label, err)
@@ -500,15 +479,12 @@ func TestCheckpointDirectSubdirFSManifestDetection(t *testing.T) {
 			})
 			origRename := publishFileAtFn
 			publishFileAtFn = failPublishSidecarEPERM
-			fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 			if err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 				Compression:              "none",
 				Resume:                   false,
 				SkipFilestorePages:       true,
 				FilestoreSnapshotDir:     snapDir,
 				FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-				FilestoreSnapshotFiles:   []*os.File{fsFile},
-				FilestoreSidecarFile:     tmpFile,
 			}); !errors.Is(err, syscall.EPERM) {
 				t.Fatalf("Checkpoint = %v, want EPERM", err)
 			}
@@ -555,15 +531,12 @@ func TestCheckpointDirectSubdirFSManifestDetection(t *testing.T) {
 		sb := startFakeCheckpointControlServer(t, &containerManager{
 			checkpointFn: func(*control.SaveOpts) error { rpcCalls.Add(1); return nil },
 		})
-		fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 		err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   false,
 			SkipFilestorePages:       true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile},
-			FilestoreSidecarFile:     tmpFile,
 		})
 		if !errors.Is(err, fs.ErrExist) {
 			t.Fatalf("Checkpoint(D/filestores/fscheckpoint.pb) = %v, want fs.ErrExist", err)
@@ -596,15 +569,12 @@ func TestCheckpointDirectSubdirFSManifestDetection(t *testing.T) {
 		})
 		origRename := publishFileAtFn
 		publishFileAtFn = failPublishSidecarEPERM
-		fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 		if err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   false,
 			SkipFilestorePages:       true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile},
-			FilestoreSidecarFile:     tmpFile,
 		}); !errors.Is(err, syscall.EPERM) {
 			t.Fatalf("Checkpoint = %v, want EPERM", err)
 		}
@@ -681,15 +651,12 @@ func TestCheckpointDirectSubdirFSManifestDetection(t *testing.T) {
 		})
 		origRename := publishFileAtFn
 		publishFileAtFn = failPublishSidecarEPERM
-		fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 		if err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   false,
 			SkipFilestorePages:       true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile},
-			FilestoreSidecarFile:     tmpFile,
 		}); !errors.Is(err, syscall.EPERM) {
 			t.Fatalf("Checkpoint with benign subdirs = %v, want EPERM (passing pre-check)", err)
 		}
@@ -907,7 +874,6 @@ func TestCheckpointPrivateExtentStrictImageDir(t *testing.T) {
 				sb := startFakeCheckpointControlServer(t, &containerManager{
 					checkpointFn: func(*control.SaveOpts) error { rpcCalls.Add(1); return nil },
 				})
-				fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 				err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 					Compression:              "none",
 					Resume:                   false,
@@ -916,8 +882,6 @@ func TestCheckpointPrivateExtentStrictImageDir(t *testing.T) {
 					automatic:                true,
 					FilestoreSnapshotDir:     snapDir,
 					FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-					FilestoreSnapshotFiles:   []*os.File{fsFile},
-					FilestoreSidecarFile:     tmpFile,
 				})
 				if !errors.Is(err, fs.ErrExist) {
 					t.Fatalf("Checkpoint(private, %s) = %v, want fs.ErrExist", tc.name, err)
@@ -944,7 +908,6 @@ func TestCheckpointPrivateExtentStrictImageDir(t *testing.T) {
 		sb := startFakeCheckpointControlServer(t, &containerManager{
 			checkpointFn: func(*control.SaveOpts) error { rpcCalls.Add(1); return nil },
 		})
-		fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 		err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   true,
@@ -953,8 +916,6 @@ func TestCheckpointPrivateExtentStrictImageDir(t *testing.T) {
 			automatic:                true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile},
-			FilestoreSidecarFile:     tmpFile,
 		})
 		if !errors.Is(err, fs.ErrExist) {
 			t.Fatalf("Checkpoint(leave-running private, notes.txt) = %v, want fs.ErrExist", err)
@@ -982,7 +943,6 @@ func TestCheckpointPrivateExtentStrictImageDir(t *testing.T) {
 				return simulateSentrySaveFiles(o, 1, true)
 			},
 		})
-		fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 		if err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   false,
@@ -990,8 +950,6 @@ func TestCheckpointPrivateExtentStrictImageDir(t *testing.T) {
 			ExtentSnapshot:           true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile},
-			FilestoreSidecarFile:     tmpFile,
 		}); err != nil {
 			t.Fatalf("stopping external extent Checkpoint with notes.txt failed: %v", err)
 		}
@@ -1014,7 +972,6 @@ func TestCheckpointPrivateExtentStrictImageDir(t *testing.T) {
 		})
 		origRename := publishFileAtFn
 		publishFileAtFn = failPublishSidecarEPERM
-		fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 		err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   false,
@@ -1023,8 +980,6 @@ func TestCheckpointPrivateExtentStrictImageDir(t *testing.T) {
 			automatic:                true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-			FilestoreSnapshotFiles:   []*os.File{fsFile},
-			FilestoreSidecarFile:     tmpFile,
 		})
 		if !errors.Is(err, syscall.EPERM) {
 			t.Fatalf("Checkpoint(private) = %v, want EPERM", err)

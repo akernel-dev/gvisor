@@ -125,20 +125,6 @@ func writeTestReceipts(t *testing.T, imgDir, snapDir string, r *checkpoint.Resum
 	}
 }
 
-func openTestSnapshotFiles(t *testing.T, snapDir string) (*os.File, *os.File) {
-	t.Helper()
-	fsFile, err := os.OpenFile(filepath.Join(snapDir, "filestore-0"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		t.Fatalf("create filestore-0: %v", err)
-	}
-	tmpFile, err := os.OpenFile(filepath.Join(snapDir, "filestores.json.tmp"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		_ = fsFile.Close()
-		t.Fatalf("create filestores.json.tmp: %v", err)
-	}
-	return fsFile, tmpFile
-}
-
 // simulateSentrySaveFiles writes realistic checkpoint, pages, optional
 // memory-delta.json, filestore-0, filestores.json.tmp, and (when requested for
 // stopping captures) completion receipt payloads into the donated FilePayload FDs.

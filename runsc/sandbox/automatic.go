@@ -106,6 +106,9 @@ func (s *Sandbox) automaticCheckpoint(conf *config.Config, cid, path string, opt
 	if work == "" || !s.IsRootContainer(cid) {
 		return fmt.Errorf("automatic checkpoint requires the sandbox root")
 	}
+	if opts.CopySources != "" && s.CheckpointPins != "" {
+		return fmt.Errorf("--copy-sources and private checkpoint pins are mutually exclusive")
+	}
 	provider, err := parseSources(opts.CopySources)
 	if err != nil {
 		return err
@@ -260,9 +263,10 @@ func (s *Sandbox) captureAutomatic(conf *config.Config, cid, work string, opts *
 			return err
 		}
 	}
+	// The instance selected its policy at creation. A later CLI invocation
+	// needs only the instance ID and destination.
 	cfg := *conf
-	cfg.MemoryDirtyTracking = "write-protect"
-
+	cfg.EnableAutomaticCheckpoints()
 	return s.capture(&cfg, cid, raw, *opts, state)
 }
 

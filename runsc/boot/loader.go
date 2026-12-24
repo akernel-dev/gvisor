@@ -852,7 +852,7 @@ func New(args Args) (*Loader, error) {
 	if err != nil {
 		return nil, fmt.Errorf("creating memory file: %w", err)
 	}
-	if args.Conf.MemoryDirtyTracking == "write-protect" {
+	if args.Conf.IncrementalCheckpoints() {
 		mf.EnableDirtyTracking()
 	}
 	l.k.SetMemoryFile(mf)

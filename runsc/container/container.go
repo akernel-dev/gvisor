@@ -522,8 +522,7 @@ func (c *Container) Restore(conf *config.Config, imagePath string, direct, backg
 	return c.RestoreWithFiles(conf, imagePath, direct, background, networkArgs, sandbox.RestoreFiles{})
 }
 
-// RestoreWithFiles accepts explicit local artifacts and the generation of the
-// published logical pages stream.
+// RestoreWithFiles accepts an optional immutable root for a flat checkpoint.
 func (c *Container) RestoreWithFiles(conf *config.Config, imagePath string, direct, background bool, networkArgs *boot.CreateLinksAndRoutesArgs, files sandbox.RestoreFiles) error {
 	log.Debugf("Restore container, cid: %s", c.ID)
 	if err := c.checkpointRestoreSupported("restore"); err != nil {

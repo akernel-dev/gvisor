@@ -592,10 +592,8 @@ func (s *Sandbox) StartSubcontainer(spec *specs.Spec, conf *config.Config, cid s
 	return nil
 }
 
-// RestoreFiles identifies the immutable published artifacts used by a local
-// restore.
+// RestoreFiles supplies the optional file-backed root of a flat image.
 type RestoreFiles struct {
-	MemoryGeneration  string
 	FilestoreBaseline string
 }
 
@@ -617,9 +615,8 @@ func (s *Sandbox) RestoreWithFiles(conf *config.Config, spec *specs.Spec, cid st
 	}
 
 	opt := boot.RestoreOpts{
-		Background:       background,
-		MemoryGeneration: files.MemoryGeneration,
-		SplitFSRestore:   s.FSRestore,
+		Background:     background,
+		SplitFSRestore: s.FSRestore,
 	}
 	defer func() {
 		for _, f := range opt.FilePayload.Files {
@@ -627,7 +624,7 @@ func (s *Sandbox) RestoreWithFiles(conf *config.Config, spec *specs.Spec, cid st
 		}
 	}()
 	if s.CheckpointWork != "" {
-		if files.MemoryGeneration != "" || files.FilestoreBaseline != "" || s.FSRestore {
+		if files.FilestoreBaseline != "" || s.FSRestore {
 			return fmt.Errorf("automatic restore cannot use external capture options")
 		}
 		if err := restoreImage(imagePath, s.CheckpointPins, &opt); err != nil {
@@ -696,8 +693,8 @@ func (s *Sandbox) setRestoreOpts(conf *config.Config, imagePath string, direct b
 	log.Infof("Restoring from GCS via checkpoint gofer")
 	opt.FilePayload.Files = append(opt.FilePayload.Files, clientSockFile)
 	opt.UseCheckpointGofer = true
-	if files.FilestoreBaseline != "" || files.MemoryGeneration != "" {
-		return fmt.Errorf("filestore baselines and memory generations require a local image")
+	if files.FilestoreBaseline != "" {
+		return fmt.Errorf("filestore baselines require a local image")
 	}
 	return nil
 }
@@ -740,9 +737,6 @@ func (s *Sandbox) setRestoreOptsForLocalCheckpointFiles(conf *config.Config, ima
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("opening pages metadata file %q failed: %w", pagesMetadataFileName, err)
 	} else {
-		if files.MemoryGeneration != "" {
-			return fmt.Errorf("memory generations require pages metadata")
-		}
 		log.Infof("Using single checkpoint file for sandbox %q", s.ID)
 	}
 	if files.FilestoreBaseline != "" {

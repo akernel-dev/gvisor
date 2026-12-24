@@ -603,7 +603,7 @@ func TestLocalCaptureReservedMarker(t *testing.T) {
 				{Compression: "none", generation: "G1", Resume: true},
 				{Compression: "none", SplitFSCheckpointPaths: []string{"fs/=/"}},
 			} {
-				if err := sb.Checkpoint(&config.Config{MemoryDirtyTracking: "write-protect"}, "c", dir, opts); !errors.Is(err, fs.ErrExist) || called {
+				if err := sb.Checkpoint(&config.Config{CheckpointMode: "incremental"}, "c", dir, opts); !errors.Is(err, fs.ErrExist) || called {
 					t.Fatalf("checkpoint %+v returned %v, RPC called %t", opts, err, called)
 				}
 			}

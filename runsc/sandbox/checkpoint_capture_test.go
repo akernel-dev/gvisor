@@ -51,7 +51,7 @@ func TestCheckpointCleansSnapshotBeforeRPC(t *testing.T) {
 				Compression: "none", generation: "child", SkipFilestorePages: true,
 				FilestoreSnapshotDir: dir, FilestoreSnapshotTargets: make([]checkpoint.ResourceID, 1),
 			}
-			err := (&Sandbox{}).Checkpoint(&config.Config{MemoryDirtyTracking: "write-protect"}, "test", image, opts)
+			err := (&Sandbox{}).Checkpoint(&config.Config{CheckpointMode: "incremental"}, "test", image, opts)
 			if !errors.Is(err, os.ErrExist) {
 				t.Fatalf("Checkpoint = %v, want file exists", err)
 			}
@@ -260,7 +260,7 @@ func TestCheckpointLeaveRunningSameDirectoryRetryAfterPrePublishFailure(t *testi
 					}
 				}
 
-				conf := &config.Config{MemoryDirtyTracking: "write-protect"}
+				conf := &config.Config{CheckpointMode: "incremental"}
 				makeOpts := func() CheckpointOpts {
 					opts := CheckpointOpts{
 						Compression:              "none",
@@ -427,7 +427,7 @@ func TestCheckpointStoppingPrePublishFailurePreservesFilesAndResumesPublish(t *t
 						opts.generation = "G1"
 						opts.parent = "G0"
 					}
-					conf := &config.Config{MemoryDirtyTracking: "write-protect"}
+					conf := &config.Config{CheckpointMode: "incremental"}
 
 					err := sb.Checkpoint(conf, "c", imgDir, opts)
 					if err == nil {
@@ -700,7 +700,7 @@ func TestCheckpointPostPublishFailurePreservesVisibleGeneration(t *testing.T) {
 		imgDir, snapDir := t.TempDir(), t.TempDir()
 		syncDirFDFn = func(int, string) error { return syscall.EIO }
 
-		err := sb.Checkpoint(&config.Config{MemoryDirtyTracking: "write-protect"}, "c", imgDir, CheckpointOpts{
+		err := sb.Checkpoint(&config.Config{CheckpointMode: "incremental"}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   true,
 			generation:               "G1",
@@ -897,7 +897,7 @@ func TestCheckpointLeaveRunningCommitFailurePreservesDurableGeneration(t *testin
 	}
 	sb := startFakeCheckpointControlServer(t, cm)
 	imgDir, snapDir := t.TempDir(), t.TempDir()
-	if err := sb.Checkpoint(&config.Config{MemoryDirtyTracking: "write-protect"}, "c", imgDir, CheckpointOpts{
+	if err := sb.Checkpoint(&config.Config{CheckpointMode: "incremental"}, "c", imgDir, CheckpointOpts{
 		Compression:              "none",
 		Resume:                   true,
 		generation:               "G1",
@@ -1012,6 +1012,21 @@ func TestPrivateOnlineCaptureOnlyPublishesCompleteImage(t *testing.T) {
 
 // An empty head is the first checkpoint of a fresh instance.
 func (*containerManager) GetCheckpointHead(_ *struct{}, _ *boot.CheckpointHead) error { return nil }
+
+func TestCheckpointRejectsConflictingRetention(t *testing.T) {
+	work := t.TempDir()
+	sb := &Sandbox{ID: "root", CheckpointWork: work, CheckpointPins: t.TempDir(), CheckpointRecovery: filepath.Join(work, "stop")}
+	out := t.TempDir()
+	opts := CheckpointOpts{Compression: "none", CopySources: `{"Version":1,"Candidates":[]}`}
+	if err := sb.Checkpoint(&config.Config{}, sb.ID, out, opts); err == nil || !strings.Contains(err.Error(), "--copy-sources") {
+		t.Fatalf("conflicting retention options: %v", err)
+	}
+	for _, dir := range []string{work, out, sb.CheckpointPins} {
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+			t.Fatalf("modified %q: %v, %v", dir, entries, err)
+		}
+	}
+}
 
 func TestAutomaticCheckpointFailureOwnership(t *testing.T) {
 	for _, stopping := range []bool{false, true} {

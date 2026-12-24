@@ -45,13 +45,44 @@ func TestCheckpointMode(t *testing.T) {
 				t.Fatalf("mode %q: want full, err=%v", mode, err)
 			}
 		case "incremental":
-			if err != nil || !c.IncrementalCheckpoints() || c.MemoryDirtyTracking != "write-protect" || c.RestorePagePrefetch != "none" {
+			if err != nil || !c.IncrementalCheckpoints() || c.RestorePagePrefetch != "none" {
 				t.Fatalf("missing incremental defaults, err=%v", err)
 			}
 		default:
 			if err == nil || !strings.Contains(err.Error(), "invalid checkpoint mode") {
 				t.Fatalf("mode %q: got %v, want invalid checkpoint mode", mode, err)
 			}
+		}
+	}
+}
+
+func TestIncrementalCheckpointPolicy(t *testing.T) {
+	flags := flag.NewFlagSet("test", flag.ContinueOnError)
+	RegisterFlags(flags)
+	if flags.Lookup("memory-dirty-tracking") != nil {
+		t.Fatal("dirty tracking must follow the instance checkpoint mode")
+	}
+	if err := flags.Parse([]string{"--platform=systrap", "--checkpoint-mode=incremental", "--restore-page-prefetch=all"}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := NewFromFlags(flags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.RestorePagePrefetch != "all" {
+		t.Fatal("incremental mode replaced an explicit prefetch policy")
+	}
+	for _, override := range []func(*Config){
+		func(c *Config) { c.Platform = "kvm" },
+		func(c *Config) { c.NVProxy = true },
+		func(c *Config) { c.TPUProxy = true },
+		func(c *Config) { c.RDMAProxy = true },
+		func(c *Config) { c.FilestoreAdoptDir = "/external" },
+	} {
+		bad := *c
+		override(&bad)
+		if err := bad.Validate(); err == nil {
+			t.Fatal("accepted unsupported incremental checkpoint configuration")
 		}
 	}
 }

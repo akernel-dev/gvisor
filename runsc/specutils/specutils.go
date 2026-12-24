@@ -140,7 +140,7 @@ func LogSpecCustomLogger(orig *specs.Spec, logSeccomp bool, logf func(format str
 //
 // noRootContainer requires the spec to have no Process and no Root.
 func ValidateSpec(spec *specs.Spec, conf *config.Config, noRootContainer bool) error {
-	if conf.MemoryDirtyTracking == "write-protect" && (NVProxyEnabled(spec, conf) || TPUProxyEnabled(spec, conf) || RDMAEnabled(spec, conf)) {
+	if conf.IncrementalCheckpoints() && (NVProxyEnabled(spec, conf) || TPUProxyEnabled(spec, conf) || RDMAEnabled(spec, conf)) {
 		return fmt.Errorf("memory dirty tracking does not cover device DMA")
 	}
 	// Mandatory fields.

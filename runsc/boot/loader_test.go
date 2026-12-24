@@ -810,8 +810,8 @@ func TestRestoreFailureBeforeKernel(t *testing.T) {
 	}
 	for _, parent := range []bool{false, true} {
 		l := &Loader{}
-		l.root.conf = &config.Config{Platform: "systrap", MemoryDirtyTracking: "write-protect", RestorePagePrefetch: "none"}
-		o := RestoreOpts{HavePagesFile: true, Background: true, MemoryGeneration: "G0"}
+		l.root.conf = &config.Config{Platform: "systrap", CheckpointMode: "incremental", RestorePagePrefetch: "none"}
+		o := RestoreOpts{HavePagesFile: true, Background: true, memoryGeneration: "G0"}
 		want := "creating statefile reader"
 		if parent {
 			l.root.conf.RestoreParentPages = "immutable"

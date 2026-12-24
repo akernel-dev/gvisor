@@ -139,7 +139,6 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	// Flags that control sandbox runtime behavior: MM related.
 	flagSet.String("checkpoint-pin-dir", "", "private root for automatic checkpoints when open files may not survive unlink")
 	flagSet.String("checkpoint-mode", "full", "checkpoint policy: full (default) or incremental (Systrap manages the baseline)")
-	flagSet.String("memory-dirty-tracking", "off", "enable experimental Systrap application memory dirty tracking")
 	flagSet.Bool("app-huge-pages", true, "enable use of huge pages for application memory; requires /sys/kernel/mm/transparent_hugepage/shmem_enabled = advise")
 
 	// Flags that control sandbox runtime behavior: FS related.
@@ -576,9 +575,6 @@ func (c *Config) IncrementalCheckpoints() bool {
 // launch and for automatic image detection, preserving operator overrides.
 func (c *Config) EnableAutomaticCheckpoints() {
 	c.CheckpointMode = checkpointIncremental
-	if _, set := c.explicitlySet["memory-dirty-tracking"]; !set {
-		c.MemoryDirtyTracking = "write-protect"
-	}
 	if _, set := c.explicitlySet["restore-page-prefetch"]; !set {
 		c.RestorePagePrefetch = "none"
 	}

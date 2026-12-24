@@ -33,12 +33,6 @@ type ColdPassthroughRange struct {
 	Length         uint64 `json:"length"`
 }
 
-// DirtyTrackingBackend identifies the host dirty-page tracking mechanism in use.
-type DirtyTrackingBackend string
-
-// DirtyBackendSentryWP tracks writes through Sentry faults and writable aliases.
-const DirtyBackendSentryWP DirtyTrackingBackend = "sentry_wp"
-
 type dirtyPageRun struct {
 	start, end, parentOff uint64
 }

@@ -598,12 +598,13 @@ func (cm *containerManager) PortForward(opts *PortForwardOpts, _ *struct{}) erro
 
 // RestoreOpts contains options related to restoring a container's file system.
 type RestoreOpts struct {
-	// AutoHead binds a complete split image to the next checkpoint.
+	// AutoHead marks a complete incremental image. Only unpackImage may
+	// derive the generation and page layout from its manifest.
 	AutoHead         bool
 	originData       []checkpoint.FilestoreExtent
 	imageDigest      string
-	MainBytes        int64
-	MemoryGeneration string `json:"memory_generation,omitempty"`
+	mainBytes        int64
+	memoryGeneration string
 	// FilePayload contains, in order:
 	// 1. checkpoint state file.
 	// 2. optional checkpoint pages metadata file.
@@ -636,7 +637,7 @@ type RestoreOpts struct {
 // validate checks the wire layout before transferring any descriptors.
 func (o *RestoreOpts) validate(conf *config.Config) error {
 	baseline := o.FilestoreBaselineFile
-	if o.UseCheckpointGofer && (baseline || o.MemoryGeneration != "") {
+	if o.UseCheckpointGofer && (baseline || o.memoryGeneration != "") {
 		return fmt.Errorf("a checkpoint gofer cannot supply local baselines or memory generations")
 	}
 	if baseline && conf.Platform != "systrap" {
@@ -645,7 +646,7 @@ func (o *RestoreOpts) validate(conf *config.Config) error {
 	if baseline && (conf.FilestoreLazyRestore == config.RestoreLazy || conf.FilestoreAdoptDir != "") {
 		return fmt.Errorf("a donated root filestore baseline conflicts with a create-time baseline")
 	}
-	if o.MemoryGeneration != "" && (!o.HavePagesFile || conf.MemoryDirtyTracking != "write-protect") {
+	if o.memoryGeneration != "" && (!o.HavePagesFile || !conf.IncrementalCheckpoints()) {
 		return fmt.Errorf("a restore memory generation requires tracked split pages")
 	}
 	want := 1
@@ -710,10 +711,10 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error) 
 	}
 
 	if o.AutoHead {
-		if !o.HavePagesFile || o.UseCheckpointGofer || o.MemoryGeneration == "" || !cm.l.root.conf.IncrementalCheckpoints() {
+		if !o.HavePagesFile || o.UseCheckpointGofer || o.memoryGeneration == "" || !cm.l.root.conf.IncrementalCheckpoints() {
 			return fmt.Errorf("invalid automatic checkpoint restore")
 		}
-		head := CheckpointHead{Generation: o.MemoryGeneration, MainBytes: o.MainBytes, Root: o.FilestoreBaselineFile, Origin: o.FilestoreBaselineFile, OriginData: o.originData}
+		head := CheckpointHead{Generation: o.memoryGeneration, MainBytes: o.mainBytes, Root: o.FilestoreBaselineFile, Origin: o.FilestoreBaselineFile, OriginData: o.originData}
 		head.Digest = o.imageDigest
 		head.Files = append(head.Files, o.Files[2])
 		if head.Root {
@@ -768,10 +769,10 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error) 
 	if err != nil {
 		return fmt.Errorf("creating memory file: %v", err)
 	}
-	if cm.l.root.conf.MemoryDirtyTracking == "write-protect" {
+	if cm.l.root.conf.IncrementalCheckpoints() {
 		cm.restorer.mainMF.EnableDirtyTracking()
-		cm.restorer.mainMF.SetRestoreGeneration(o.MemoryGeneration)
-		if cm.l.root.conf.RestoreParentPages == "immutable" && o.MemoryGeneration != "" && o.Background && cm.l.root.conf.RestorePagePrefetch == "none" {
+		cm.restorer.mainMF.SetRestoreGeneration(o.memoryGeneration)
+		if cm.l.root.conf.RestoreParentPages == "immutable" && o.memoryGeneration != "" && o.Background && cm.l.root.conf.RestorePagePrefetch == "none" {
 			if reader, ok := pagesFile.(*stateio.FDReader); ok {
 				if err := reader.EnableParentMapping(); err != nil {
 					return fmt.Errorf("enable parent mappings: %w", err)

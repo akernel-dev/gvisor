@@ -215,7 +215,7 @@ func (reader *RestoreOpts) VerifyPublishedImage(generation string, published *Re
 	if err := o.unpackImage(); err != nil {
 		return err
 	}
-	if generation == "" || o.MemoryGeneration != generation {
+	if generation == "" || o.memoryGeneration != generation {
 		return fmt.Errorf("unexpected published generation")
 	}
 	if reader == published {
@@ -251,7 +251,7 @@ func (reader *RestoreOpts) VerifyPublishedImage(generation string, published *Re
 
 // unpackImage validates a complete image. The first file is the commit marker.
 func (o *RestoreOpts) unpackImage() error {
-	if o.HaveDeviceFile || o.SplitFSRestore || o.UseCheckpointGofer || o.MemoryGeneration != "" || (len(o.Files) != 4 && len(o.Files) != 5) {
+	if o.HaveDeviceFile || o.SplitFSRestore || o.UseCheckpointGofer || o.memoryGeneration != "" || (len(o.Files) != 4 && len(o.Files) != 5) {
 		return fmt.Errorf("invalid automatic restore descriptors")
 	}
 	m := o.Files[0]
@@ -315,7 +315,7 @@ func (o *RestoreOpts) unpackImage() error {
 	o.FilestoreBaselineFile = im.Root != nil
 	o.HavePagesFile = true
 	o.imageDigest = fmt.Sprintf("%x", sum.Sum(nil))
-	o.MemoryGeneration = im.Generation
-	o.MainBytes = im.MainBytes
+	o.memoryGeneration = im.Generation
+	o.mainBytes = im.MainBytes
 	return nil
 }

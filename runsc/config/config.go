@@ -394,9 +394,6 @@ type Config struct {
 	// CheckpointPinDir is an optional private root for retaining live files.
 	CheckpointPinDir string `flag:"checkpoint-pin-dir"`
 
-	// MemoryDirtyTracking enables Systrap application memory write tracking.
-	MemoryDirtyTracking string `flag:"memory-dirty-tracking"`
-
 	// AppHugePages enables support for application huge pages.
 	AppHugePages bool `flag:"app-huge-pages"`
 
@@ -627,20 +624,17 @@ func (c *Config) Validate() error {
 	switch c.CheckpointMode {
 	case "", "full":
 	case checkpointIncremental:
-		if c.MemoryDirtyTracking != "write-protect" || c.FilestoreAdoptDir != "" {
-			return fmt.Errorf("automatic checkpoints require write tracking and a fresh writable layer")
+		if c.Platform != "systrap" {
+			return fmt.Errorf("incremental checkpoints require systrap")
+		}
+		if c.NVProxy || c.TPUProxy || c.RDMAProxy {
+			return fmt.Errorf("memory dirty tracking does not cover device DMA")
+		}
+		if c.FilestoreAdoptDir != "" {
+			return fmt.Errorf("incremental checkpoints require a fresh writable layer")
 		}
 	default:
 		return fmt.Errorf("invalid checkpoint mode %q", c.CheckpointMode)
-	}
-	if c.MemoryDirtyTracking != "" && c.MemoryDirtyTracking != "off" && c.MemoryDirtyTracking != "write-protect" {
-		return fmt.Errorf("unknown memory-dirty-tracking mode %q", c.MemoryDirtyTracking)
-	}
-	if c.MemoryDirtyTracking == "write-protect" && (c.NVProxy || c.TPUProxy || c.RDMAProxy) {
-		return fmt.Errorf("memory dirty tracking does not cover device DMA")
-	}
-	if c.MemoryDirtyTracking == "write-protect" && c.Platform != "systrap" {
-		return fmt.Errorf("memory dirty tracking requires systrap")
 	}
 	if _, err := parsePlatformDevicePaths(c.PlatformDevicePath); err != nil {
 		return err

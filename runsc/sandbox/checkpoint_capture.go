@@ -207,7 +207,7 @@ func (s *Sandbox) capture(conf *config.Config, cid, imagePath string, opts Check
 	}
 
 	if opts.generation != "" {
-		if conf.MemoryDirtyTracking != "write-protect" || opt.UseCheckpointGofer || !opt.HavePagesFile || opts.generation == opts.parent {
+		if !conf.IncrementalCheckpoints() || opt.UseCheckpointGofer || !opt.HavePagesFile || opts.generation == opts.parent {
 			return fmt.Errorf("tracked capture requires a new generation ID and local split pages")
 		}
 		side, err := localArtifacts.create("memory-delta.json", unix.O_WRONLY, 0600)

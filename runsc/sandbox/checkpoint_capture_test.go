@@ -352,7 +352,7 @@ func TestCheckpointLeaveRunningSameDirectoryRetryAfterPrePublishFailure(t *testi
 
 func TestCheckpointStoppingPrePublishFailurePreservesFilesAndResumesPublish(t *testing.T) {
 	for _, extent := range []bool{false, true} {
-		injects := []string{"rename", "host-sidecar-sync"}
+		injects := []string{"rename", "host-sidecar-sync", "host-sidecar-close"}
 		if extent {
 			injects = append(injects, "capture-manifest")
 		}
@@ -378,11 +378,19 @@ func TestCheckpointStoppingPrePublishFailurePreservesFilesAndResumesPublish(t *t
 
 					failOnce := true
 					switch inject {
-					case "host-sidecar-sync":
+					case "host-sidecar-sync", "host-sidecar-close":
 						orig := syncFilestoreSidecar
 						syncFilestoreSidecar = func(f *os.File) error {
 							if failOnce {
 								failOnce = false
+								if inject == "host-sidecar-close" {
+									// Sync normally, then force the host's Close to fail.
+									// The retry must reopen the original file.
+									if err := orig(f); err != nil {
+										return err
+									}
+									return f.Close()
+								}
 								return syscall.ENOSPC
 							}
 							return orig(f)
@@ -424,6 +432,9 @@ func TestCheckpointStoppingPrePublishFailurePreservesFilesAndResumesPublish(t *t
 					err := sb.Checkpoint(conf, "c", imgDir, opts)
 					if err == nil {
 						t.Fatal("expected pre-publish failure")
+					}
+					if inject == "host-sidecar-close" && !errors.Is(err, fs.ErrClosed) {
+						t.Fatalf("expected host close failure, got %v", err)
 					}
 					if !strings.Contains(err.Error(), "retry the stopping checkpoint") && !strings.Contains(err.Error(), "--resume-publish") {
 						t.Fatalf("error missing --resume-publish hint: %v", err)

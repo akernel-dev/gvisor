@@ -34,117 +34,57 @@ type jsonSchema struct {
 	allowNull      bool
 }
 
+// objectSchema defaults required keys to non-null scalar values. Fields
+// lists all other allowed keys and any non-scalar required values.
+func objectSchema(required []string, fields map[string]*jsonSchema) *jsonSchema {
+	if fields == nil {
+		fields = make(map[string]*jsonSchema, len(required))
+	}
+	for _, key := range required {
+		if fields[key] == nil {
+			fields[key] = jsonScalarNonNull
+		}
+	}
+	return &jsonSchema{required: required, allowed: fields}
+}
+
 var (
 	jsonScalarNonNull = &jsonSchema{scalarOnly: true}
 	jsonStringIntMap  = &jsonSchema{mapValueScalar: true}
 
-	resumePublishReceiptSchema = &jsonSchema{
-		required: []string{
-			"version",
-			"capture_id",
-			"sandbox_id",
-			"container_id",
-			"container_created_at_unix_nano",
-			"sandbox_start_time_unix_nano",
-			"extent_mode",
-			"image_files",
-			"snapshot_files",
-			"sidecar_bytes",
-			"sidecar_sha256",
-			"sidecar_dev",
-			"sidecar_ino",
-		},
-		allowed: map[string]*jsonSchema{
-			"version":                        jsonScalarNonNull,
-			"capture_id":                     jsonScalarNonNull,
-			"sandbox_id":                     jsonScalarNonNull,
-			"container_id":                   jsonScalarNonNull,
-			"container_created_at_unix_nano": jsonScalarNonNull,
-			"sandbox_start_time_unix_nano":   jsonScalarNonNull,
-			"extent_mode":                    jsonScalarNonNull,
-			"snapshot_id":                    jsonScalarNonNull,
-			"image_files":                    jsonStringIntMap,
-			"snapshot_files":                 jsonStringIntMap,
-			"sidecar_bytes":                  jsonScalarNonNull,
-			"sidecar_sha256":                 jsonScalarNonNull,
-			"sidecar_dev":                    jsonScalarNonNull,
-			"sidecar_ino":                    jsonScalarNonNull,
-		},
-	}
-
-	captureManifestSchema = &jsonSchema{
-		required: []string{"snapshot_id", "images"},
-		allowed: map[string]*jsonSchema{
-			"snapshot_id": jsonScalarNonNull,
-			"images":      jsonStringIntMap,
-		},
-	}
-
-	filestoreExtentSchema = &jsonSchema{
-		required: []string{"offset", "length"},
-		allowed: map[string]*jsonSchema{
-			"offset": jsonScalarNonNull,
-			"length": jsonScalarNonNull,
-			"zero":   jsonScalarNonNull,
-		},
-	}
-
-	frozenLayerSchema = &jsonSchema{
-		allowNull: true,
-		required:  []string{"snapshot_id", "base_fingerprint", "base_size"},
-		allowed: map[string]*jsonSchema{
-			"snapshot_id":      jsonScalarNonNull,
-			"base_inode":       jsonScalarNonNull,
-			"base_fingerprint": jsonScalarNonNull,
-			"base_size":        jsonScalarNonNull,
-			"local_ranges":     {allowNull: true, elemSchema: filestoreExtentSchema},
-		},
-	}
-
-	filestoreDeltaSchema = &jsonSchema{
-		allowNull: true,
-		required:  []string{"frozen"},
-		allowed:   map[string]*jsonSchema{"frozen": frozenLayerSchema},
-	}
-
-	filestoreEntrySchema = &jsonSchema{
-		required: []string{"file", "resource_container", "resource_path", "size_bytes"},
-		allowed: map[string]*jsonSchema{
-			"file":               jsonScalarNonNull,
-			"resource_container": jsonScalarNonNull,
-			"resource_path":      jsonScalarNonNull,
-			"size_bytes":         jsonScalarNonNull,
-			"chunk_count":        jsonScalarNonNull,
-			"fingerprint":        jsonScalarNonNull,
-			"delta":              filestoreDeltaSchema,
-		},
-	}
-
-	filestoreSidecarSchema = &jsonSchema{
-		required: []string{"filestores"},
-		allowed: map[string]*jsonSchema{
-			"filestores": {allowNull: true, elemSchema: filestoreEntrySchema},
-		},
-	}
-
-	memoryDeltaRunSchema = &jsonSchema{
-		required: []string{"out_logical_off", "parent_pages_off", "length"},
-		allowed: map[string]*jsonSchema{
-			"out_logical_off":  jsonScalarNonNull,
-			"parent_pages_off": jsonScalarNonNull,
-			"length":           jsonScalarNonNull,
-		},
-	}
-
-	memoryDeltaSchema = &jsonSchema{
-		required: []string{"generation", "main_logical_bytes"},
-		allowed: map[string]*jsonSchema{
-			"generation":         jsonScalarNonNull,
-			"parent":             jsonScalarNonNull,
-			"main_logical_bytes": jsonScalarNonNull,
-			"inherited":          {allowNull: true, elemSchema: memoryDeltaRunSchema},
-		},
-	}
+	resumePublishReceiptSchema = objectSchema([]string{
+		"version", "capture_id", "sandbox_id", "container_id",
+		"container_created_at_unix_nano", "sandbox_start_time_unix_nano",
+		"extent_mode", "image_files", "snapshot_files", "sidecar_bytes",
+		"sidecar_sha256", "sidecar_dev", "sidecar_ino",
+	}, map[string]*jsonSchema{
+		"snapshot_id":    jsonScalarNonNull,
+		"image_files":    jsonStringIntMap,
+		"snapshot_files": jsonStringIntMap,
+	})
+	captureManifestSchema = objectSchema([]string{"snapshot_id", "images"}, map[string]*jsonSchema{
+		"images": jsonStringIntMap,
+	})
+	filestoreExtentSchema = objectSchema([]string{"offset", "length"}, map[string]*jsonSchema{
+		"zero": jsonScalarNonNull,
+	})
+	frozenLayerSchema = objectSchema([]string{"snapshot_id", "base_fingerprint", "base_size"}, map[string]*jsonSchema{
+		"base_inode":   jsonScalarNonNull,
+		"local_ranges": {allowNull: true, elemSchema: filestoreExtentSchema},
+	})
+	filestoreEntrySchema = objectSchema([]string{"file", "resource_container", "resource_path", "size_bytes"}, map[string]*jsonSchema{
+		"chunk_count": jsonScalarNonNull,
+		"fingerprint": jsonScalarNonNull,
+		"delta":       {allowNull: true, required: []string{"frozen"}, allowed: map[string]*jsonSchema{"frozen": frozenLayerSchema}},
+	})
+	filestoreSidecarSchema = objectSchema([]string{"filestores"}, map[string]*jsonSchema{
+		"filestores": {allowNull: true, elemSchema: filestoreEntrySchema},
+	})
+	memoryDeltaRunSchema = objectSchema([]string{"out_logical_off", "parent_pages_off", "length"}, nil)
+	memoryDeltaSchema    = objectSchema([]string{"generation", "main_logical_bytes"}, map[string]*jsonSchema{
+		"parent":    jsonScalarNonNull,
+		"inherited": {allowNull: true, elemSchema: memoryDeltaRunSchema},
+	})
 )
 
 func validateJSONSchema(data []byte, schema *jsonSchema) error {

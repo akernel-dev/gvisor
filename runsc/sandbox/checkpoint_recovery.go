@@ -239,24 +239,5 @@ func ResumeCheckpointPublish(imagePath string, opts CheckpointOpts) (published b
 		}
 	}
 
-	// filestores.json is now externally visible; always fsync the snapshot
-	// directory and preserve completion receipts if temp cleanup or fsync fails.
-	if err := syncDirFDFn(snapDirFD, opts.FilestoreSnapshotDir); err != nil {
-		pubErr = errors.Join(pubErr, err)
-	}
-	if pubErr != nil {
-		return true, pubErr
-	}
-	if err := syncDirFD(imgDirFD, imagePath); err != nil {
-		return true, err
-	}
-	if opts.automatic {
-		// Multiple replays must verify the same evidence until the whole
-		// image is durable and its private recovery directory is removed.
-		return true, nil
-	}
-	if err := cleanupCompletionReceipts(snapDirFD, opts.FilestoreSnapshotDir, snapReceiptID, imgDirFD, imagePath, imgReceiptID); err != nil {
-		return true, err
-	}
-	return true, nil
+	return true, opts.finishSidecar(imagePath, imgDirFD, snapDirFD, imgReceiptID, snapReceiptID, pubErr)
 }

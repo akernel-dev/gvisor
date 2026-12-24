@@ -611,31 +611,9 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		s.Checkpointed = true
 	}
 
-	// Always fsync the snapshot directory once filestores.json is externally
-	// visible, even if post-link unlink of filestores.json.tmp returned an
-	// error. Preserve completion receipts if temp cleanup or fsync failed so
-	// --resume-publish can complete cleanup idempotently.
-	if err := syncDirFDFn(pinnedSnapDirFD, opts.FilestoreSnapshotDir); err != nil {
-		pubErr = errors.Join(pubErr, err)
+	if err := opts.finishSidecar(imagePath, pinnedImgDirFD, pinnedSnapDirFD, imgReceiptID, snapReceiptID, pubErr); err != nil {
+		return err
 	}
-	if pubErr != nil {
-		return pubErr
-	}
-	if opt.ResumePublish != nil {
-		if err := syncDirFD(pinnedImgDirFD, imagePath); err != nil {
-			return err
-		}
-		// A private capture is still only an input. Its receipts are owned
-		// by the outer transaction through publication of the complete image.
-		if opts.automatic {
-			return nil
-		}
-		if err := cleanupCompletionReceipts(pinnedSnapDirFD, opts.FilestoreSnapshotDir, snapReceiptID, pinnedImgDirFD, imagePath, imgReceiptID); err != nil {
-			return err
-		}
-	}
-	// This only completes the private capture. A durable complete image is
-	// required before CommitCheckpointHead can advance the tracking epoch.
 	discardPending.Release()
 	return nil
 }

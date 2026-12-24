@@ -130,24 +130,32 @@ func validateCompletionReceipt(r *checkpoint.ResumePublishReceipt, opts Checkpoi
 	return nil
 }
 
-// cleanupCompletionReceipts removes stopping-capture completion receipts after
-// filestores.json is durable. It unlinks the snapshot receipt first and stops
-// immediately on any non-ENOENT error so the image receipt stays intact inside
-// imagePath for idempotent --resume-publish retries.
-func cleanupCompletionReceipts(snapDirFD int, snapshotDir string, snapID fileIdentityRef, imgDirFD int, imagePath string, imgID fileIdentityRef) error {
+// finishSidecar completes both fresh and replayed publication. Sync the
+// directory even if removing the temporary hard link failed. On error or a
+// private stop, retain both receipts. Otherwise remove the image receipt
+// last so interrupted full-mode cleanup can resume.
+func (opts CheckpointOpts) finishSidecar(imagePath string, imgDirFD, snapDirFD int, imgID, snapID fileIdentityRef, pubErr error) error {
+	snapshotDir := opts.FilestoreSnapshotDir
+	if err := errors.Join(pubErr, syncDirFDFn(snapDirFD, snapshotDir)); err != nil {
+		return err
+	}
+	if !imgID.ok {
+		return nil // No stopping receipts for an online or split-FS save.
+	}
+	if err := syncDirFD(imgDirFD, imagePath); err != nil {
+		return err
+	}
+	if opts.automatic {
+		return nil
+	}
 	if snapID.ok {
 		snapPath := filepath.Join(snapshotDir, checkpoint.SnapshotResumePublishReceiptName)
 		if err := unlinkReceiptAtFn(snapDirFD, checkpoint.SnapshotResumePublishReceiptName, snapPath, snapID.dev, snapID.ino); err != nil {
 			return err
 		}
 	}
-	if imgID.ok {
-		imgPath := filepath.Join(imagePath, checkpoint.ImageResumePublishReceiptName)
-		if err := unlinkReceiptAtFn(imgDirFD, checkpoint.ImageResumePublishReceiptName, imgPath, imgID.dev, imgID.ino); err != nil {
-			return err
-		}
-	}
-	return nil
+	imgPath := filepath.Join(imagePath, checkpoint.ImageResumePublishReceiptName)
+	return unlinkReceiptAtFn(imgDirFD, checkpoint.ImageResumePublishReceiptName, imgPath, imgID.dev, imgID.ino)
 }
 
 func removeStaleRegularAtNoFollow(dirFD int, name, displayPath string) error {

@@ -1,0 +1,417 @@
+// Copyright 2026 The gVisor Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+package sandbox
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+
+	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/runsc/boot"
+)
+
+type imageManifest = boot.ImageManifest
+type copyStats = boot.CopyStats
+
+type imageCopier struct {
+	stats         *copyStats
+	buf           []byte
+	data          []checkpoint.FilestoreExtent
+	originalInode uint64
+}
+
+// recordData receives monotonically increasing output ranges. A coarsened
+// range may include holes, but can never omit data.
+func (c *imageCopier) recordData(start, end int64) {
+	if n := len(c.data); n > 0 {
+		last := &c.data[n-1]
+		if last.Offset+last.Length == start || n == boot.MaxDataRanges {
+			last.Length = end - last.Offset
+			return
+		}
+	}
+	c.data = append(c.data, checkpoint.FilestoreExtent{Offset: start, Length: end - start})
+}
+
+func unavailable(err error) bool {
+	return errors.Is(err, unix.EXDEV) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOTTY) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EINVAL)
+}
+
+// copyAt is called only on distinct regular files with explicit offsets. A
+// partial range copy can resume using buffered I/O at the first missing byte.
+func (c *imageCopier) copyAt(dst, src *os.File, out, in, n int64) error {
+	if n == 0 {
+		return nil
+	}
+	if in < 0 || out < 0 || n < 0 || in > math.MaxInt64-n || out > math.MaxInt64-n {
+		return fmt.Errorf("invalid checkpoint range")
+	}
+	if (out|in|n)%checkpointPageSize == 0 {
+		err := unix.IoctlFileCloneRange(int(dst.Fd()), &unix.FileCloneRange{
+			Src_fd: int64(src.Fd()), Src_offset: uint64(in), Src_length: uint64(n), Dest_offset: uint64(out),
+		})
+		if err == nil {
+			c.stats.Cloned += n
+			return nil
+		}
+		if !unavailable(err) {
+			return err
+		}
+	}
+	for n > 0 {
+		read, write := in, out
+		k, err := unix.CopyFileRange(int(src.Fd()), &read, int(dst.Fd()), &write, int(min(n, 1<<30)), 0)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil && !unavailable(err) {
+			return err
+		}
+		if k <= 0 {
+			break
+		}
+		n -= int64(k)
+		in += int64(k)
+		out += int64(k)
+		c.stats.RangeCopied += int64(k)
+	}
+	// Size fallback buffers for bulk transfers only when needed.
+	if n > 0 && int64(len(c.buf)) < min(n, 4<<20) {
+		c.buf = make([]byte, max(256<<10, min(n, 4<<20)))
+	}
+	for n > 0 {
+		b := c.buf[:min(n, int64(len(c.buf)))]
+		if _, err := src.ReadAt(b, in); err != nil {
+			return err
+		}
+		if _, err := dst.WriteAt(b, out); err != nil {
+			return err
+		}
+		k := int64(len(b))
+		in += k
+		out += k
+		n -= k
+		c.stats.Buffered += k
+	}
+	return nil
+}
+
+type pageDelta struct {
+	Generation string `json:"generation"`
+	Parent     string `json:"parent"`
+	Main       int64  `json:"main_logical_bytes"`
+	Runs       []struct {
+		Out  int64 `json:"out_logical_off"`
+		Old  int64 `json:"parent_pages_off"`
+		Size int64 `json:"length"`
+	} `json:"inherited"`
+}
+
+func (c *imageCopier) pages(dst, packed, side *os.File, head *boot.CheckpointHead, im *imageManifest) error {
+	st, err := packed.Stat()
+	if err != nil {
+		return err
+	}
+	if err := validateMemoryDeltaFromFile(side, side.Name(), st.Size()); err != nil {
+		return err
+	}
+	var d pageDelta
+	if _, err := side.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	if err := json.NewDecoder(side).Decode(&d); err != nil {
+		return err
+	}
+	if d.Generation != im.Generation || (d.Parent != "" && d.Parent != head.Generation) {
+		return fmt.Errorf("memory capture generation mismatch")
+	}
+	im.MainBytes = d.Main
+	c.stats.Captured = st.Size()
+	for _, r := range d.Runs {
+		if r.Old > head.MainBytes || r.Size > head.MainBytes-r.Old || len(head.Files) == 0 {
+			return fmt.Errorf("inherited range outside checkpoint parent")
+		}
+		c.stats.Inherited += r.Size
+	}
+	if st.Size() > math.MaxInt64-c.stats.Inherited {
+		return fmt.Errorf("checkpoint size overflow")
+	}
+	im.PagesBytes = st.Size() + c.stats.Inherited
+	if err := dst.Truncate(im.PagesBytes); err != nil {
+		return err
+	}
+	// Inherit first, before writing any new pages to the target.
+	for _, r := range d.Runs {
+		if err := c.copyAt(dst, head.Files[0], r.Out, r.Old, r.Size); err != nil {
+			return err
+		}
+	}
+	var in, out int64
+	for _, r := range d.Runs {
+		n := r.Out - out
+		if err := c.copyAt(dst, packed, out, in, n); err != nil {
+			return err
+		}
+		in += n
+		out = r.Out + r.Size
+	}
+	// The trailing private MemoryFiles are packed after the main stream.
+	return c.copyAt(dst, packed, out, in, st.Size()-in)
+}
+
+func readFrozen(side *os.File) (*checkpoint.FilestoreSidecarEntry, error) {
+	var sc checkpoint.FilestoreSidecar
+	if err := json.NewDecoder(io.NewSectionReader(side, 0, math.MaxInt64)).Decode(&sc); err != nil {
+		return nil, err
+	}
+	if len(sc.Filestores) == 0 {
+		return nil, nil
+	}
+	if len(sc.Filestores) != 1 {
+		return nil, fmt.Errorf("expected a single root filestore")
+	}
+	e := &sc.Filestores[0]
+	if e.ResourcePath != "/" || e.File != "filestore-0" || e.SizeBytes > math.MaxInt64 {
+		return nil, fmt.Errorf("invalid frozen root")
+	}
+	return e, nil
+}
+
+// owned describes what must come from the local frozen inode. In particular,
+// a hole in an owned range is a zero, not permission to inherit stale bytes.
+func owned(e *checkpoint.FilestoreSidecarEntry, origin *os.File, originalInode uint64) ([]checkpoint.FilestoreExtent, error) {
+	if origin == nil {
+		if e.Delta != nil {
+			return nil, fmt.Errorf("missing filestore origin")
+		}
+		return []checkpoint.FilestoreExtent{{Length: int64(e.SizeBytes)}}, nil
+	}
+	if e.Delta == nil || e.Delta.Frozen == nil {
+		return nil, fmt.Errorf("missing frozen layer")
+	}
+	f := e.Delta.Frozen
+	var st unix.Stat_t
+	if err := unix.Fstat(int(origin.Fd()), &st); err != nil {
+		return nil, err
+	}
+	fp, err := checkpoint.FingerprintFile(origin)
+	if err != nil {
+		return nil, err
+	}
+	if originalInode == 0 {
+		originalInode = st.Ino
+	}
+	if f.SnapshotID == "" || f.BaseSize != st.Size || f.BaseInode != originalInode || f.BaseFingerprint != fp {
+		return nil, fmt.Errorf("filestore origin mismatch")
+	}
+	var cursor int64
+	for _, r := range f.LocalRanges {
+		if r.Offset < cursor || r.Length <= 0 || r.Length > int64(e.SizeBytes)-r.Offset {
+			return nil, fmt.Errorf("invalid frozen interval")
+		}
+		cursor = r.Offset + r.Length
+	}
+	return f.LocalRanges, nil
+}
+
+func (c *imageCopier) root(dst, local *os.File, e *checkpoint.FilestoreSidecarEntry, head *boot.CheckpointHead) error {
+	size := int64(e.SizeBytes)
+	st, err := local.Stat()
+	if err != nil {
+		return err
+	}
+	if st.Size() != size {
+		return fmt.Errorf("wrong frozen size")
+	}
+	// A complete frozen inode already contains exactly the desired bytes.
+	// Let the filesystem share all its immutable extents without faulting
+	// two generations of local data into the page cache for comparison.
+	if !head.Origin && e.Delta == nil {
+		err := unix.IoctlFileClone(int(dst.Fd()), int(local.Fd()))
+		if err == nil {
+			c.data = []checkpoint.FilestoreExtent{}
+			if err := checkpoint.ForEachData(local, 0, size, func(off, end int64) error {
+				c.recordData(off, end)
+				c.stats.RootCloned += end - off
+				c.stats.Cloned += end - off
+				return nil
+			}); err != nil {
+				return err
+			}
+			return verifyComposedRoot(dst, e)
+		}
+		if !unavailable(err) {
+			return err
+		}
+	}
+	return c.composeRoot(dst, local, e, head)
+}
+
+func (c *imageCopier) composeRoot(dst, local *os.File, e *checkpoint.FilestoreSidecarEntry, head *boot.CheckpointHead) error {
+	size := int64(e.SizeBytes)
+	var origin *os.File
+	if head.Origin {
+		origin = head.Files[len(head.Files)-1]
+	}
+	ranges, err := owned(e, origin, c.originalInode)
+	if err != nil {
+		return err
+	}
+	var previous []checkpoint.FilestoreExtent
+	if head.Frozen {
+		prev, err := readFrozen(head.Files[3])
+		if err != nil {
+			return err
+		}
+		if prev == nil {
+			return fmt.Errorf("missing previous root manifest")
+		}
+		previous, err = owned(prev, origin, 0)
+		if err != nil {
+			return err
+		}
+	}
+	if err := dst.Truncate(size); err != nil {
+		return err
+	}
+	// Start with a sparse file. Copy only gaps that still belong to the
+	// immutable origin. Never read an inherited page through the guest.
+	c.data = []checkpoint.FilestoreExtent{}
+	remaining := head.OriginData
+	var pos int64
+	gap := func(end int64) error {
+		for len(remaining) > 0 && remaining[0].Offset < end {
+			r := remaining[0]
+			lo, hi := max(pos, r.Offset), min(end, r.Offset+r.Length)
+			if lo < hi {
+				if err := c.copyAt(dst, origin, lo, lo, hi-lo); err != nil {
+					return err
+				}
+				c.recordData(lo, hi)
+				c.stats.RootInherited += hi - lo
+			}
+			if r.Offset+r.Length > end {
+				break
+			}
+			remaining = remaining[1:]
+		}
+		return nil
+	}
+	// Read local data in batches, classify at page granularity and send
+	// contiguous spans from a single source as one range operation.
+	var cur, old []byte
+	if len(previous) > 0 {
+		cur, old = make([]byte, 256<<10), make([]byte, 256<<10)
+	}
+	for _, r := range ranges {
+		if err := gap(r.Offset); err != nil {
+			return err
+		}
+		pos = r.Offset + r.Length
+		err := checkpoint.ForEachData(local, r.Offset, pos, func(off, end int64) error {
+			c.recordData(off, end)
+			start := off
+			var source *os.File
+			flush := func(limit int64) error {
+				if source == nil {
+					return nil
+				}
+				if source == local {
+					c.stats.RootWritten += limit - start
+				} else {
+					c.stats.RootInherited += limit - start
+				}
+				return c.copyAt(dst, source, start, start, limit-start)
+			}
+			queue := func(src *os.File, at int64) error {
+				if src != source {
+					if err := flush(at); err != nil {
+						return err
+					}
+					start, source = at, src
+				}
+				return nil
+			}
+			for off < end {
+				for len(previous) > 0 && previous[0].Offset+previous[0].Length <= off {
+					previous = previous[1:]
+				}
+				if len(previous) == 0 || previous[0].Offset > off {
+					if err := queue(local, off); err != nil {
+						return err
+					}
+					if len(previous) == 0 {
+						break
+					}
+					off = previous[0].Offset
+					continue
+				}
+				p := previous[0]
+				n := min(end-off, p.Offset+p.Length-off, int64(len(cur)))
+				if _, err := local.ReadAt(cur[:n], off); err != nil {
+					return err
+				}
+				if _, err := head.Files[2].ReadAt(old[:n], off); err != nil {
+					return err
+				}
+				if bytes.Equal(cur[:n], old[:n]) {
+					if err := queue(head.Files[1], off); err != nil {
+						return err
+					}
+				} else {
+					for i := int64(0); i < n; i += checkpointPageSize {
+						next := min(i+checkpointPageSize, n)
+						src := local
+						if bytes.Equal(cur[i:next], old[i:next]) {
+							src = head.Files[1]
+						}
+						if err := queue(src, off+i); err != nil {
+							return err
+						}
+					}
+				}
+				off += n
+			}
+			return flush(end)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if err := gap(size); err != nil {
+		return err
+	}
+	return verifyComposedRoot(dst, e)
+}
+
+func verifyComposedRoot(dst *os.File, e *checkpoint.FilestoreSidecarEntry) error {
+	fp, err := checkpoint.FingerprintFile(dst)
+	if err != nil {
+		return err
+	}
+	if fp != e.Fingerprint {
+		return fmt.Errorf("composed root fingerprint mismatch")
+	}
+	e.Delta = nil
+	return nil
+}
+
+// writeImageFile completes all output writers before directory publication.
+func writeImageFile(dir, name string, write func(*os.File) error) error {
+	f, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	if err = write(f); err == nil {
+		err = f.Sync()
+	}
+	return errors.Join(err, f.Close())
+}

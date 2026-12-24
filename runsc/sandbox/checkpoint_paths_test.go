@@ -755,7 +755,7 @@ func TestCheckpointDirectSubdirFSManifestDetection(t *testing.T) {
 				_ = unix.Close(imgFD)
 				t.Fatal(err)
 			}
-			err = checkStoppingImageDirClean(imgFD, imgDir, snapFD, true, false)
+			err = checkImageDirectory(imgFD, imgDir, snapFD, true, false, nil)
 			_ = unix.Close(imgFD)
 			_ = unix.Close(snapFD)
 			if err != nil {
@@ -776,7 +776,7 @@ func TestCheckpointDirectSubdirFSManifestDetection(t *testing.T) {
 				_ = unix.Close(imgFD)
 				t.Fatal(err)
 			}
-			err = checkStoppingImageDirClean(imgFD, imgDir, snapFD, true, false)
+			err = checkImageDirectory(imgFD, imgDir, snapFD, true, false, nil)
 			_ = unix.Close(imgFD)
 			_ = unix.Close(snapFD)
 			if !errors.Is(err, fs.ErrExist) {
@@ -1199,4 +1199,25 @@ func TestValidateConsistentDirPathAndPeerPID(t *testing.T) {
 			t.Fatalf("imgDir not clean after split-FS subdir failure: %v %v", entries, rerr)
 		}
 	})
+}
+
+func TestRepeatedImageCheckSeesLateArtifacts(t *testing.T) {
+	dir := t.TempDir()
+	fd, err := openDirNoFollow(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	if err := os.WriteFile(filepath.Join(dir, "caller"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkImageDirectory(fd, dir, -1, false, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pages.img"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkImageDirectory(fd, dir, -1, false, false, nil); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("second directory scan missed pages.img: %v", err)
+	}
 }

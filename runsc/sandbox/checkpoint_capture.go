@@ -309,7 +309,7 @@ func (dirs *captureDirs) preflight(imagePath string, opts *CheckpointOpts, split
 			} else if exists {
 				return fmt.Errorf("--filestore-snapshot-dir is not supported with the checkpoint gofer")
 			}
-			if err := checkStoppingImageDirClean(dirs.image, imagePath, dirs.snapshot, nestedFilestores, opts.automatic); err != nil {
+			if err := checkImageDirectory(dirs.image, imagePath, dirs.snapshot, nestedFilestores, opts.automatic, nil); err != nil {
 				return err
 			}
 		}

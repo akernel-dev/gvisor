@@ -212,15 +212,9 @@ func validateExistingCaptureManifestAt(snapDirFD int, capturePath, wantSnapshotI
 }
 
 func checkNoUnexpectedFilestoreArtifacts(snapDirFD int, snapshotDir string, declared map[string]int64) error {
-	dupFD, err := unix.Dup(snapDirFD)
+	entries, err := readPinnedDir(snapDirFD, snapshotDir)
 	if err != nil {
-		return fmt.Errorf("duplicating snapshot directory FD for %q: %w", snapshotDir, err)
-	}
-	dirFile := os.NewFile(uintptr(dupFD), snapshotDir)
-	entries, err := dirFile.ReadDir(-1)
-	_ = dirFile.Close()
-	if err != nil {
-		return fmt.Errorf("reading snapshot directory %q: %w", snapshotDir, err)
+		return err
 	}
 	for _, entry := range entries {
 		name := entry.Name()
@@ -364,71 +358,9 @@ func validateFilestoreSidecarFromFile(snapDirFD int, snapshotDir string, tmpFile
 }
 
 func openAndValidateCheckpointImageFiles(imgDirFD int, imagePath string, snapDirFD int, allowNestedFilestores, strictImageDir bool, receipt *checkpoint.ResumePublishReceipt) (map[string]*os.File, func(), error) {
-	dupFD, err := unix.Dup(imgDirFD)
-	if err != nil {
-		return nil, nil, fmt.Errorf("duplicating image directory FD for %q: %w", imagePath, err)
+	if err := checkImageDirectory(imgDirFD, imagePath, snapDirFD, allowNestedFilestores, strictImageDir, receipt); err != nil {
+		return nil, nil, err
 	}
-	dirFile := os.NewFile(uintptr(dupFD), imagePath)
-	entries, err := dirFile.ReadDir(-1)
-	_ = dirFile.Close()
-	if err != nil {
-		return nil, nil, fmt.Errorf("reading image directory %q: %w", imagePath, err)
-	}
-	sawReceipt := false
-	sawNestedFilestores := false
-	seenImageFiles := 0
-	for _, entry := range entries {
-		name := entry.Name()
-		if name == checkpoint.ImageResumePublishReceiptName {
-			sawReceipt = true
-			continue
-		}
-		if !strictImageDir && allowNestedFilestores && name == nestedFilestoreSubdirName {
-			same, err := sameDirEntryAtNoFollow(imgDirFD, name, snapDirFD)
-			if err != nil {
-				return nil, nil, fmt.Errorf("verifying nested %q directory in %q: %w", name, imagePath, err)
-			}
-			if !same {
-				return nil, nil, fmt.Errorf("unexpected %q entry in image directory %q does not match filestore snapshot directory", name, imagePath)
-			}
-			hasFSManifest, err := directSubdirHasFSCheckpointManifest(imgDirFD, entry, allowNestedFilestores, snapDirFD)
-			if err != nil {
-				return nil, nil, fmt.Errorf("checking nested %q directory in %q for %s: %w", name, imagePath, checkpointfiles.FSCheckpointManifestFileName, err)
-			}
-			if hasFSManifest {
-				return nil, nil, fmt.Errorf("unexpected filesystem checkpoint manifest %q in image directory %q", filepath.Join(name, checkpointfiles.FSCheckpointManifestFileName), imagePath)
-			}
-			sawNestedFilestores = true
-			continue
-		}
-		if _, ok := receipt.ImageFiles[name]; ok {
-			seenImageFiles++
-			continue
-		}
-		if strictImageDir {
-			return nil, nil, fmt.Errorf("unexpected extra entry %q in image directory %q for private capture", name, imagePath)
-		}
-		if isCheckpointImageArtifactName(name) {
-			return nil, nil, fmt.Errorf("unexpected checkpoint artifact %q in image directory %q", name, imagePath)
-		}
-		hasFSManifest, err := directSubdirHasFSCheckpointManifest(imgDirFD, entry, false, -1)
-		if err != nil {
-			return nil, nil, fmt.Errorf("checking subdirectory %q in %q for %s: %w", name, imagePath, checkpointfiles.FSCheckpointManifestFileName, err)
-		}
-		if hasFSManifest {
-			return nil, nil, fmt.Errorf("unexpected filesystem checkpoint manifest %q in image directory %q", filepath.Join(name, checkpointfiles.FSCheckpointManifestFileName), imagePath)
-		}
-	}
-	if !sawReceipt {
-		return nil, nil, fmt.Errorf("image completion receipt %q missing from %q", checkpoint.ImageResumePublishReceiptName, imagePath)
-	}
-	if allowNestedFilestores && !sawNestedFilestores {
-		return nil, nil, fmt.Errorf("expected nested %q directory missing from image directory %q", nestedFilestoreSubdirName, imagePath)
-	}
-	if seenImageFiles != len(receipt.ImageFiles) {
-		return nil, nil, fmt.Errorf("image directory %q contains %d of %d receipt-declared checkpoint image files", imagePath, seenImageFiles, len(receipt.ImageFiles))
-	}
-
 	pinned := make(map[string]*os.File, len(receipt.ImageFiles))
 	closeAll := func() {
 		for _, f := range pinned {

@@ -278,22 +278,13 @@ func isCheckpointImageArtifactName(name string) bool {
 	return false
 }
 
-// directSubdirHasFSCheckpointManifest checks whether a real direct child
-// directory of imgDirFD contains an fscheckpoint.pb manifest (mirroring
-// discoverFSCheckpointPrefixes's 1-level direct-subdirectory probe without
-// following directory symlinks or recursing deeper). When entry is the
-// verified nested "filestores" directory, it reuses snapDirFD. Encapsulating
-// unix.Openat and defer unix.Close in this helper ensures each child directory
-// FD is closed before the caller advances to the next directory entry.
-func directSubdirHasFSCheckpointManifest(imgDirFD int, entry os.DirEntry, allowNestedFilestores bool, snapDirFD int) (bool, error) {
-	name := entry.Name()
-	if allowNestedFilestores && name == nestedFilestoreSubdirName && snapDirFD >= 0 {
-		return existsAtNoFollow(snapDirFD, checkpointfiles.FSCheckpointManifestFileName)
-	}
+// Probe one level, matching filesystem checkpoint discovery. Never follow
+// directory symlinks or keep a child FD open across iterations.
+func directSubdirHasFSCheckpointManifest(imgDirFD int, entry os.DirEntry) (bool, error) {
 	if !entry.IsDir() {
 		return false, nil
 	}
-	subFD, err := unix.Openat(imgDirFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	subFD, err := unix.Openat(imgDirFD, entry.Name(), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP) {
 			return false, nil
@@ -304,48 +295,66 @@ func directSubdirHasFSCheckpointManifest(imgDirFD int, entry os.DirEntry, allowN
 	return existsAtNoFollow(subFD, checkpointfiles.FSCheckpointManifestFileName)
 }
 
-func checkStoppingImageDirClean(imgDirFD int, imagePath string, snapDirFD int, allowNestedFilestores, strictEmpty bool) error {
-	dupFD, err := unix.Dup(imgDirFD)
+func readPinnedDir(fd int, path string) ([]os.DirEntry, error) {
+	// A dup shares the directory offset, which can hide entries on retry.
+	child, err := unix.Openat(fd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return fmt.Errorf("duplicating image directory FD for %q: %w", imagePath, err)
+		return nil, fmt.Errorf("opening pinned directory %q: %w", path, err)
 	}
-	dirFile := os.NewFile(uintptr(dupFD), imagePath)
-	entries, err := dirFile.ReadDir(-1)
-	_ = dirFile.Close()
+	f := os.NewFile(uintptr(child), path)
+	defer f.Close()
+	return f.ReadDir(-1)
+}
+
+// checkImageDirectory uses the same namespace before Save and on replay.
+// A nil receipt permits no checkpoint artifacts. Private captures require
+// an exact file set, while full saves may coexist with caller metadata.
+func checkImageDirectory(img int, path string, snap int, nested, private bool, receipt *checkpoint.ResumePublishReceipt) error {
+	entries, err := readPinnedDir(img, path)
 	if err != nil {
-		return fmt.Errorf("reading image directory %q: %w", imagePath, err)
+		return err
 	}
+	var seen int
 	for _, entry := range entries {
 		name := entry.Name()
-		if strictEmpty {
-			return fmt.Errorf("image directory %q must be empty for private capture (found %q): %w", imagePath, name, fs.ErrExist)
-		}
-		if isCheckpointImageArtifactName(name) {
-			if allowNestedFilestores && name == nestedFilestoreSubdirName {
-				same, err := sameDirEntryAtNoFollow(imgDirFD, name, snapDirFD)
-				if err != nil {
-					return fmt.Errorf("verifying nested %q directory in %q: %w", name, imagePath, err)
-				}
-				if same {
-					hasFSManifest, err := directSubdirHasFSCheckpointManifest(imgDirFD, entry, allowNestedFilestores, snapDirFD)
-					if err != nil {
-						return fmt.Errorf("checking nested %q directory in %q for %s: %w", name, imagePath, checkpointfiles.FSCheckpointManifestFileName, err)
-					}
-					if hasFSManifest {
-						return fmt.Errorf("image directory %q contains preexisting filesystem checkpoint manifest %q: %w", imagePath, filepath.Join(name, checkpointfiles.FSCheckpointManifestFileName), fs.ErrExist)
-					}
-					continue
-				}
+		if receipt != nil {
+			if _, ok := receipt.ImageFiles[name]; ok || name == checkpoint.ImageResumePublishReceiptName {
+				seen++
+				continue
 			}
-			return fmt.Errorf("image directory %q contains preexisting checkpoint artifact %q: %w", imagePath, name, fs.ErrExist)
 		}
-		hasFSManifest, err := directSubdirHasFSCheckpointManifest(imgDirFD, entry, false, -1)
+		if private {
+			return fmt.Errorf("unexpected entry %q in private capture %q: %w", name, path, fs.ErrExist)
+		}
+		var manifest bool
+		switch {
+		case nested && name == nestedFilestoreSubdirName:
+			same, statErr := sameDirEntryAtNoFollow(img, name, snap)
+			if statErr != nil {
+				return statErr
+			}
+			if !same {
+				return fmt.Errorf("nested %q in %q changed: %w", name, path, fs.ErrExist)
+			}
+			nested = false
+			manifest, err = existsAtNoFollow(snap, checkpointfiles.FSCheckpointManifestFileName)
+		case isCheckpointImageArtifactName(name):
+			return fmt.Errorf("unexpected checkpoint artifact %q in %q: %w", name, path, fs.ErrExist)
+		default:
+			manifest, err = directSubdirHasFSCheckpointManifest(img, entry)
+		}
 		if err != nil {
-			return fmt.Errorf("checking subdirectory %q in %q for %s: %w", name, imagePath, checkpointfiles.FSCheckpointManifestFileName, err)
+			return fmt.Errorf("checking subdirectory %q in %q: %w", name, path, err)
 		}
-		if hasFSManifest {
-			return fmt.Errorf("image directory %q contains preexisting filesystem checkpoint manifest %q: %w", imagePath, filepath.Join(name, checkpointfiles.FSCheckpointManifestFileName), fs.ErrExist)
+		if manifest {
+			return fmt.Errorf("unexpected filesystem checkpoint manifest %q: %w", filepath.Join(path, name, checkpointfiles.FSCheckpointManifestFileName), fs.ErrExist)
 		}
+	}
+	if nested {
+		return fmt.Errorf("expected nested %q directory missing from %q", nestedFilestoreSubdirName, path)
+	}
+	if receipt != nil && seen != len(receipt.ImageFiles)+1 {
+		return fmt.Errorf("incomplete receipt-declared image in %q", path)
 	}
 	return nil
 }

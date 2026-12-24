@@ -548,6 +548,13 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 	if !opts.Resume {
 		localArtifacts.release()
 		filestoreFilesCleanup.Release()
+		// A successful stopping RPC with receipts means the Sentry synced
+		// both receipts and the complete sidecar. Never unlink that evidence
+		// on a later host sync or close error. Replay verifies it first.
+		if opt.ResumePublish != nil {
+			sidecarTmpCleanup.Release()
+			receiptCleanup.Release()
+		}
 	}
 
 	// Sentry writes the sidecar manifest after closing all required checkpoint
@@ -566,23 +573,13 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		}
 	}
 	if err := syncFilestoreSidecar(opts.FilestoreSidecarFile); err != nil {
-		if !opts.Resume {
-			return fmt.Errorf("failed to fsync filestores.json (source container stopped; core checkpoint files preserved, incomplete filestores.json.tmp removed): %w", err)
-		}
-		return fmt.Errorf("failed to fsync filestores.json: %w", err)
+		return opts.sidecarError("fsync", opt.ResumePublish != nil, err)
 	}
 	if err := opts.FilestoreSidecarFile.Close(); err != nil {
-		if !opts.Resume {
-			return fmt.Errorf("failed to close filestores.json.tmp (source container stopped; core checkpoint files preserved, incomplete filestores.json.tmp removed): %w", err)
-		}
-		return fmt.Errorf("failed to close filestores.json.tmp: %w", err)
+		return opts.sidecarError("close", opt.ResumePublish != nil, err)
 	}
 	if !opts.Resume {
-		// filestores.json.tmp and the Sentry completion receipts are now
-		// durable on disk; preserve them alongside core capture files for
-		// --resume-publish if capture.json creation or final publication fails.
 		sidecarTmpCleanup.Release()
-		receiptCleanup.Release()
 	}
 
 	// A stopping capture needs the binding for receipt-based recovery.
@@ -657,4 +654,15 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 	// required before CommitCheckpointHead can advance the tracking epoch.
 	discardPending.Release()
 	return nil
+}
+
+func (o CheckpointOpts) sidecarError(op string, recoverable bool, err error) error {
+	if !recoverable {
+		return fmt.Errorf("failed to %s filestores.json.tmp: %w", op, err)
+	}
+	hint := "retry with --resume-publish"
+	if o.automatic {
+		hint = "retry the stopping checkpoint"
+	}
+	return fmt.Errorf("failed to %s filestores.json.tmp after stopping (capture retained, %s): %w", op, hint, err)
 }

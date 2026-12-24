@@ -368,7 +368,7 @@ func TestCheckpointLeaveRunningSameDirectoryRetryAfterPrePublishFailure(t *testi
 
 func TestCheckpointStoppingPrePublishFailurePreservesFilesAndResumesPublish(t *testing.T) {
 	for _, extent := range []bool{false, true} {
-		injects := []string{"rename"}
+		injects := []string{"rename", "host-sidecar-sync"}
 		if extent {
 			injects = append(injects, "capture-manifest")
 		}
@@ -394,6 +394,15 @@ func TestCheckpointStoppingPrePublishFailurePreservesFilesAndResumesPublish(t *t
 
 					failOnce := true
 					switch inject {
+					case "host-sidecar-sync":
+						orig := syncFilestoreSidecar
+						syncFilestoreSidecar = func(f *os.File) error {
+							if failOnce {
+								failOnce = false
+								return syscall.ENOSPC
+							}
+							return orig(f)
+						}
 					case "capture-manifest":
 						orig := writeExtentImageManifestAtFn
 						writeExtentImageManifestAtFn = func(snapFD, imgFD int, sDir, iDir, id string, ext, trk bool) (bool, fileIdentityRef, error) {
@@ -496,57 +505,6 @@ func TestCheckpointStoppingPrePublishFailurePreservesFilesAndResumesPublish(t *t
 				})
 			}
 		}
-	}
-}
-
-func TestCheckpointStoppingSidecarSyncFailureRemovesIncompleteTmpOnly(t *testing.T) {
-	resetCheckpointTestHooks(t)
-	cm := &containerManager{
-		checkpointFn: func(o *control.SaveOpts) error {
-			return simulateSentrySaveFiles(o, 1, false)
-		},
-	}
-	sb := startFakeCheckpointControlServer(t, cm)
-	imgDir := t.TempDir()
-	snapDir := t.TempDir()
-
-	syncFilestoreSidecar = func(*os.File) error {
-		return syscall.ENOSPC
-	}
-
-	fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
-	err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
-		Compression:              "none",
-		Resume:                   false,
-		SkipFilestorePages:       true,
-		FilestoreSnapshotDir:     snapDir,
-		FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
-		FilestoreSnapshotFiles:   []*os.File{fsFile},
-		FilestoreSidecarFile:     tmpFile,
-	})
-	if err == nil {
-		t.Fatal("expected sidecar fsync error")
-	}
-	// Core capture files preserved; incomplete filestores.json.tmp and temp receipts removed.
-	for _, f := range []string{"checkpoint.img", "pages_meta.img", "pages.img"} {
-		if _, err := os.Stat(filepath.Join(imgDir, f)); err != nil {
-			t.Fatalf("core image file %s deleted: %v", f, err)
-		}
-	}
-	if _, err := os.Stat(filepath.Join(snapDir, "filestore-0")); err != nil {
-		t.Fatalf("filestore-0 deleted: %v", err)
-	}
-	for _, p := range []string{
-		filepath.Join(snapDir, "filestores.json.tmp"),
-		filepath.Join(imgDir, checkpoint.ImageResumePublishReceiptName),
-		filepath.Join(snapDir, checkpoint.SnapshotResumePublishReceiptName),
-	} {
-		if _, err := os.Lstat(p); !errors.Is(err, fs.ErrNotExist) {
-			t.Fatalf("incomplete %s was not removed: %v", p, err)
-		}
-	}
-	if published, rerr := ResumeCheckpointPublish(imgDir, CheckpointOpts{FilestoreSnapshotDir: snapDir}); rerr == nil || published {
-		t.Fatalf("ResumeCheckpointPublish succeeded without filestores.json.tmp/receipts: published=%t err=%v", published, rerr)
 	}
 }
 

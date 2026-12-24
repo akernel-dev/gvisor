@@ -117,25 +117,24 @@ func TestCopySources(t *testing.T) {
 			t.Fatalf("unexpected cold materialization: %s", name)
 		}
 	}
-	if err := os.Mkdir(filepath.Join(work, "frozen"), 0700); err != nil {
+	if err := armStop(work); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(work, "frozen", "filestores.json"), []byte("{}"), 0600); err != nil {
-		t.Fatal(err)
+	intent, err := pendingStop(work)
+	if err != nil || intent == nil {
+		t.Fatalf("read stop intent: %v, %v", intent, err)
 	}
-	s := Sandbox{}
 	var restored boot.CheckpointHead
 	defer restored.Close()
-	opts := CheckpointOpts{CopySources: raw(spec)}
-	if _, err := s.resumeStop(work, "id", dir, decoded, &opts, &restored); err != nil {
+	if err := intent.bind(work, dir, decoded, &restored); err != nil {
 		t.Fatal(err)
 	}
-	if len(restored.Files) != 2 || opts.MemoryParent != "G2" || opts.MemoryGeneration != "G3" {
+	if len(restored.Files) != 2 || restored.Generation != "G2" || intent.Generation != "G3" {
 		t.Fatal("bad replay")
 	}
 	check(restored.Files[1], "copy")
 	write("manifest.json", "replaced")
-	if _, err := s.resumeStop(work, "id", dir, decoded, &opts, &boot.CheckpointHead{}); err == nil {
+	if err := intent.bind(work, dir, decoded, &boot.CheckpointHead{}); err == nil {
 		t.Fatal("replayed from a replaced manifest")
 	}
 }

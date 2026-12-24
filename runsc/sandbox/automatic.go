@@ -115,22 +115,16 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 	var originalInode uint64
 	var receipts []sourceBinding
 	var aliases map[*os.File]*os.File
-	pending := false
-	if _, err := os.Lstat(filepath.Join(work, "intent")); err == nil {
-		if opts.Resume {
-			return fmt.Errorf("stopping checkpoint pending")
-		}
-		pending = true
-		originalInode, err = s.resumeStop(work, cid, path, provider, &opts, &head)
-		if err != nil {
-			return fmt.Errorf("resume stopping checkpoint at %s: %w", work, err)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	intent, err := pendingStop(work)
+	if err != nil {
 		return err
 	}
+	if intent != nil && opts.Resume {
+		return fmt.Errorf("stopping checkpoint pending")
+	}
 	if _, err := os.Lstat(final); err == nil {
-		if pending {
-			return finishStoppedImage(path, work, opts.MemoryGeneration, provider.VerifyDirFD)
+		if intent != nil {
+			return finishStoppedImage(path, work, intent.Generation, provider.VerifyDirFD)
 		}
 		return fmt.Errorf("checkpoint destination already exists: %s", final)
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -146,7 +140,7 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 			os.RemoveAll(out)
 		}
 	}()
-	if !pending {
+	if intent == nil {
 		if err := s.call(boot.ContMgrCheckpointHead, &struct{}{}, &head); err != nil {
 			return fmt.Errorf("borrow checkpoint baseline: %w", err)
 		}
@@ -172,17 +166,36 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 			return err
 		}
 	}
-	keep := pending
+	keep := intent != nil
 	defer func() {
 		if !keep {
-			os.RemoveAll(work)
+			if err := os.RemoveAll(work); err != nil {
+				log.Warningf("cleanup checkpoint workspace %s: %v", work, err)
+			}
 		} else {
 			log.Warningf("stopping checkpoint material retained at %s", work)
 		}
 	}()
 	raw := filepath.Join(work, "capture")
 	frozen := filepath.Join(work, "frozen")
-	if !pending {
+	if intent != nil {
+		if err := intent.bind(work, path, provider, &head); err != nil {
+			return fmt.Errorf("reopen stopping checkpoint sources at %s: %w", work, err)
+		}
+		originalInode = intent.OriginInode
+		opts.automatic = true
+		opts.MemoryGeneration = intent.Generation
+		opts.MemoryParent = intent.Parent
+		opts.FilestoreSnapshotDir = frozen
+		opts.ExtentSnapshot = originalInode != 0
+		opts.ExpectedSandboxID = s.ID
+		opts.ExpectedContainerID = cid
+		opts.ExpectedContainerCreatedAt = opts.ContainerCreatedAt
+		opts.ExpectedSandboxStartTime = s.StartTime
+		if _, err := ResumeCheckpointPublish(raw, opts); err != nil {
+			return fmt.Errorf("verify stopping checkpoint at %s: %w", work, err)
+		}
+	} else {
 		keep, err = s.captureAutomatic(conf, cid, work, &opts, targets, receipts, &head)
 		if err != nil {
 			return err
@@ -203,6 +216,9 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 	defer next.Close()
 	if err := assembleImage(out, raw, frozen, &head, &im, &next, originalInode, aliases, provider.VerifyDirFD, opts.Resume); err != nil {
 		return fmt.Errorf("compose checkpoint: %w", err)
+	}
+	if next.Root != (len(targets) != 0) || (next.Root && im.Root.ResourceContainer != targets[0].ContainerName) {
+		return fmt.Errorf("frozen filestore does not match checkpoint mounts")
 	}
 	if opts.Resume && s.CheckpointPins != "" {
 		pin := filepath.Join(s.CheckpointPins, "head-"+im.Generation)
@@ -258,6 +274,7 @@ func (s *Sandbox) captureAutomatic(conf *config.Config, cid, work string, opts *
 	defer opts.PinnedImageDir.Close()
 	defer opts.PinnedSnapshotDir.Close()
 	if !opts.Resume {
+		opts.stopDir = work
 		if err := prepareStop(work, head, opts.MemoryGeneration, receipts); err != nil {
 			return false, err
 		}

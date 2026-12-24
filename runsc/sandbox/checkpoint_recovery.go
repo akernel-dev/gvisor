@@ -88,6 +88,9 @@ func ResumeCheckpointPublish(imagePath string, opts CheckpointOpts) (published b
 		}
 		return false, fmt.Errorf("completion receipts missing from %q and %q: %w", imagePath, opts.FilestoreSnapshotDir, fs.ErrNotExist)
 	}
+	if opts.automatic && snapReceipt == nil {
+		return false, fmt.Errorf("missing private snapshot completion receipt")
+	}
 	if snapReceipt != nil && !bytes.Equal(imgReceiptRaw, snapReceiptRaw) {
 		return false, fmt.Errorf("image and snapshot completion receipts are not byte-identical")
 	}
@@ -246,6 +249,11 @@ func ResumeCheckpointPublish(imagePath string, opts CheckpointOpts) (published b
 	}
 	if err := syncDirFD(imgDirFD, imagePath); err != nil {
 		return true, err
+	}
+	if opts.automatic {
+		// Multiple replays must verify the same evidence until the whole
+		// image is durable and its private recovery directory is removed.
+		return true, nil
 	}
 	if err := cleanupCompletionReceipts(snapDirFD, opts.FilestoreSnapshotDir, snapReceiptID, imgDirFD, imagePath, imgReceiptID); err != nil {
 		return true, err

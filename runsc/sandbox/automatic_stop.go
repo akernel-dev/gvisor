@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -65,9 +66,13 @@ func prepareStop(work string, head *boot.CheckpointHead, gen string, sources []s
 			return err
 		}
 	}
-	if err := writeImageFile(work, "intent.tmp", func(f *os.File) error { return json.NewEncoder(f).Encode(intent) }); err != nil {
-		return err
-	}
+	return writeImageFile(work, "intent.tmp", func(f *os.File) error { return json.NewEncoder(f).Encode(intent) })
+}
+
+// armStop is the last step before sending Save. The container lock excludes
+// another CLI inspecting our workspace. After the rename even an empty capture
+// may belong to an in-flight RPC, so a retry must never issue another Save.
+func armStop(work string) error {
 	if err := os.Rename(filepath.Join(work, "intent.tmp"), filepath.Join(work, "intent")); err != nil {
 		return err
 	}
@@ -77,90 +82,111 @@ func prepareStop(work string, head *boot.CheckpointHead, gen string, sources []s
 	return syncImageDir(filepath.Dir(work))
 }
 
-// resumeStop never re-enters Save. Recovery requires either the completed
-// private sidecar or the original paired, instance-bound completion receipts.
-func (s *Sandbox) resumeStop(work, cid, path string, provider sourceSpec, opts *CheckpointOpts, head *boot.CheckpointHead) (uint64, error) {
-	var intent stopIntent
-	data, err := os.ReadFile(filepath.Join(work, "intent"))
+// pendingStop runs under the root state lock. Only a private preparation
+// without an armed intent may be discarded. Never assume that the absence
+// of receipts, or a live Sentry, means Save was not sent.
+func pendingStop(work string) (*stopIntent, error) {
+	st, err := os.Lstat(work)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	if err := json.Unmarshal(data, &intent); err != nil {
-		return 0, err
+	if !st.IsDir() {
+		return nil, fmt.Errorf("invalid stopping checkpoint directory %q", work)
 	}
-	if intent.Generation == "" || intent.MainBytes < 0 {
-		return 0, fmt.Errorf("invalid stopping checkpoint intent")
+	name := filepath.Join(work, "intent")
+	f, _, err := openRegularAtNoFollow(unix.AT_FDCWD, name, name)
+	if errors.Is(err, os.ErrNotExist) {
+		// Even if the intent was lost, refuse to remove a nonempty capture.
+		for _, name := range []string{"capture", "frozen"} {
+			files, err := os.ReadDir(filepath.Join(work, name))
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+			for _, file := range files {
+				info, err := file.Info()
+				if err != nil || !info.Mode().IsRegular() || info.Size() != 0 {
+					return nil, fmt.Errorf("stopping checkpoint at %q has capture artifacts but no intent", work)
+				}
+			}
+		}
+		return nil, os.RemoveAll(work)
 	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var intent stopIntent
+	dec := json.NewDecoder(f)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&intent); err != nil {
+		return nil, err
+	}
+	if dec.Decode(new(any)) != io.EOF || intent.Generation == "" || intent.MainBytes < 0 || intent.MainBytes%checkpointPageSize != 0 {
+		return nil, fmt.Errorf("invalid stopping checkpoint intent")
+	}
+	return &intent, nil
+}
+
+// bind restores the exact sources selected before stopping. It never
+// contacts the Sentry and is not needed once the output is committed.
+func (intent *stopIntent) bind(work, path string, provider sourceSpec, head *boot.CheckpointHead) error {
 	if intent.Sources != nil {
 		n := 0
 		if intent.Parent != "" {
 			n++
 			if len(intent.Sources) == 0 || intent.Sources[0].Role != "pages.img" || intent.Sources[0].Generation != intent.Parent || intent.Sources[0].Reader.Size < intent.MainBytes {
-				return 0, fmt.Errorf("invalid stopping memory receipt")
+				return fmt.Errorf("invalid stopping memory receipt")
 			}
 		}
 		if intent.OriginInode != 0 {
 			n++
 			if len(intent.Sources) != 2 || intent.Sources[1].Role != "filestore-0" || intent.Sources[1].Reader.Ino != intent.OriginInode {
-				return 0, fmt.Errorf("invalid stopping root receipt")
+				return fmt.Errorf("invalid stopping root receipt")
 			}
 		}
 		if len(intent.Sources) != n {
-			return 0, fmt.Errorf("invalid stopping receipt count")
+			return fmt.Errorf("invalid stopping receipt count")
 		}
 		if _, _, err := provider.bind(path, head, intent.Sources); err != nil {
-			return 0, err
+			return err
 		}
 	} else if provider.Version != 0 {
-		return 0, fmt.Errorf("unexpected copy sources on stopping replay")
-	}
-	opts.automatic = true
-	opts.MemoryGeneration = intent.Generation
-	opts.MemoryParent = intent.Parent
-	opts.FilestoreSnapshotDir = filepath.Join(work, "frozen")
-	opts.ExtentSnapshot = intent.OriginInode != 0
-	if _, err := os.Lstat(filepath.Join(opts.FilestoreSnapshotDir, "filestores.json")); errors.Is(err, os.ErrNotExist) {
-		opts.ExpectedSandboxID = s.ID
-		opts.ExpectedContainerID = cid
-		opts.ExpectedContainerCreatedAt = opts.ContainerCreatedAt
-		opts.ExpectedSandboxStartTime = s.StartTime
-		if _, err := ResumeCheckpointPublish(filepath.Join(work, "capture"), *opts); err != nil {
-			return 0, err
-		}
-	} else if err != nil {
-		return 0, err
+		return fmt.Errorf("unexpected copy sources on stopping replay")
 	}
 	head.Generation = intent.Parent
 	head.MainBytes = intent.MainBytes
 	if intent.Sources != nil {
-		head.Origin = opts.ExtentSnapshot
+		head.Origin = intent.OriginInode != 0
 		head.OriginData = intent.Data
-		return intent.OriginInode, nil
+		return nil
 	}
 	if intent.Parent != "" {
 		f, err := os.Open(filepath.Join(work, "parent"))
 		if err != nil {
-			return 0, err
+			return err
 		}
 		head.Files = append(head.Files, f)
 		st, err := f.Stat()
 		if err != nil {
-			return 0, err
+			return err
 		}
 		if st.Size() != head.MainBytes {
-			return 0, fmt.Errorf("stopping parent size changed")
+			return fmt.Errorf("stopping parent size changed")
 		}
 	}
-	if opts.ExtentSnapshot {
+	if intent.OriginInode != 0 {
 		f, err := os.Open(filepath.Join(work, "origin"))
 		if err != nil {
-			return 0, err
+			return err
 		}
 		head.Origin = true
 		head.OriginData = intent.Data
 		head.Files = append(head.Files, f)
 	}
-	return intent.OriginInode, nil
+	return nil
 }
 
 // A previous invocation may have died after rename or before a successful

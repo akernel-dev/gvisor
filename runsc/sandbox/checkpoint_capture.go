@@ -44,6 +44,7 @@ type CheckpointOpts struct {
 	CopySources string
 	// automatic delays epoch commit until the complete image is installed.
 	automatic                      bool
+	stopDir                        string // private intent to arm immediately before a stopping RPC
 	MemoryGeneration, MemoryParent string
 	SkipColdPages                  bool
 	Compression                    statefile.CompressionLevel
@@ -488,6 +489,11 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		opt.DeferMemoryDeltaCommit = opts.FilestoreSnapshotDir != "" && opts.Resume
 		opt.FilePayload.Files = append(opt.FilePayload.Files, side)
 	}
+	if opts.stopDir != "" {
+		if err := armStop(opts.stopDir); err != nil {
+			return fmt.Errorf("arming stopping checkpoint: %w", err)
+		}
+	}
 	var saveRes control.SaveResult
 	if err := checkpointCallFn(s, boot.ContMgrCheckpoint, &opt, &saveRes); err != nil {
 		if !opts.Resume {
@@ -566,7 +572,7 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		} else if fi.Size() == 0 {
 			if err := checkpoint.WriteFilestoreSidecar(opts.FilestoreSidecarFile, nil); err != nil {
 				if !opts.Resume {
-					return fmt.Errorf("failed to write empty filestores.json (source container stopped; core checkpoint files preserved, incomplete filestores.json.tmp removed): %w", err)
+					return fmt.Errorf("failed to write empty filestores.json (source container stopped; core checkpoint files preserved, filestore metadata incomplete): %w", err)
 				}
 				return fmt.Errorf("failed to write empty filestores.json: %w", err)
 			}
@@ -645,6 +651,11 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 	if opt.ResumePublish != nil {
 		if err := syncDirFD(pinnedImgDirFD, imagePath); err != nil {
 			return err
+		}
+		// A private capture is still only an input. Its receipts are owned
+		// by the outer transaction through publication of the complete image.
+		if opts.automatic {
+			return nil
 		}
 		if err := cleanupCompletionReceipts(pinnedSnapDirFD, opts.FilestoreSnapshotDir, snapReceiptID, pinnedImgDirFD, imagePath, imgReceiptID); err != nil {
 			return err

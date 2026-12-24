@@ -162,20 +162,36 @@ func TestResumePublishHardExitSubprocess(t *testing.T) {
 			if _, serr := os.Stat(filepath.Join(snapDir, "filestores.json")); serr != nil {
 				t.Fatalf("filestores.json missing after resume: %v", serr)
 			}
-			for _, gone := range []string{
-				filepath.Join(snapDir, "filestores.json.tmp"),
-				filepath.Join(snapDir, "capture.json.tmp"),
+			for _, gone := range []string{"filestores.json.tmp", "capture.json.tmp"} {
+				if _, serr := os.Lstat(filepath.Join(snapDir, gone)); !errors.Is(serr, fs.ErrNotExist) {
+					t.Fatalf("stray temp %s left after resume: %v", gone, serr)
+				}
+			}
+			for _, receipt := range []string{
 				filepath.Join(snapDir, checkpoint.SnapshotResumePublishReceiptName),
 				filepath.Join(imgDir, checkpoint.ImageResumePublishReceiptName),
 			} {
-				if _, serr := os.Lstat(gone); !errors.Is(serr, fs.ErrNotExist) {
-					t.Fatalf("stray temp/receipt %s left after resume: %v", gone, serr)
+				_, err := os.Lstat(receipt)
+				if tc.private && err != nil || !tc.private && !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("receipt %s after replay (private=%t): %v", receipt, tc.private, err)
 				}
 			}
 			if tc.extent {
 				assertCaptureJSONMatchesDisk(t, snapDir, imgDir, false)
 			}
 			if tc.private {
+				// The next publication may fail again. Revalidate the same
+				// completed private sidecar instead of trusting its existence.
+				opts := CheckpointOpts{automatic: true, FilestoreSnapshotDir: snapDir, ExtentSnapshot: tc.extent, ExpectedSandboxID: "sb-hard-exit", ExpectedContainerID: "c"}
+				if published, err := ResumeCheckpointPublish(imgDir, opts); err != nil || !published {
+					t.Fatalf("second private replay = %t, %v", published, err)
+				}
+				if err := os.WriteFile(filepath.Join(snapDir, "filestores.json"), []byte("{}"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := ResumeCheckpointPublish(imgDir, opts); err == nil {
+					t.Fatal("accepted modified private sidecar")
+				}
 				// Match private capture's strict exact-image-fileset contract.
 				entries, err := os.ReadDir(imgDir)
 				if err != nil {
@@ -185,12 +201,12 @@ func TestResumePublishHardExitSubprocess(t *testing.T) {
 				for _, e := range entries {
 					got[e.Name()] = true
 				}
-				for _, want := range []string{"checkpoint.img", "pages_meta.img", "pages.img"} {
+				for _, want := range []string{"checkpoint.img", "pages_meta.img", "pages.img", checkpoint.ImageResumePublishReceiptName} {
 					if !got[want] {
 						t.Fatalf("missing %q in private imgDir %v", want, got)
 					}
 				}
-				if len(got) != 3 {
+				if len(got) != 4 {
 					t.Fatalf("unexpected entries in private imgDir: %v", got)
 				}
 			}

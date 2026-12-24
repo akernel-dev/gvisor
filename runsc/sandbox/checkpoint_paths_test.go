@@ -1111,7 +1111,7 @@ func TestCheckpointPrivateExtentStrictImageDir(t *testing.T) {
 		for _, e := range entries {
 			gotNames[e.Name()] = true
 		}
-		wantNames := map[string]bool{"checkpoint.img": true, "pages_meta.img": true, "pages.img": true}
+		wantNames := map[string]bool{"checkpoint.img": true, "pages_meta.img": true, "pages.img": true, checkpoint.ImageResumePublishReceiptName: true}
 		if len(gotNames) != len(wantNames) {
 			t.Fatalf("final private imagePath entries = %v, want %v", gotNames, wantNames)
 		}

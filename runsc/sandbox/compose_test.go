@@ -329,3 +329,45 @@ func TestStoppedReplayVerifiesImageBeforeCleanup(t *testing.T) {
 		t.Fatalf("stale work after recovery: %v", err)
 	}
 }
+
+func TestStopDispatchBoundary(t *testing.T) {
+	for _, stage := range []string{"preparing", "prepared", "armed", "missing-intent"} {
+		t.Run(stage, func(t *testing.T) {
+			work := t.TempDir()
+			raw := filepath.Join(work, "capture")
+			if err := os.Mkdir(raw, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if stage != "preparing" {
+				if err := prepareStop(work, &boot.CheckpointHead{}, "G0", nil); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(raw, "checkpoint.img"), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch stage {
+			case "armed":
+				if err := armStop(work); err != nil {
+					t.Fatal(err)
+				}
+			case "missing-intent":
+				if err := os.WriteFile(filepath.Join(raw, "checkpoint.img"), []byte("core"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			intent, err := pendingStop(work)
+			if (err != nil) != (stage == "missing-intent") || (intent != nil) != (stage == "armed") {
+				t.Fatalf("pendingStop = %+v, %v", intent, err)
+			}
+			_, err = os.Stat(work)
+			if stage == "armed" || stage == "missing-intent" {
+				if err != nil {
+					t.Fatalf("lost private capture: %v", err)
+				}
+			} else if !os.IsNotExist(err) {
+				t.Fatalf("stale preparation: %v", err)
+			}
+		})
+	}
+}

@@ -34,8 +34,9 @@ def run_test(tmp, runsc, policy):
             "--restore-page-prefetch=none",
             f"--restore-parent-pages={policy}"]
 
-    def call(*args, check=True):
-        return subprocess.run([str(runsc), f"--root={runtime}", *base, *args], cwd=tmp, check=check, timeout=60)
+    def call(*args, check=True, stderr=None):
+        return subprocess.run([str(runsc), f"--root={runtime}", *base, *args],
+                              cwd=tmp, check=check, timeout=60, stderr=stderr)
 
     def wait(g, role):
         deadline = time.monotonic() + 20
@@ -56,6 +57,15 @@ def run_test(tmp, runsc, policy):
                 wait(g, 1)
             capture = tmp / f"G{g}"
             args = ["checkpoint", "--compression=none", "--leave-running"]
+            if g == 0:
+                # Fail inside the Sentry, before a stopping capture is complete.
+                # Retry on the same live process and verify its memory below.
+                failed = call("checkpoint", f"--image-path={capture}", cid,
+                              check=False, stderr=subprocess.PIPE)
+                assert failed.returncode and b"no space left on device" in failed.stderr, failed.stderr
+                assert not list(capture.iterdir()) and not list(runtime.glob(".runsc-stop-*"))
+                subprocess.run(["mount", "-o", "remount,size=96M", runtime], check=True)
+                print("Retrying after private capture ENOSPC", flush=True)
             if g == 2:
                 # Preserve a reserved name, then force ENOSPC during publication.
                 capture.mkdir()
@@ -102,4 +112,10 @@ if __name__ == "__main__":
     for policy in ("off", "immutable"):
         print(f"parent pages: {policy}", flush=True)
         with tempfile.TemporaryDirectory(prefix="runsc-inc-") as temp:
-            run_test(Path(temp), Path(sys.argv[1]).resolve(), policy)
+            private = Path(temp) / "runtime-source"
+            private.mkdir()
+            subprocess.run(["mount", "-t", "tmpfs", "-o", "size=128k", "tmpfs", private], check=True)
+            try:
+                run_test(Path(temp), Path(sys.argv[1]).resolve(), policy)
+            finally:
+                subprocess.run(["umount", "-R", private], check=True)

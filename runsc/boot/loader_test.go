@@ -1322,7 +1322,7 @@ func TestCheckpointPostCoreSaveErrorStructuredResult(t *testing.T) {
 	// Stopping capture with non-nil SaveResult converts PostCoreSaveError into
 	// a structured result with nil RPC error so uRPC delivers the payload.
 	var res control.SaveResult
-	if err := handleCheckpointSaveError(false, postErr, &res); err != nil {
+	if err := handleCheckpointSaveError(&control.SaveOpts{}, postErr, &res); err != nil {
 		t.Fatalf("handleCheckpointSaveError(stopping, postCore) = %v, want nil", err)
 	}
 	if !strings.Contains(res.PostSaveError, "ENOSPC") {
@@ -1334,7 +1334,7 @@ func TestCheckpointPostCoreSaveErrorStructuredResult(t *testing.T) {
 	sidecarErr := &checkpoint.PostCoreSaveError{
 		Err: fmt.Errorf("failed to write filestores.json sidecar: ENOSPC"),
 	}
-	if err := handleCheckpointSaveError(false, sidecarErr, &resNoSidecar); err != nil {
+	if err := handleCheckpointSaveError(&control.SaveOpts{}, sidecarErr, &resNoSidecar); err != nil {
 		t.Fatalf("handleCheckpointSaveError(stopping, sidecarErr) = %v, want nil", err)
 	}
 	if !strings.Contains(resNoSidecar.PostSaveError, "sidecar") {
@@ -1343,16 +1343,20 @@ func TestCheckpointPostCoreSaveErrorStructuredResult(t *testing.T) {
 
 	// Leave-running capture still returns the RPC error so host cleans up and retries.
 	var resLeave control.SaveResult
-	if err := handleCheckpointSaveError(true, postErr, &resLeave); err == nil {
+	if err := handleCheckpointSaveError(&control.SaveOpts{Resume: true}, postErr, &resLeave); err == nil {
 		t.Fatal("handleCheckpointSaveError(leave-running, postCore) = nil, want error")
 	}
 	if resLeave.PostSaveError != "" {
 		t.Fatalf("leave-running SaveResult mutated: %+v", resLeave)
 	}
+	var tracked control.SaveResult
+	if err := handleCheckpointSaveError(&control.SaveOpts{MemoryGeneration: "g1"}, postErr, &tracked); err != postErr || tracked.PostSaveError != "" {
+		t.Fatalf("failed tracked stopping capture must be retryable on the running kernel, got %v, %+v", err, tracked)
+	}
 
 	// True core save failure returns non-nil RPC error (RemoteError) with empty result.
 	var resCoreFail control.SaveResult
-	if err := handleCheckpointSaveError(false, fmt.Errorf("core state save failed"), &resCoreFail); err == nil {
+	if err := handleCheckpointSaveError(&control.SaveOpts{}, fmt.Errorf("core state save failed"), &resCoreFail); err == nil {
 		t.Fatal("handleCheckpointSaveError(stopping, coreFail) = nil, want error")
 	}
 	if resCoreFail.PostSaveError != "" {

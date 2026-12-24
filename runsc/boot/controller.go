@@ -540,11 +540,13 @@ func (cm *containerManager) ExecuteAsync(args *control.ExecArgs, pid *int32) err
 }
 
 // handleCheckpointSaveError converts a post-core auxiliary metadata failure on
-// a stopping capture into a structured SaveResult reply (nil uRPC error) so
+// a full stopping capture into a structured SaveResult reply (nil uRPC error) so
 // the host preserves the already-completed core checkpoint files instead of
 // treating it as an incomplete RemoteError.
-func handleCheckpointSaveError(resume bool, err error, res *control.SaveResult) error {
-	if err != nil && !resume && res != nil {
+func handleCheckpointSaveError(o *control.SaveOpts, err error, res *control.SaveResult) error {
+	// Tracked captures resume on error, including a failed receipt or
+	// sidecar write. A definite failure must let the host discard the intent.
+	if err != nil && !o.Resume && o.MemoryGeneration == "" && res != nil {
 		var postCore *checkpoint.PostCoreSaveError
 		if errors.As(err, &postCore) {
 			res.PostSaveError = postCore.Error()
@@ -558,7 +560,7 @@ func handleCheckpointSaveError(resume bool, err error, res *control.SaveResult) 
 func (cm *containerManager) Checkpoint(o *control.SaveOpts, res *control.SaveResult) error {
 	log.Debugf("containerManager.Checkpoint")
 	o.RunscVersion = version.Version()
-	return handleCheckpointSaveError(o.Resume, cm.l.save(o), res)
+	return handleCheckpointSaveError(o, cm.l.save(o), res)
 }
 
 // MemoryDeltaArgs identifies an uncommitted capture to discard.

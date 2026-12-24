@@ -223,6 +223,12 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 	}
 	addSaveMetadata(opts.Metadata)
 
+	// A tracked stopping checkpoint still needs the live sandbox if any
+	// capture writer fails. Serialize without removing NICs or disconnecting
+	// sockets, as for an online save. Stop only after SaveTo has completed
+	// all writers, including the receipts and final sidecar.
+	tracked := opts.MemoryGeneration != ""
+
 	// Open the statefile.
 	wc, err := statefile.NewWriter(opts.Destination, opts.Key, opts.Metadata) // transfers ownership of opts.Destination to wc if err == nil
 	if err != nil {
@@ -238,7 +244,7 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 			FilestoreSnapshots:             opts.FilestoreSnapshots,
 			FilestoreSidecar:               opts.FilestoreSidecar,
 			ResumePublish:                  opts.ResumePublish,
-			Resume:                         opts.Resume,
+			Resume:                         opts.Resume || tracked,
 		}, opts.FSSaveOpts) // transfers ownership of wc, opts.PagesMetadata, opts.PagesFile, opts.FSSaveOpts
 		opts.MemoryDelta = nil
 		opts.PagesMetadata = nil
@@ -251,11 +257,14 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 	if err == nil {
 		log.Infof("Save succeeded: exiting...")
 		k.SetSaveSuccess(opts.Autosave)
+	} else if tracked {
+		// A failed attempt is not the terminal save status of this kernel.
+		log.Warningf("Incremental capture failed, resuming sandbox: %v", err)
 	} else {
 		log.Warningf("Save failed: exiting... %v", err)
 		k.SetSaveError(err)
 	}
-	if opts.Resume {
+	if opts.Resume || (tracked && err != nil) {
 		k.BeforeResume(ctx)
 	} else {
 		// Kill the sandbox.

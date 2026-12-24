@@ -183,7 +183,7 @@ type ResumePublishOpts struct {
 }
 
 // SaveResult carries structured outcome metadata from containerManager.Checkpoint.
-// When a stopping capture's core checkpoint files all completed and closed
+// When a full stopping capture's core checkpoint files completed and closed
 // cleanly but writing auxiliary publication metadata (filestores.json.tmp or
 // completion receipts) failed, Checkpoint returns a nil RPC error with
 // PostSaveError set so the host preserves the core capture
@@ -621,6 +621,11 @@ func (s *State) SaveWithOpts(saveOpts *state.SaveOpts, execOpts *SaveRestoreExec
 		staged = saveOpts.MemoryGeneration
 	}
 	if err := saveOpts.Save(s.Kernel.SupervisorContext(), s.Kernel, s.Watchdog); err != nil {
+		if saveOpts.MemoryGeneration != "" {
+			// Even a stopping capture resumes on a writer failure. Unwind
+			// the guest save hook before permitting another attempt.
+			return errors.Join(err, PostResume(s.Kernel, nil))
+		}
 		return err
 	}
 	if saveOpts.Resume {

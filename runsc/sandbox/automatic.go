@@ -117,15 +117,7 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 	}
 	if _, err := os.Lstat(final); err == nil {
 		if pending {
-			// Recover an ambiguous final rename or directory sync.
-			var im imageManifest
-			b, err := os.ReadFile(filepath.Join(final, "manifest.json"))
-			if err == nil && json.Unmarshal(b, &im) == nil && im.Generation == opts.MemoryGeneration {
-				if err := syncImageDir(path); err != nil {
-					return err
-				}
-				return os.RemoveAll(work)
-			}
+			return finishStoppedImage(path, work, opts.MemoryGeneration, provider.VerifyDirFD)
 		}
 		return fmt.Errorf("checkpoint destination already exists: %s", final)
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -135,9 +127,9 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 	if err != nil {
 		return err
 	}
-	published := false
+	durable := false
 	defer func() {
-		if !published {
+		if out != "" {
 			os.RemoveAll(out)
 		}
 	}()
@@ -152,11 +144,9 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 		if err != nil {
 			return err
 		}
-		defer func() {
-			for _, f := range aliases {
-				f.Close()
-			}
-		}()
+		for _, f := range aliases {
+			defer f.Close()
+		}
 		if head.Generation != "" && head.Root != (len(targets) > 0) {
 			return fmt.Errorf("checkpoint mounts changed")
 		}
@@ -180,50 +170,15 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 	raw := filepath.Join(work, "capture")
 	frozen := filepath.Join(work, "frozen")
 	if !pending {
-		for _, d := range []string{raw, frozen} {
-			if err := os.Mkdir(d, 0700); err != nil {
-				return err
-			}
-		}
-		opts.automatic = true
-		opts.MemoryGeneration = rand.Text()
-		opts.MemoryParent = head.Generation
-		opts.SkipColdPages = true
-		opts.SkipFilestorePages = true
-		opts.FilestoreSnapshotDir = frozen
-		opts.ExtentSnapshot = head.Origin
-		opts.PinnedImageDir, opts.PinnedSnapshotDir, err = OpenPinnedCheckpointDirs(raw, frozen, opts.ExtentSnapshot, true)
+		keep, err = s.captureAutomatic(conf, cid, work, &opts, targets, receipts, &head)
 		if err != nil {
-			return err
-		}
-		defer opts.PinnedImageDir.Close()
-		defer opts.PinnedSnapshotDir.Close()
-		if !opts.Resume {
-			if err := prepareStop(work, &head, opts.MemoryGeneration, receipts); err != nil {
-				return err
-			}
-		}
-		if err := opts.PrepareFilestoreSnapshot(targets); err != nil {
-			return err
-		}
-		cfg := *conf
-		cfg.MemoryDirtyTracking = "write-protect"
-		keep = !opts.Resume
-		if err := s.Checkpoint(&cfg, cid, raw, opts); err != nil {
-			if keep {
-				// Only a definitively unstarted/aborted transaction can
-				// be forgotten. Preserve ambiguous outcomes for recovery.
-				if _, e := os.Stat(filepath.Join(raw, "checkpoint.img")); errors.Is(e, os.ErrNotExist) {
-					keep = false
-				}
-			}
 			return err
 		}
 	}
 	// Failure up to publication retains the complete previous dirty set.
 	if opts.Resume {
 		defer func() {
-			if !published {
+			if !durable {
 				if err := s.call(boot.ContMgrDiscardMemoryDelta, &boot.MemoryDeltaArgs{MemoryGeneration: opts.MemoryGeneration}, nil); err != nil {
 					log.Warningf("discard checkpoint candidate: %v", err)
 				}
@@ -246,11 +201,75 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 			return err
 		}
 		defer func() {
-			if !published {
+			if !durable {
 				os.RemoveAll(pin)
 			}
 		}()
 	}
+	if err := publishImage(out, final, &im, &next); err != nil {
+		return err
+	}
+	out = ""
+	durable, keep = true, false
+	if opts.Resume {
+		if err := s.commitHead(&next, head.Generation, opts.CopySources != ""); err != nil {
+			return err
+		}
+	}
+	log.Infof("published checkpoint %s: %+v", im.Generation, im.Stats)
+	return nil
+}
+
+// captureAutomatic owns setup through the single shared capture RPC. The bool
+// tells the caller whether the Sentry may have stopped. An uncertain result
+// with capture material must survive even when the RPC itself failed.
+func (s *Sandbox) captureAutomatic(conf *config.Config, cid, work string, opts *CheckpointOpts, targets []checkpoint.ResourceID, receipts []sourceBinding, head *boot.CheckpointHead) (bool, error) {
+	raw, frozen := filepath.Join(work, "capture"), filepath.Join(work, "frozen")
+	var err error
+	for _, d := range []string{raw, frozen} {
+		if err := os.Mkdir(d, 0700); err != nil {
+			return false, err
+		}
+	}
+	opts.automatic = true
+	opts.MemoryGeneration = rand.Text()
+	opts.MemoryParent = head.Generation
+	opts.SkipColdPages = true
+	opts.SkipFilestorePages = true
+	opts.FilestoreSnapshotDir = frozen
+	opts.ExtentSnapshot = head.Origin
+	opts.PinnedImageDir, opts.PinnedSnapshotDir, err = OpenPinnedCheckpointDirs(raw, frozen, opts.ExtentSnapshot, true)
+	if err != nil {
+		return false, err
+	}
+	defer opts.PinnedImageDir.Close()
+	defer opts.PinnedSnapshotDir.Close()
+	if !opts.Resume {
+		if err := prepareStop(work, head, opts.MemoryGeneration, receipts); err != nil {
+			return false, err
+		}
+	}
+	if err := opts.PrepareFilestoreSnapshot(targets); err != nil {
+		return false, err
+	}
+	cfg := *conf
+	cfg.MemoryDirtyTracking = "write-protect"
+
+	err = s.Checkpoint(&cfg, cid, raw, *opts)
+	if opts.Resume {
+		return false, err
+	}
+	if err != nil {
+		if _, statErr := os.Stat(filepath.Join(raw, "checkpoint.img")); errors.Is(statErr, os.ErrNotExist) {
+			return false, err
+		}
+	}
+	return true, err
+}
+
+// publishImage is shared by fresh captures and stopping retries. Visibility
+// precedes durability. Never promote an epoch on a failed parent-directory sync.
+func publishImage(out, final string, im *imageManifest, next *boot.CheckpointHead) error {
 	sum := sha256.New()
 	if err := writeImageFile(out, "manifest.json", func(f *os.File) error { return json.NewEncoder(io.MultiWriter(f, sum)).Encode(im) }); err != nil {
 		return err
@@ -259,22 +278,12 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 	if err := syncImageDir(out); err != nil {
 		return err
 	}
-	// Publish the entire directory in one rename. An existing committed
-	// generation is a non-empty directory and must never be replaced.
 	if err := os.Rename(out, final); err != nil {
 		return err
 	}
-	published = true
-	if err := syncImageDir(path); err != nil {
+	if err := syncImageDir(filepath.Dir(final)); err != nil {
 		return fmt.Errorf("checkpoint visible, directory sync incomplete: %w", err)
 	}
-	keep = false
-	if opts.Resume {
-		if err := s.commitHead(&next, head.Generation, opts.CopySources != ""); err != nil {
-			return err
-		}
-	}
-	log.Infof("published checkpoint %s: %+v", im.Generation, im.Stats)
 	return nil
 }
 

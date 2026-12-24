@@ -161,3 +161,24 @@ func (s *Sandbox) resumeStop(work, cid, path string, provider sourceSpec, opts *
 	}
 	return intent.OriginInode, nil
 }
+
+// A previous invocation may have died after rename or before a successful
+// directory sync. A matching generation string alone is insufficient.
+func finishStoppedImage(path, work, generation string, verifyDirFD int) error {
+	view := path
+	if verifyDirFD != 0 {
+		view = fmt.Sprintf("/proc/self/fd/%d", verifyDirFD)
+	}
+	var opt boot.RestoreOpts
+	defer opt.Close()
+	if err := restoreImage(view, "", &opt); err != nil {
+		return err
+	}
+	if err := opt.VerifyPublishedImage(generation); err != nil {
+		return fmt.Errorf("invalid existing stopped image: %w", err)
+	}
+	if err := syncImageDir(path); err != nil {
+		return err
+	}
+	return os.RemoveAll(work)
+}

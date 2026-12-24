@@ -192,8 +192,20 @@ type CopyStats struct {
 	Buffered      int64 `json:"buffered"`
 }
 
-// unpackImage is shared by CLI and direct RPC callers. The first file is the
-// commit marker. Only the Sentry interprets it or selects the new baseline.
+// VerifyPublishedImage applies the restore checks before a stopped publisher
+// forgets its only retry inputs. It borrows the descriptors without consuming
+// the caller's manifest or changing the live head.
+func (o RestoreOpts) VerifyPublishedImage(generation string) error {
+	if err := o.unpackImage(); err != nil {
+		return err
+	}
+	if generation == "" || o.MemoryGeneration != generation {
+		return fmt.Errorf("unexpected published generation")
+	}
+	return nil
+}
+
+// unpackImage validates a complete image. The first file is the commit marker.
 func (o *RestoreOpts) unpackImage() error {
 	if o.HaveDeviceFile || o.SplitFSRestore || o.UseCheckpointGofer || o.MemoryGeneration != "" || (len(o.Files) != 4 && len(o.Files) != 5) {
 		return fmt.Errorf("invalid automatic restore descriptors")

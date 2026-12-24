@@ -293,3 +293,39 @@ func TestComposeMixedOwnership(t *testing.T) {
 		}
 	}
 }
+
+func TestStoppedReplayVerifiesImageBeforeCleanup(t *testing.T) {
+	work, dest := t.TempDir(), t.TempDir()
+	staged := filepath.Join(dest, ".pending")
+	if err := os.Mkdir(staged, 0700); err != nil {
+		t.Fatal(err)
+	}
+	im := imageManifest{Version: 1, Generation: "new", MainBytes: 4096, PagesBytes: 4096, StateBytes: 1, MetaBytes: 1}
+	final := filepath.Join(dest, automaticDir)
+	for _, name := range []string{"checkpoint.img", "pages_meta.img", "pages.img"} {
+		if err := os.WriteFile(filepath.Join(staged, name), []byte{42}, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := publishImage(staged, final, &im, &boot.CheckpointHead{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := finishStoppedImage(dest, work, "new", 0); err == nil {
+		t.Fatal("accepted truncated RAM image")
+	}
+	if err := os.Truncate(filepath.Join(final, "pages.img"), 4096); err != nil {
+		t.Fatal(err)
+	}
+	if err := finishStoppedImage(dest, work, "previous", 0); err == nil {
+		t.Fatal("accepted stale generation")
+	}
+	if _, err := os.Stat(work); err != nil {
+		t.Fatalf("lost retry material: %v", err)
+	}
+	if err := finishStoppedImage(dest, work, "new", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(work); !os.IsNotExist(err) {
+		t.Fatalf("stale work after recovery: %v", err)
+	}
+}

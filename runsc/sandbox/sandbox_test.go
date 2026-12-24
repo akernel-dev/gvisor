@@ -990,7 +990,7 @@ func TestCheckpointStoppingPrePublishFailurePreservesFilesAndResumesPublish(t *t
 					if err == nil {
 						t.Fatal("expected pre-publish failure")
 					}
-					if !strings.Contains(err.Error(), "--resume-publish") {
+					if !strings.Contains(err.Error(), "retry the stopping checkpoint") && !strings.Contains(err.Error(), "--resume-publish") {
 						t.Fatalf("error missing --resume-publish hint: %v", err)
 					}
 					if sb.Checkpointed {

@@ -125,14 +125,8 @@ func (c *imageCopier) pages(out string, packed, side *os.File, head *boot.Checkp
 	if err != nil {
 		return err
 	}
-	if err := validateMemoryDeltaFromFile(side, side.Name(), st.Size()); err != nil {
-		return err
-	}
 	var d pageDelta
-	if _, err := side.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	if err := json.NewDecoder(side).Decode(&d); err != nil {
+	if err := d.readFrom(side, side.Name(), st.Size()); err != nil {
 		return err
 	}
 	if d.Generation != im.Generation || (d.Parent != "" && d.Parent != head.Generation) {

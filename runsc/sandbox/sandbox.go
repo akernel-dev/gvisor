@@ -2371,6 +2371,9 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 				filestoreFilesCleanup.Release()
 				sidecarTmpCleanup.Release()
 				receiptCleanup.Release()
+				if opts.automatic {
+					return fmt.Errorf("checkpointing container %q (outcome unknown, retry the stopping checkpoint after exit): %w", cid, err)
+				}
 				if opt.ResumePublish != nil {
 					return fmt.Errorf("checkpointing container %q (stopping checkpoint RPC outcome unknown; captured files preserved on disk; run 'runsc checkpoint --resume-publish' only after container stops if completion receipts were written): %w", cid, err)
 				}
@@ -2453,9 +2456,10 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		receiptCleanup.Release()
 	}
 
-	// The RPC has finished. With --leave-running the guest can write again.
-	// Bind the actual memory image bytes before exposing the frozen manifest.
-	if opts.ExtentSnapshot {
+	// A stopping capture needs the binding for receipt-based recovery.
+	// A private online capture never leaves this process. Its only consumer
+	// validates the delta and frozen ownership directly in assembleImage.
+	if opts.ExtentSnapshot && !(opts.automatic && opts.Resume) {
 		capPublished, capID, err := writeExtentImageManifestAtFn(pinnedSnapDirFD, pinnedImgDirFD, opts.FilestoreSnapshotDir, imagePath, opt.FilestoreSnapshot[0].SnapshotID, opt.HavePagesFile, opt.MemoryGeneration != "")
 		if capPublished && opts.Resume {
 			capturePath := filepath.Join(opts.FilestoreSnapshotDir, "capture.json")
@@ -2471,7 +2475,7 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		}
 		if err != nil {
 			if !opts.Resume {
-				return fmt.Errorf("binding process image to filestore snapshot (source container stopped; captured files and filestores.json.tmp preserved; retry with 'runsc checkpoint --resume-publish --filestore-extent-snapshot'): %w", err)
+				return fmt.Errorf("binding process image to filestore snapshot (source container stopped; captured files and filestores.json.tmp preserved; retry the stopping checkpoint): %w", err)
 			}
 			return fmt.Errorf("binding process image to filestore snapshot: %w", err)
 		}
@@ -2482,8 +2486,8 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		if !opts.Resume {
 			if opt.ResumePublish != nil {
 				hint := "runsc checkpoint --resume-publish"
-				if opts.ExtentSnapshot {
-					hint += " --filestore-extent-snapshot"
+				if opts.automatic {
+					hint = "the original stopping checkpoint command"
 				}
 				return fmt.Errorf("failed to rename filestores.json into place (source container stopped; captured files and filestores.json.tmp preserved; retry with '%s'): %w", hint, pubErr)
 			}
@@ -3607,9 +3611,9 @@ func validateCompletionReceipt(r *checkpoint.ResumePublishReceipt, opts Checkpoi
 	}
 	if r.ExtentMode != opts.ExtentSnapshot {
 		if r.ExtentMode {
-			return fmt.Errorf("capture %q is an extent snapshot; pass --filestore-extent-snapshot to bind capture.json before publishing", r.CaptureID)
+			return fmt.Errorf("capture %q is an extent snapshot; extent recovery required", r.CaptureID)
 		}
-		return fmt.Errorf("capture %q is not an extent snapshot; omit --filestore-extent-snapshot", r.CaptureID)
+		return fmt.Errorf("capture %q is not an extent snapshot; unexpected extent recovery", r.CaptureID)
 	}
 	if r.ExtentMode && r.SnapshotID == "" {
 		return fmt.Errorf("extent completion receipt %q is missing snapshot_id", r.CaptureID)
@@ -3887,7 +3891,7 @@ func validateFilestoreSidecarFromFile(snapDirFD int, snapshotDir string, tmpFile
 			return nil, fmt.Errorf("filestore sidecar snapshot_id %q does not match completion receipt %q", sc.Filestores[0].Delta.Frozen.SnapshotID, receipt.SnapshotID)
 		}
 	} else if hasFrozenExtent {
-		return nil, fmt.Errorf("filestore sidecar %q describes an extent snapshot; pass --filestore-extent-snapshot to bind capture.json before publishing", tmpPath)
+		return nil, fmt.Errorf("filestore sidecar %q describes an extent snapshot; extent recovery required", tmpPath)
 	}
 	return &sc, nil
 }
@@ -3983,7 +3987,7 @@ func openAndValidateCheckpointImageFiles(imgDirFD int, imagePath string, snapDir
 			closeAll()
 			return nil, nil, fmt.Errorf("memory-delta.json in %q requires split pages files", imagePath)
 		}
-		if err := validateMemoryDeltaFromFile(deltaFile, filepath.Join(imagePath, "memory-delta.json"), pagesSize); err != nil {
+		if err := new(pageDelta).readFrom(deltaFile, filepath.Join(imagePath, "memory-delta.json"), pagesSize); err != nil {
 			closeAll()
 			return nil, nil, err
 		}
@@ -3991,7 +3995,10 @@ func openAndValidateCheckpointImageFiles(imgDirFD int, imagePath string, snapDir
 	return pinned, closeAll, nil
 }
 
-func validateMemoryDeltaFromFile(f *os.File, deltaPath string, pagesSize int64) error {
+// readFrom decodes the exact bytes checked by the strict schema. The
+// schema requires all offsets, length and main_logical_bytes and forbids
+// null scalars, so zero-valued offsets are unambiguous.
+func (delta *pageDelta) readFrom(f *os.File, deltaPath string, pagesSize int64) error {
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return fmt.Errorf("seeking memory delta file %q: %w", deltaPath, err)
 	}
@@ -4002,18 +4009,7 @@ func validateMemoryDeltaFromFile(f *os.File, deltaPath string, pagesSize int64) 
 	if len(data) == 0 {
 		return fmt.Errorf("memory delta file %q is empty", deltaPath)
 	}
-	type deltaRun struct {
-		OutLogicalOff  *int64 `json:"out_logical_off"`
-		ParentPagesOff *int64 `json:"parent_pages_off"`
-		Length         *int64 `json:"length"`
-	}
-	var delta struct {
-		Generation   string     `json:"generation"`
-		Parent       string     `json:"parent,omitempty"`
-		LogicalBytes *int64     `json:"main_logical_bytes"`
-		Inherited    []deltaRun `json:"inherited,omitempty"`
-	}
-	if err := decodeStrictJSONWithSchema(data, memoryDeltaSchema, &delta); err != nil {
+	if err := decodeStrictJSONWithSchema(data, memoryDeltaSchema, delta); err != nil {
 		return fmt.Errorf("parsing memory delta file %q: %w", deltaPath, err)
 	}
 	if delta.Generation == "" {
@@ -4022,10 +4018,7 @@ func validateMemoryDeltaFromFile(f *os.File, deltaPath string, pagesSize int64) 
 	if delta.Parent != "" && delta.Parent == delta.Generation {
 		return fmt.Errorf("memory delta file %q parent matches generation %q", deltaPath, delta.Generation)
 	}
-	if delta.LogicalBytes == nil {
-		return fmt.Errorf("memory delta file %q is missing main_logical_bytes", deltaPath)
-	}
-	mainBytes := *delta.LogicalBytes
+	mainBytes := delta.Main
 	if mainBytes < 0 || mainBytes%checkpointPageSize != 0 {
 		return fmt.Errorf("memory delta file %q has invalid main_logical_bytes %d", deltaPath, mainBytes)
 	}
@@ -4033,14 +4026,11 @@ func validateMemoryDeltaFromFile(f *os.File, deltaPath string, pagesSize int64) 
 		return fmt.Errorf("pages.img size %d is not page-aligned for tracked memory delta %q", pagesSize, deltaPath)
 	}
 	var captured, logical int64
-	for _, r := range delta.Inherited {
+	for _, r := range delta.Runs {
 		if delta.Parent == "" {
 			return fmt.Errorf("memory delta file %q has inherited runs without a parent generation", deltaPath)
 		}
-		if r.OutLogicalOff == nil || r.ParentPagesOff == nil || r.Length == nil {
-			return fmt.Errorf("memory delta file %q has incomplete inherited range", deltaPath)
-		}
-		out, old, length := *r.OutLogicalOff, *r.ParentPagesOff, *r.Length
+		out, old, length := r.Out, r.Old, r.Size
 		if out < logical || old < 0 || length <= 0 ||
 			out%checkpointPageSize != 0 || old%checkpointPageSize != 0 || length%checkpointPageSize != 0 ||
 			out > mainBytes || length > mainBytes-out {
@@ -4175,7 +4165,7 @@ func (s *Sandbox) validateExtentPublisher(opts CheckpointOpts) error {
 	case "", "external":
 	case "standalone":
 		if !opts.ExtentSnapshot || !s.FlatFilestoreOrigin {
-			return fmt.Errorf("standalone extent publication requires --filestore-extent-snapshot and a lazy flat filestore origin")
+			return fmt.Errorf("standalone extent publication requires an extent capture and a lazy flat filestore origin")
 		}
 		if opts.MemoryGeneration != "" || opts.MemoryParent != "" {
 			return fmt.Errorf("standalone extent publication requires a complete process image without memory tracking metadata")

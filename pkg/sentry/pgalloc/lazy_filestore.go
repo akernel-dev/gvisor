@@ -15,7 +15,6 @@
 package pgalloc
 
 import (
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -31,15 +30,6 @@ import (
 	"gvisor.dev/gvisor/pkg/sync"
 )
 
-var zeroPageHash = sha256.Sum256(make([]byte, hostarch.PageSize))
-
-type lazyFilestorePage struct {
-	// inherited is set after filling the page from the base. Pages that
-	// were allocated or decommitted locally do not inherit any old bytes.
-	inherited bool
-	hash      [sha256.Size]byte
-}
-
 type lazyFilestore struct {
 	baseline *os.File
 	mapping  []byte
@@ -49,7 +39,7 @@ type lazyFilestore struct {
 	// mu serializes filling and clearing. It is never held when acquiring
 	// MemoryFile.mu or waiting on Sentry mappings.
 	mu            sync.Mutex
-	pages         map[uint64]lazyFilestorePage // key is a page-aligned byte offset
+	pages         map[uint64]struct{} // key is a page-aligned byte offset
 	baseReadBytes uint64
 	baseHash      string
 }
@@ -82,7 +72,7 @@ func newLazyFilestore(file *os.File) (*lazyFilestore, error) {
 		baseline: file,
 		mapping:  mapping,
 		size:     info.Size(),
-		pages:    make(map[uint64]lazyFilestorePage),
+		pages:    make(map[uint64]struct{}),
 	}, nil
 }
 
@@ -135,13 +125,12 @@ func (f *MemoryFile) ensureLazyRangeLocked(fr memmap.FileRange) error {
 			return unix.EIO
 		}
 		l.baseReadBytes += uint64(len(buf))
-		hash := sha256.Sum256(buf[:])
 		// Even an inherited zero page may cover a failed partial host write.
 		// Publish the local location only after replacing every byte.
 		if _, err := f.file.WriteAt(buf[:], int64(offset)); err != nil {
 			return backingErrno(err)
 		}
-		l.pages[offset] = lazyFilestorePage{inherited: true, hash: hash}
+		l.pages[offset] = struct{}{}
 	}
 	return nil
 }
@@ -213,7 +202,7 @@ func (f *MemoryFile) OverwriteInheritedPage(offset uint64, src safemem.BlockSeq)
 	if n != hostarch.PageSize {
 		return io.ErrShortWrite
 	}
-	l.pages[offset] = lazyFilestorePage{}
+	l.pages[offset] = struct{}{}
 	return nil
 }
 
@@ -221,7 +210,7 @@ func (f *MemoryFile) OverwriteInheritedPage(offset uint64, src safemem.BlockSeq)
 // zero. Future accesses use only the local backing, even after offset reuse.
 func (l *lazyFilestore) markCleared(fr memmap.FileRange) {
 	for offset := fr.Start; offset < fr.End; offset += hostarch.PageSize {
-		l.pages[offset] = lazyFilestorePage{}
+		l.pages[offset] = struct{}{}
 	}
 }
 
@@ -235,6 +224,14 @@ func (l *lazyFilestore) freezeLayer(clone *os.File, size int64, id string) (*che
 		return nil, "", err
 	}
 	layer := &checkpoint.FrozenLayer{SnapshotID: id, BaseInode: st.Ino, BaseSize: l.size, BaseFingerprint: l.baseHash}
+	layer.LocalRanges = l.localRanges(size)
+	fp, err := checkpoint.FingerprintReaderAt(lazyFilestoreView{layer: l, local: clone}, size)
+	return &checkpoint.FilestoreDelta{Frozen: layer}, fp, err
+}
+
+// localRanges requires l.mu. The caller must include locally owned holes.
+func (l *lazyFilestore) localRanges(size int64) []checkpoint.FilestoreExtent {
+	var ranges []checkpoint.FilestoreExtent
 	offsets := make([]uint64, 0, len(l.pages))
 	for off := range l.pages {
 		if off < uint64(size) {
@@ -244,69 +241,35 @@ func (l *lazyFilestore) freezeLayer(clone *os.File, size int64, id string) (*che
 	sort.Slice(offsets, func(i, j int) bool { return offsets[i] < offsets[j] })
 	for _, off := range offsets {
 		length := min(int64(hostarch.PageSize), size-int64(off))
-		if n := len(layer.LocalRanges); n > 0 {
-			last := &layer.LocalRanges[n-1]
+		if n := len(ranges); n > 0 {
+			last := &ranges[n-1]
 			if last.Offset+last.Length == int64(off) {
 				last.Length += length
 				continue
 			}
 		}
-		layer.LocalRanges = append(layer.LocalRanges, checkpoint.FilestoreExtent{Offset: int64(off), Length: length})
+		ranges = append(ranges, checkpoint.FilestoreExtent{Offset: int64(off), Length: length})
 	}
-	fp, err := checkpoint.FingerprintReaderAt(lazyFilestoreView{layer: l, local: clone}, size)
-	return &checkpoint.FilestoreDelta{Frozen: layer}, fp, err
+	return ranges
 }
 
-// snapshotDelta reads dirty candidates through the live inode and its page cache.
-// All writers, including shared mappings, must stay quiesced through this call.
-func (l *lazyFilestore) snapshotDelta(frozenLive *os.File, size int64) (*checkpoint.FilestoreDelta, string, error) {
+// freezeFull materializes inherited gaps only for an explicit full snapshot.
+// Incremental publication instead inherits those ranges after resuming.
+func (l *lazyFilestore) freezeFull(dst, upper *os.File) (int64, int64, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-
-	offsets := make([]uint64, 0, len(l.pages))
-	for offset := range l.pages {
-		if offset < uint64(size) {
-			offsets = append(offsets, offset)
-		}
-	}
-	sort.Slice(offsets, func(i, j int) bool { return offsets[i] < offsets[j] })
-
-	delta := &checkpoint.FilestoreDelta{
-		BaseFingerprint: l.baseHash,
-		BaseSize:        l.size,
-		BaseReadBytes:   l.baseReadBytes,
-	}
-	var buf [hostarch.PageSize]byte
-	for _, offset := range offsets {
-		if _, err := frozenLive.ReadAt(buf[:], int64(offset)); err != nil {
-			return nil, "", fmt.Errorf("scan local filestore at %d: %w", offset, err)
-		}
-		delta.ScannedBytes += uint64(len(buf))
-		hash := sha256.Sum256(buf[:])
-		page := l.pages[offset]
-		if page.inherited && page.hash == hash {
-			continue
-		}
-		zero := hash == zeroPageHash
-		if zero && offset >= uint64(l.size) {
-			continue // Extending the complete artifact already gives zeros.
-		}
-		if len(delta.Extents) > 0 {
-			last := &delta.Extents[len(delta.Extents)-1]
-			if last.Zero == zero && last.Offset+last.Length == int64(offset) {
-				last.Length += hostarch.PageSize
-				continue
-			}
-		}
-		delta.Extents = append(delta.Extents, checkpoint.FilestoreExtent{
-			Offset: int64(offset), Length: hostarch.PageSize, Zero: zero,
-		})
-	}
-	fp, err := checkpoint.FingerprintReaderAt(lazyFilestoreView{layer: l, local: frozenLive}, size)
+	base, err := l.baseline.Stat()
 	if err != nil {
-		return nil, "", fmt.Errorf("fingerprint complete filestore view: %w", err)
+		return 0, 0, err
 	}
-	return delta, fp, nil
+	if base.Size() != l.size {
+		return 0, 0, fmt.Errorf("filestore baseline size changed")
+	}
+	st, err := upper.Stat()
+	if err != nil {
+		return 0, 0, err
+	}
+	return checkpoint.CopySparseOverlay(dst, upper, l.baseline, l.localRanges(st.Size()))
 }
 
 // lazyFilestoreView resolves the sampled ranges of an immutable save view.

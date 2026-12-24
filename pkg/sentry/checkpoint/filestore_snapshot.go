@@ -302,7 +302,7 @@ type FilestoreSidecarEntry struct {
 	ChunkCount uint64 `json:"chunk_count"`
 	// Fingerprint is the sampled SHA-256 (FingerprintFile) of the artifact.
 	Fingerprint string `json:"fingerprint"`
-	// Delta describes an unpublished local XFS snapshot. The size and
+	// Delta describes an unpublished local snapshot. The size and
 	// fingerprint above describe the complete artifact after composition.
 	Delta *FilestoreDelta `json:"delta,omitempty"`
 }
@@ -318,14 +318,10 @@ type FrozenLayer struct {
 	LocalRanges []FilestoreExtent `json:"local_ranges"`
 }
 
-// FilestoreDelta describes either a legacy classified delta or a frozen layer.
+// FilestoreDelta records ownership of a private frozen layer. A complete
+// image never contains this field.
 type FilestoreDelta struct {
-	Frozen          *FrozenLayer      `json:"frozen,omitempty"`
-	BaseFingerprint string            `json:"base_fingerprint"`
-	BaseSize        int64             `json:"base_size"`
-	BaseReadBytes   uint64            `json:"base_read_bytes"`
-	ScannedBytes    uint64            `json:"scanned_bytes"`
-	Extents         []FilestoreExtent `json:"extents"`
+	Frozen *FrozenLayer `json:"frozen"`
 }
 
 // FilestoreExtent replaces a page-aligned range with local data or a hole.
@@ -541,6 +537,14 @@ func ForEachData(f *os.File, start, end int64, visit func(int64, int64) error) e
 // writers until this returns. Holes in the source remain zero in the result.
 // Counts cover data ranges only, irrespective of physical block allocation.
 func CopySparse(dst, src *os.File) (ranges, buffered int64, err error) {
+	return CopySparseOverlay(dst, src, nil, nil)
+}
+
+// CopySparseOverlay materializes a full file from a stable upper and an
+// optional immutable base. A local hole is zero, even over nonzero base data.
+// Outside local ranges only the base is visible, even if a failed write has
+// left bytes in the upper. The upper's size determines the output size.
+func CopySparseOverlay(dst, src, base *os.File, local []FilestoreExtent) (ranges, buffered int64, err error) {
 	info, err := src.Stat()
 	if err != nil {
 		return 0, 0, err
@@ -552,6 +556,17 @@ func CopySparse(dst, src *os.File) (ranges, buffered int64, err error) {
 	if !info.Mode().IsRegular() || !out.Mode().IsRegular() || os.SameFile(info, out) {
 		return 0, 0, fmt.Errorf("expected distinct regular files")
 	}
+	var baseSize int64
+	if base != nil {
+		st, err := base.Stat()
+		if err != nil {
+			return 0, 0, err
+		}
+		if !st.Mode().IsRegular() || os.SameFile(out, st) || os.SameFile(info, st) {
+			return 0, 0, fmt.Errorf("expected distinct regular filestore base")
+		}
+		baseSize = min(st.Size(), info.Size())
+	}
 	if err := dst.Truncate(0); err != nil {
 		return 0, 0, err
 	}
@@ -559,37 +574,63 @@ func CopySparse(dst, src *os.File) (ranges, buffered int64, err error) {
 		return 0, 0, err
 	}
 	var buf []byte
-	err = ForEachData(src, 0, info.Size(), func(off, end int64) error {
-		for off < end && buf == nil {
-			in, out := off, off
-			n, err := unix.CopyFileRange(int(src.Fd()), &in, int(dst.Fd()), &out, int(min(end-off, 1<<30)), 0)
-			switch err {
-			case unix.EINTR:
-				continue
-			case nil:
-				if n > 0 {
-					off += int64(n)
-					ranges += int64(n)
+	copyRange := func(src *os.File, start, limit int64) error {
+		return ForEachData(src, start, limit, func(off, end int64) error {
+			for off < end && buf == nil {
+				in, out := off, off
+				n, err := unix.CopyFileRange(int(src.Fd()), &in, int(dst.Fd()), &out, int(min(end-off, 1<<30)), 0)
+				switch err {
+				case unix.EINTR:
 					continue
+				case nil:
+					if n > 0 {
+						off += int64(n)
+						ranges += int64(n)
+						continue
+					}
+				case unix.EXDEV, unix.ENOSYS, unix.EOPNOTSUPP, unix.EINVAL, unix.ENOTTY:
+				default:
+					return err
 				}
-			case unix.EXDEV, unix.ENOSYS, unix.EOPNOTSUPP, unix.EINVAL, unix.ENOTTY:
-			default:
-				return err
+				buf = make([]byte, 256<<10)
 			}
-			buf = make([]byte, 256<<10)
+			for off < end {
+				chunk := buf[:min(int64(len(buf)), end-off)]
+				if _, err := src.ReadAt(chunk, off); err != nil {
+					return err
+				}
+				if _, err := dst.WriteAt(chunk, off); err != nil {
+					return err
+				}
+				off += int64(len(chunk))
+				buffered += int64(len(chunk))
+			}
+			return nil
+		})
+	}
+	var pos int64
+	for _, r := range local {
+		if r.Offset < pos || r.Length <= 0 || r.Length > info.Size()-r.Offset || r.Zero {
+			return ranges, buffered, fmt.Errorf("invalid local ownership range")
 		}
-		for off < end {
-			chunk := buf[:min(int64(len(buf)), end-off)]
-			if _, err := src.ReadAt(chunk, off); err != nil {
-				return err
-			}
-			if _, err := dst.WriteAt(chunk, off); err != nil {
-				return err
-			}
-			off += int64(len(chunk))
-			buffered += int64(len(chunk))
+		if r.Offset >= baseSize {
+			break // Everything past the end of the base belongs to src.
 		}
-		return nil
-	})
+		if pos < r.Offset {
+			if err := copyRange(base, pos, r.Offset); err != nil {
+				return ranges, buffered, err
+			}
+		}
+		pos = r.Offset + r.Length
+		if err := copyRange(src, r.Offset, pos); err != nil {
+			return ranges, buffered, err
+		}
+	}
+	if pos < baseSize {
+		if err := copyRange(base, pos, baseSize); err != nil {
+			return ranges, buffered, err
+		}
+	}
+	err = copyRange(src, max(pos, baseSize), info.Size())
 	return ranges, buffered, err
 }

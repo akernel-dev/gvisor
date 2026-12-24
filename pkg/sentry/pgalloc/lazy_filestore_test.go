@@ -25,7 +25,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 )
 
-func TestLazyFilestoreDelta(t *testing.T) {
+func TestLazyFilestoreCaptureModes(t *testing.T) {
 	base, err := os.CreateTemp(t.TempDir(), "base")
 	if err != nil {
 		t.Fatal(err)
@@ -45,7 +45,7 @@ func TestLazyFilestoreDelta(t *testing.T) {
 	if err := local.Truncate(size); err != nil {
 		t.Fatal(err)
 	}
-	l := &lazyFilestore{baseline: base, size: size, pages: make(map[uint64]lazyFilestorePage)}
+	l := &lazyFilestore{baseline: base, size: size, pages: make(map[uint64]struct{})}
 	f := &MemoryFile{file: local, lazy: l}
 	for _, page := range []uint64{0, 1, 4} {
 		fr := memmap.FileRange{Start: page * hostarch.PageSize, End: (page + 1) * hostarch.PageSize}
@@ -66,25 +66,25 @@ func TestLazyFilestoreDelta(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	delta, fp, err := l.snapshotDelta(local, size)
+	// Simulate a failed private write. The unowned range must resolve
+	// through the immutable base in both capture modes.
+	if _, err := local.WriteAt([]byte("incomplete"), 3*hostarch.PageSize); err != nil {
+		t.Fatal(err)
+	}
+	delta, fp, err := l.freezeLayer(local, size, "G1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	extents := []checkpoint.FilestoreExtent{
-		{Offset: hostarch.PageSize, Length: hostarch.PageSize},
-		{Offset: 2 * hostarch.PageSize, Length: hostarch.PageSize, Zero: true},
+	want := []checkpoint.FilestoreExtent{
+		{Offset: 0, Length: 3 * hostarch.PageSize},
 		{Offset: 4 * hostarch.PageSize, Length: hostarch.PageSize},
 	}
-	if len(delta.Extents) != len(extents) {
-		t.Fatalf("delta extents = %+v, want %+v", delta.Extents, extents)
+	got := delta.Frozen.LocalRanges
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("local ranges = %+v, want %+v", got, want)
 	}
-	for i, want := range extents {
-		if delta.Extents[i] != want {
-			t.Errorf("extent %d = %+v, want %+v", i, delta.Extents[i], want)
-		}
-	}
-	if delta.BaseReadBytes != 3*hostarch.PageSize || delta.ScannedBytes != 4*hostarch.PageSize {
-		t.Errorf("read %d bytes and scanned %d bytes", delta.BaseReadBytes, delta.ScannedBytes)
+	if l.baseReadBytes != 3*hostarch.PageSize {
+		t.Fatalf("read %d bytes from base", l.baseReadBytes)
 	}
 	baseData[hostarch.PageSize+19] = 0x7a
 	clear(baseData[2*hostarch.PageSize : 3*hostarch.PageSize])
@@ -92,6 +92,19 @@ func TestLazyFilestoreDelta(t *testing.T) {
 	wantFP, err := checkpoint.FingerprintReaderAt(bytes.NewReader(baseData), size)
 	if err != nil || fp != wantFP {
 		t.Errorf("complete fingerprint = %q, want %q (%v)", fp, wantFP, err)
+	}
+	full, err := os.CreateTemp(t.TempDir(), "full")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer full.Close()
+	n, fullFP, d, err := f.SnapshotToFd(full, "")
+	if err != nil || d != nil || fullFP != wantFP || n != uint64(size) {
+		t.Fatalf("full snapshot = %d, %q, %+v, %v", n, fullFP, d, err)
+	}
+	result, err := os.ReadFile(full.Name())
+	if err != nil || !bytes.Equal(result, baseData) {
+		t.Fatalf("full snapshot lost inherited data or local holes: %v", err)
 	}
 }
 
@@ -116,7 +129,7 @@ func TestDualFilestorePageSources(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := &MemoryFile{file: local}
-	l := &lazyFilestore{baseline: base, mapping: data, size: size, source: baselineFile{f}, pages: make(map[uint64]lazyFilestorePage)}
+	l := &lazyFilestore{baseline: base, mapping: data, size: size, source: baselineFile{f}, pages: make(map[uint64]struct{})}
 	f.lazy = l
 	whole := memmap.FileRange{Start: 0, End: size}
 	ro, run := f.ReadBacking(whole)

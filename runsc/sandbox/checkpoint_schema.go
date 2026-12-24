@@ -103,14 +103,8 @@ var (
 
 	filestoreDeltaSchema = &jsonSchema{
 		allowNull: true,
-		allowed: map[string]*jsonSchema{
-			"frozen":           frozenLayerSchema,
-			"base_fingerprint": jsonScalarNonNull,
-			"base_size":        jsonScalarNonNull,
-			"base_read_bytes":  jsonScalarNonNull,
-			"scanned_bytes":    jsonScalarNonNull,
-			"extents":          {allowNull: true, elemSchema: filestoreExtentSchema},
-		},
+		required:  []string{"frozen"},
+		allowed:   map[string]*jsonSchema{"frozen": frozenLayerSchema},
 	}
 
 	filestoreEntrySchema = &jsonSchema{

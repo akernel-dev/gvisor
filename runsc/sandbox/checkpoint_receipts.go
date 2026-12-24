@@ -223,7 +223,7 @@ func checkNoUnexpectedFilestoreArtifacts(snapDirFD int, snapshotDir string, decl
 func validateFilestoreExtents(extents []checkpoint.FilestoreExtent, sizeBytes uint64) error {
 	var prevEnd uint64
 	for _, r := range extents {
-		if r.Offset < 0 || r.Length <= 0 {
+		if r.Offset < 0 || r.Length <= 0 || r.Zero {
 			return fmt.Errorf("invalid filestore extent [%d, +%d)", r.Offset, r.Length)
 		}
 		off := uint64(r.Offset)
@@ -325,21 +325,12 @@ func validateFilestoreSidecarFromFile(snapDirFD int, snapshotDir string, tmpFile
 			if e.Delta.Frozen.BaseSize < 0 || e.Delta.Frozen.BaseFingerprint == "" {
 				return nil, fmt.Errorf("frozen extent entry %q in %q is missing valid base identity", e.File, tmpPath)
 			}
-			if len(e.Delta.Extents) != 0 || e.Delta.BaseFingerprint != "" || e.Delta.BaseSize != 0 {
-				return nil, fmt.Errorf("frozen extent entry %q in %q mixes legacy delta fields", e.File, tmpPath)
-			}
 			if err := validateFilestoreExtents(e.Delta.Frozen.LocalRanges, e.SizeBytes); err != nil {
 				return nil, fmt.Errorf("frozen extent entry %q in %q: %w", e.File, tmpPath, err)
 			}
 		default:
-			// Legacy classified delta: require non-empty baseline identity and valid extents.
 			_ = artFile.Close()
-			if e.Delta.BaseSize < 0 || e.Delta.BaseFingerprint == "" {
-				return nil, fmt.Errorf("legacy delta entry %q in %q is missing valid base identity", e.File, tmpPath)
-			}
-			if err := validateFilestoreExtents(e.Delta.Extents, e.SizeBytes); err != nil {
-				return nil, fmt.Errorf("legacy delta entry %q in %q: %w", e.File, tmpPath, err)
-			}
+			return nil, fmt.Errorf("filestore %q is missing frozen ownership", e.File)
 		}
 	}
 

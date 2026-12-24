@@ -269,7 +269,12 @@ func (f *MemoryFile) FreezeToFD(dst *os.File, snapshotID string, transient bool)
 		}
 	}
 	started := time.Now()
-	ranges, buffered, err := checkpoint.CopySparse(dst, f.file)
+	var ranges, buffered int64
+	if f.lazy != nil && snapshotID == "" {
+		ranges, buffered, err = f.lazy.freezeFull(dst, f.file)
+	} else {
+		ranges, buffered, err = checkpoint.CopySparse(dst, f.file)
+	}
 	if err != nil {
 		return 0, "", nil, fmt.Errorf("freeze filestore: %w", err)
 	}
@@ -287,10 +292,6 @@ func (f *MemoryFile) FreezeToFD(dst *os.File, snapshotID string, transient bool)
 	var fp string
 	if f.lazy != nil && snapshotID != "" {
 		delta, fp, err = f.lazy.freezeLayer(dst, fi.Size(), snapshotID)
-	} else if f.lazy != nil {
-		// The live inode and frozen copy still have identical contents. Use
-		// cached live pages when classifying the delta.
-		delta, fp, err = f.lazy.snapshotDelta(f.file, fi.Size())
 	} else {
 		fp, err = checkpoint.FingerprintFile(dst)
 	}

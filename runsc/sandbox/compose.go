@@ -245,7 +245,7 @@ func owned(e *checkpoint.FilestoreSidecarEntry, origin *os.File, originalInode u
 	}
 	var cursor int64
 	for _, r := range f.LocalRanges {
-		if r.Offset < cursor || r.Length <= 0 || r.Length > int64(e.SizeBytes)-r.Offset {
+		if r.Offset < cursor || r.Length <= 0 || r.Zero || r.Length > int64(e.SizeBytes)-r.Offset {
 			return nil, fmt.Errorf("invalid frozen interval")
 		}
 		cursor = r.Offset + r.Length

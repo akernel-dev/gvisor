@@ -158,20 +158,20 @@ func writeExtentImageManifestFromDigestsAt(snapDirFD int, snapshotDir, id string
 }
 
 type trackedUncommittedFile struct {
-	dirFD int
+	dirFD      int
 	name, path string
-	id fileIdentityRef
+	id         fileIdentityRef
 }
 
 type localUncommittedArtifacts struct {
-	dirFD              int
-	ownsDirFD          bool
-	displayDir         string
-	files              []trackedUncommittedFile
-	splitSubdirFD      int
-	splitSubdirName    string
-	splitSubdirDev     uint64
-	splitSubdirIno     uint64
+	dirFD           int
+	ownsDirFD       bool
+	displayDir      string
+	files           []trackedUncommittedFile
+	splitSubdirFD   int
+	splitSubdirName string
+	splitSubdirDev  uint64
+	splitSubdirIno  uint64
 }
 
 func localFiles(path string, pinned int) (*localUncommittedArtifacts, error) {

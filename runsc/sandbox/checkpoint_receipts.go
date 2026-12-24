@@ -68,7 +68,7 @@ func (d *captureDirs) readReceipts(imagePath string, opts CheckpointOpts) (*chec
 	}
 	var r checkpoint.ResumePublishReceipt
 	if err := decodeStrictJSONWithSchema(raw, resumePublishReceiptSchema, &r); err != nil {
-		var hdr struct { Version int }
+		var hdr struct{ Version int }
 		if json.Unmarshal(raw, &hdr) == nil && hdr.Version == 1 {
 			return nil, fmt.Errorf("legacy version 1 completion receipt lacks sidecar identity")
 		}

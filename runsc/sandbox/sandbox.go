@@ -2143,7 +2143,7 @@ func openFSCheckpointLocalFilesAt(artifacts *localUncommittedArtifacts, prefix s
 	if inSubdir {
 		sub := strings.TrimSuffix(prefix, "/")
 		display := filepath.Join(artifacts.displayDir, sub)
-		flags := unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC
+		flags := unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC
 		created := false
 		if creating {
 			err := unix.Mkdirat(parentFD, sub, 0755)
@@ -2179,7 +2179,7 @@ func openFSCheckpointLocalFilesAt(artifacts *localUncommittedArtifacts, prefix s
 		if inSubdir {
 			name = base
 		}
-		flags := openFlags|unix.O_CLOEXEC
+		flags := openFlags | unix.O_CLOEXEC
 		if direct && base == checkpointfiles.PagesFileName {
 			flags |= unix.O_DIRECT
 		}

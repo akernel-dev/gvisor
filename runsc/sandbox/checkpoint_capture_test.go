@@ -703,8 +703,8 @@ func TestCheckpointPostPublishFailurePreservesVisibleGeneration(t *testing.T) {
 		err := sb.Checkpoint(&config.Config{MemoryDirtyTracking: "write-protect"}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   true,
-			generation:         "G1",
-			parent:             "G0",
+			generation:               "G1",
+			parent:                   "G0",
 			SkipFilestorePages:       true,
 			extentSnapshot:           true,
 			FilestoreSnapshotDir:     snapDir,
@@ -900,8 +900,8 @@ func TestCheckpointLeaveRunningCommitFailurePreservesDurableGeneration(t *testin
 	if err := sb.Checkpoint(&config.Config{MemoryDirtyTracking: "write-protect"}, "c", imgDir, CheckpointOpts{
 		Compression:              "none",
 		Resume:                   true,
-		generation:         "G1",
-		parent:             "G0",
+		generation:               "G1",
+		parent:                   "G0",
 		SkipFilestorePages:       true,
 		extentSnapshot:           true,
 		FilestoreSnapshotDir:     snapDir,

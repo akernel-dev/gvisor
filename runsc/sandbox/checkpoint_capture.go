@@ -41,15 +41,15 @@ type CheckpointOpts struct {
 	// CopySources binds immutable publication aliases to the live automatic baseline.
 	CopySources string
 	// automatic delays epoch commit until the complete image is installed.
-	automatic                      bool
-	stopDir                        string // private intent to arm immediately before a stopping RPC
-	generation, parent string
-	Compression                    statefile.CompressionLevel
-	Resume                         bool
-	Direct                         bool
-	ExcludeCommittedZeroPages      bool
-	CudaCheckpointPath             string
-	CudaCheckpointSequential       bool
+	automatic                 bool
+	stopDir                   string // private intent to arm immediately before a stopping RPC
+	generation, parent        string
+	Compression               statefile.CompressionLevel
+	Resume                    bool
+	Direct                    bool
+	ExcludeCommittedZeroPages bool
+	CudaCheckpointPath        string
+	CudaCheckpointSequential  bool
 
 	// SkipFilestorePages causes private (disk-backed) MemoryFiles to save
 	// only segment metadata; their backing host files (gofer filestore files)
@@ -87,9 +87,9 @@ type CheckpointOpts struct {
 // The RPC payload owns the open files. Only auxiliary metadata can be
 // rolled back separately after a successful stopping save.
 type captureDirs struct {
-	image, snapshot int
+	image, snapshot                              int
 	imageReceipt, snapReceipt, sidecarID, sealID fileIdentityRef
-	sidecar *os.File
+	sidecar                                      *os.File
 }
 
 func (d *captureDirs) rollback(imagePath, snapshotDir string) error {
@@ -109,7 +109,7 @@ func (d *captureDirs) rollback(imagePath, snapshotDir string) error {
 // A staged live generation is discarded until publication is durable.
 // A possibly stopped source requires the opposite action: keep the capture.
 type captureState struct {
-	pending string
+	pending    string
 	retainStop bool
 }
 
@@ -164,7 +164,7 @@ func (s *Sandbox) capture(conf *config.Config, cid, imagePath string, opts Check
 	}
 	opt := control.SaveOpts{
 		Metadata:                       opts.Compression.ToMetadata(),
-		HavePagesFile: opts.Compression == statefile.CompressionLevelNone,
+		HavePagesFile:                  opts.Compression == statefile.CompressionLevelNone,
 		AppMFExcludeCommittedZeroPages: opts.ExcludeCommittedZeroPages,
 		PrivateMFExternalContent:       opts.SkipFilestorePages,
 		Resume:                         opts.Resume,
@@ -372,10 +372,10 @@ func (d *captureDirs) addFilestores(files *localUncommittedArtifacts, opts *Chec
 		}
 		opt.FilestoreSnapshot = append(opt.FilestoreSnapshot, control.FilestoreSnapshotTarget{
 			SnapshotID: id,
-			Transient: opts.automatic && opts.Resume,
+			Transient:  opts.automatic && opts.Resume,
 			ResourceID: target,
-			Name: name,
-			FDIndex: len(opt.Files),
+			Name:       name,
+			FDIndex:    len(opt.Files),
 		})
 		opt.Files = append(opt.Files, f)
 	}

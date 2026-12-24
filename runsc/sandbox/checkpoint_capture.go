@@ -88,12 +88,17 @@ type CheckpointOpts struct {
 // rolled back separately after a successful stopping save.
 type captureDirs struct {
 	image, snapshot int
-	imageReceipt, snapReceipt, sidecarID fileIdentityRef
+	imageReceipt, snapReceipt, sidecarID, sealID fileIdentityRef
 	sidecar *os.File
 }
 
 func (d *captureDirs) rollback(imagePath, snapshotDir string) error {
 	err := d.removeReceipts(imagePath, snapshotDir)
+	if id := d.sealID; id.ok {
+		for _, name := range []string{"capture.json", "capture.json.tmp"} {
+			err = errors.Join(err, unlinkIfSameIdentityAt(d.snapshot, name, filepath.Join(snapshotDir, name), id.dev, id.ino))
+		}
+	}
 	if id := d.sidecarID; id.ok {
 		err = errors.Join(err, unlinkIfSameIdentityAt(d.snapshot, "filestores.json.tmp", d.sidecar.Name(), id.dev, id.ino))
 	}
@@ -267,15 +272,37 @@ func (s *Sandbox) capture(conf *config.Config, cid, imagePath string, opts Check
 		keep = opt.ResumePublish != nil
 	}
 
-	if err := opts.closeSidecar(dirs.sidecar, opt.ResumePublish != nil); err != nil {
-		return err
-	}
 	if opts.automatic && opts.Resume {
-		return nil
+		// The composer consumes this temporary sidecar directly. A failed
+		// close still discards the staged generation.
+		return dirs.sidecar.Close()
 	}
-	published, pubErr := dirs.publishSidecar(imagePath, &opts, &opt)
-	keep = !opts.Resume || published
-	if published && !opts.automatic {
+	// Even the zero-mount manifest is written by the Sentry. Never
+	// synthesize host metadata in place of a missing completion record.
+	if len(opts.FilestoreSnapshotTargets) == 0 {
+		if st, err := dirs.sidecar.Stat(); err != nil {
+			return err
+		} else if st.Size() == 0 {
+			return fmt.Errorf("empty Sentry filestore manifest")
+		}
+	}
+	if err := errors.Join(syncFilestoreSidecar(dirs.sidecar), dirs.sidecar.Close()); err != nil {
+		return opts.sidecarError("sync or close", err)
+	}
+	keep = !opts.Resume
+	if opts.extentSnapshot {
+		_, id, err := writeExtentImageManifestAtFn(dirs.snapshot, dirs.image, opts.FilestoreSnapshotDir, imagePath, opt.FilestoreSnapshot[0].SnapshotID, opt.HavePagesFile, opt.MemoryGeneration != "")
+		dirs.sealID = id
+		if err != nil {
+			return opts.sidecarError("bind process image to", err)
+		}
+	}
+	published, pubErr := dirs.installSidecar(imagePath, &opts)
+	if !published {
+		return opts.sidecarError("rename", pubErr)
+	}
+	keep = true
+	if !opts.automatic {
 		s.Checkpointed = true
 	}
 	return pubErr
@@ -412,88 +439,17 @@ func (dirs *captureDirs) addReceipts(s *Sandbox, cid, imagePath string, opts *Ch
 	return nil
 }
 
-func (opts *CheckpointOpts) closeSidecar(sidecar *os.File, recoverable bool) error {
-	// Sentry writes the sidecar manifest after closing all required checkpoint
-	// writers. Keep a fallback empty-manifest write for zero filestore mounts
-	// only if the donated sidecar is still empty.
-	if len(opts.FilestoreSnapshotTargets) == 0 {
-		if fi, serr := sidecar.Stat(); serr != nil {
-			return fmt.Errorf("stating filestores.json.tmp: %w", serr)
-		} else if fi.Size() == 0 {
-			if err := checkpoint.WriteFilestoreSidecar(sidecar, nil); err != nil {
-				if !opts.Resume {
-					return fmt.Errorf("failed to write empty filestores.json (source container stopped; core checkpoint files preserved, filestore metadata incomplete): %w", err)
-				}
-				return fmt.Errorf("failed to write empty filestores.json: %w", err)
-			}
-		}
-	}
-	if opts.automatic && opts.Resume {
-		// This private capture is consumed by assembleImage in this CLI.
-		// It has no public sidecar or durable replay contract.
-		if err := sidecar.Close(); err != nil {
-			return fmt.Errorf("close private filestore manifest: %w", err)
-		}
-		return nil
-	}
-	if err := syncFilestoreSidecar(sidecar); err != nil {
-		return opts.sidecarError("fsync", recoverable, err)
-	}
-	if err := sidecar.Close(); err != nil {
-		return opts.sidecarError("close", recoverable, err)
-	}
-	return nil
-}
-
-func (o CheckpointOpts) sidecarError(op string, recoverable bool, err error) error {
-	if !recoverable {
+func (o CheckpointOpts) sidecarError(op string, err error) error {
+	if o.Resume {
 		return fmt.Errorf("failed to %s filestores.json.tmp: %w", op, err)
 	}
 	hint := "retry with --resume-publish"
 	if o.automatic {
 		hint = "retry the stopping checkpoint"
+	} else if len(o.SplitFSCheckpointPaths) != 0 {
+		hint = "--resume-publish is not supported with split filesystem checkpoints"
 	}
-	return fmt.Errorf("failed to %s filestores.json.tmp after stopping (capture retained, %s): %w", op, hint, err)
-}
-
-// publishSidecar owns the provisional capture binding until the sidecar
-// becomes visible. A post-link cleanup error must not undo publication.
-func (dirs *captureDirs) publishSidecar(imagePath string, opts *CheckpointOpts, opt *control.SaveOpts) (published bool, retErr error) {
-	// Bind persistent frozen layers to the captured process image.
-	if opts.extentSnapshot {
-		capPublished, capID, err := writeExtentImageManifestAtFn(dirs.snapshot, dirs.image, opts.FilestoreSnapshotDir, imagePath, opt.FilestoreSnapshot[0].SnapshotID, opt.HavePagesFile, opt.MemoryGeneration != "")
-		if capPublished && opts.Resume {
-			defer func() {
-				if !published {
-					for _, name := range []string{"capture.json", "capture.json.tmp"} {
-						path := filepath.Join(opts.FilestoreSnapshotDir, name)
-						retErr = errors.Join(retErr, unlinkIfSameIdentityAt(dirs.snapshot, name, path, capID.dev, capID.ino))
-					}
-				}
-			}()
-		}
-		if err != nil {
-			if !opts.Resume {
-				return false, fmt.Errorf("binding process image to filestore snapshot (source container stopped; captured files and filestores.json.tmp preserved; retry the stopping checkpoint): %w", err)
-			}
-			return false, fmt.Errorf("binding process image to filestore snapshot: %w", err)
-		}
-	}
-	published, pubErr := dirs.installSidecar(imagePath, opts)
-	if !published {
-		if !opts.Resume {
-			if opt.ResumePublish != nil {
-				hint := "runsc checkpoint --resume-publish"
-				if opts.automatic {
-					hint = "the original stopping checkpoint command"
-				}
-				return false, fmt.Errorf("failed to rename filestores.json into place (source container stopped; captured files and filestores.json.tmp preserved; retry with '%s'): %w", hint, pubErr)
-			}
-			return false, fmt.Errorf("failed to rename filestores.json into place (source container stopped; captured files and filestores.json.tmp preserved; --resume-publish is not supported with split filesystem checkpoints): %w", pubErr)
-		}
-		return false, fmt.Errorf("failed to rename filestores.json into place: %w", pubErr)
-	}
-	return true, pubErr
+	return fmt.Errorf("failed to %s filestores.json.tmp after stopping (core capture retained, %s): %w", op, hint, err)
 }
 
 // installSidecar is the only transition from a completed temporary

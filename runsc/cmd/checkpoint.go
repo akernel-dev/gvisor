@@ -134,44 +134,18 @@ func (c *Checkpoint) validateResumePublish(f *flag.FlagSet) error {
 	if c.filestoreSnapshotDir == "" {
 		return fmt.Errorf("--resume-publish requires --filestore-snapshot-dir")
 	}
-	if f != nil {
-		var badFlag string
-		f.Visit(func(fl *flag.Flag) {
-			if badFlag != "" {
-				return
+	// Visit also catches explicitly supplied defaults such as --direct=false.
+	var err error
+	f.Visit(func(fl *flag.Flag) {
+		switch fl.Name {
+		case "resume-publish", "image-path", "filestore-snapshot-dir", "skip-filestore-pages":
+		default:
+			if err == nil {
+				err = fmt.Errorf("--resume-publish cannot be combined with --%s", fl.Name)
 			}
-			switch fl.Name {
-			case "resume-publish", "image-path", "filestore-snapshot-dir", "skip-filestore-pages":
-			default:
-				badFlag = fl.Name
-			}
-		})
-		if badFlag != "" {
-			return fmt.Errorf("--resume-publish cannot be combined with --%s", badFlag)
 		}
-	}
-	if c.leaveRunning {
-		return fmt.Errorf("--resume-publish cannot be combined with --leave-running")
-	}
-	if c.workPath != "" {
-		return fmt.Errorf("--resume-publish cannot be combined with --work-path")
-	}
-	if c.direct {
-		return fmt.Errorf("--resume-publish cannot be combined with --direct")
-	}
-	if c.excludeCommittedZeroPages {
-		return fmt.Errorf("--resume-publish cannot be combined with --exclude-committed-zero-pages")
-	}
-	if c.cudaCheckpointPath != "" || c.cudaCheckpointSequential {
-		return fmt.Errorf("--resume-publish cannot be combined with cuda-checkpoint flags")
-	}
-	if c.saveRestoreExecArgv != "" {
-		return fmt.Errorf("--resume-publish cannot be combined with --save-restore-exec-argv")
-	}
-	if len(c.splitFSCheckpointPaths) > 0 {
-		return fmt.Errorf("--resume-publish cannot be combined with --fs-checkpoint-paths")
-	}
-	return nil
+	})
+	return err
 }
 
 // Execute implements subcommands.Command.Execute.
@@ -187,22 +161,7 @@ func (c *Checkpoint) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 		if err := c.validateResumePublish(f); err != nil {
 			util.Fatalf("%v", err)
 		}
-		if err := c.validateConsistentPaths(); err != nil {
-			util.Fatalf("%v", err)
-		}
-		cont, err := c.loadContainer(conf, f, c.loadOpts())
-		if err != nil {
-			util.Fatalf("loading container: %v", err)
-		}
-		opts := sandbox.CheckpointOpts{
-			FilestoreSnapshotDir: c.filestoreSnapshotDir,
-		}
-		if err := cont.ResumeCheckpointPublish(c.imagePath, opts); err != nil {
-			util.Fatalf("checkpoint resume-publish failed: %v", err)
-		}
-		return subcommands.ExitSuccess
 	}
-
 	if err := c.validateConsistentPaths(); err != nil {
 		util.Fatalf("%v", err)
 	}
@@ -212,6 +171,13 @@ func (c *Checkpoint) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 		util.Fatalf("loading container: %v", err)
 	}
 
+	if c.resumePublish {
+		opts := sandbox.CheckpointOpts{FilestoreSnapshotDir: c.filestoreSnapshotDir}
+		if err := cont.ResumeCheckpointPublish(c.imagePath, opts); err != nil {
+			util.Fatalf("checkpoint resume-publish failed: %v", err)
+		}
+		return subcommands.ExitSuccess
+	}
 	if c.imagePath == "" {
 		util.Fatalf("image-path flag must be provided")
 	}

@@ -104,6 +104,14 @@ func TestCheckpointResumePublishFlagValidation(t *testing.T) {
 			args: []string{"--resume-publish", "--image-path=/tmp/img", "--filestore-snapshot-dir=/tmp/snap", "--direct"},
 		},
 		{
+			name: "explicit-default",
+			args: []string{"--resume-publish", "--image-path=/tmp/img", "--filestore-snapshot-dir=/tmp/snap", "--direct=false"},
+		},
+		{
+			name: "with-copy-sources",
+			args: []string{"--resume-publish", "--image-path=/tmp/img", "--filestore-snapshot-dir=/tmp/snap", "--copy-sources={}"},
+		},
+		{
 			name: "with-compression",
 			args: []string{"--resume-publish", "--image-path=/tmp/img", "--filestore-snapshot-dir=/tmp/snap", "--compression=none"},
 		},

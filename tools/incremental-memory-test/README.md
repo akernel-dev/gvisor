@@ -8,7 +8,7 @@ sudo timeout -k 10s 180s unshare --mount --pid --fork --mount-proc \
     python3 -B tools/incremental-memory-test/test.py bazel-bin/release/runsc
 ```
 
-The test runs once with ordinary paging and once with immutable parent sharing. Each run saves G0, starts a fresh sandbox with a separate runtime root from a complete G0 `pages.img`, captures G1 through G3 while the guest continues running, then restores the published G3 in another sandbox. At G2 it forces a write failure on a small tmpfs, checks that the failed attempt removed every file it created, unmounts immediately, and retries in the same directory against G1. A pre-existing sidecar is also checked for preservation. The parent and child processes check every byte of their private mappings, including pages written through guest stores and pipe reads.
+The test runs once with ordinary paging and once with immutable parent sharing. Each run saves G0, starts a fresh sandbox with a separate runtime root from a complete G0 `pages.img`, captures G1 through G3 while the guest continues running, then restores the published G3 in another sandbox. At G2 it forces a write failure on a small tmpfs, checks that the failed attempt removed every file it created, unmounts immediately, and retries in the same directory against G1. The test also checks that a conflicting destination is preserved. The parent and child processes check every byte of their private mappings, including pages written through guest stores and pipe reads.
 
 ## Automatic checkpoints
 
@@ -34,7 +34,7 @@ The Sentry retains open references to the immutable restore origin and committed
 
 The storage provider must expose stable regular files, positioned I/O, directory rename and synchronization. No filesystem type is selected by runsc. The private capture uses a frozen clone or a copy while the sandbox is quiescent. Composition tries range clones, `copy_file_range` and buffered copying. Logical sparse data ranges in the manifest avoid reading whole sparse origins on providers that report all ranges as data. Only the frozen upper can supply a locally owned page, including a zeroed or punched-out page.
 
-The default assumes open files survive unlink, including unlink from another storage client. Where that guarantee is unavailable, pass `--checkpoint-pin-dir=/shared/private` at launch and at restore. Use a private writable directory outside all public images and preferably on the same mount. The runtime retains private names for the origin and current head and removes them on deletion. A failed link due to unsupported links or device boundaries can require a private full copy. Removing the private directory, replacing a mount, modifying a published inode or deleting a snapshot during restore violates this contract. A hard crash can leave temporary directories or private names requiring cleanup.
+The default assumes open files survive unlink, including unlink from another storage client. Where that guarantee is unavailable, pass `--checkpoint-pin-dir=/shared/private` at launch and at restore. Use a private writable directory outside all public images and preferably on the same mount. The runtime retains private names for the origin and current head and removes them on deletion. A failed link due to unsupported links or device boundaries can require a private full copy. For a truly read-only restore mount, use the retention provider below. Do not place pin directories on that mount. Removing the private directory, replacing a mount, modifying a published inode or deleting a snapshot during restore violates this contract. A hard crash can leave temporary directories or private names requiring cleanup.
 
 ### Standalone verification
 
@@ -46,29 +46,38 @@ sudo timeout -k 10s 180s unshare --mount --pid --fork --mount-proc \
     --work /local/test --other /shared/test --parent-pages=immutable
 ```
 
-## Calling runsc from a publisher
+## Capture, publication and recovery
 
-Pass `--platform=systrap --memory-dirty-tracking=write-protect` before the subcommand on creation, restore and tracked checkpoint invocations. The default tracking mode is `off`. Device DMA through NVProxy, TPUProxy or RDMAProxy is incompatible with software dirty tracking.
+The same checkpoint command handles the first and subsequent saves.
+Caller-managed generations, explicit parents, packed-image publication and
+the Python composers have been retired. The experimental capture format
+requires its original runtime pair. Drain those instances and finish pending
+saves before changing binaries. Ordinary full checkpoints stay the default.
 
-```sh
-runsc --platform=systrap --memory-dirty-tracking=write-protect checkpoint \
-    --compression=none --leave-running --memory-generation=G0 --image-path="$capture0" "$src"
+| Responsibility | Owner | Invariant |
+| --- | --- | --- |
+| Tracking | Sentry MemoryFile and MM | Protect dirty tracking before resuming tasks. Writes during publication belong to the next interval. |
+| Capture | `checkpoint_capture.go` | Validate layout before pausing. Freeze local file ownership and RAM. The capture is private. |
+| Origin and head | `boot/checkpoint_head.go` | Keep the original lazy reader even after a new head commits. Promote descriptors and the dirty epoch under one save lock. |
+| Assembly | `compose.go`, `frozen_extents.go` | Use the validated logical offsets. Only proven identical physical extents skip comparison. Treat owned holes as zeroes. Never move a stopped capture's replay inputs. |
+| Publication | `automatic.go` | Sync all members, manifest and staging directory. Rename the whole directory and sync the parent before committing the head. |
+| Stop and retry | `automatic_stop.go`, `checkpoint_recovery.go` | Retain inputs before stopping. Replay without another save. Validate paired receipts or the existing completed image before cleanup. |
 
-# The publisher produces the immutable split G0 image and stages it on the destination.
-runsc --platform=systrap --memory-dirty-tracking=write-protect --restore-page-prefetch=none restore \
-    --background --detach --bundle="$bundle" --memory-generation=G0 --image-path="$published0" "$dst"
+An online error before durable publication leaves the previous head valid.
+An ambiguous commit reply can require the provider to retain both candidates.
+Only the Sentry selects the next head. A stopping capture has no Sentry
+after exit. Without a provider it may have to copy the main RAM stream and
+allocated origin ranges locally **before** stopping. With a retention
+provider it persists source identities and reopens validated descriptors
+on retry. This distinction affects stopping latency and cold reads.
 
-runsc --platform=systrap --memory-dirty-tracking=write-protect checkpoint \
-    --compression=none --leave-running --memory-generation=G1 --memory-parent=G0 \
-    --image-path="$capture1" "$dst"
-```
+The separate full-mode filestore sidecar recovery command applies to
+explicitly managed mounts. It never advances an automatic memory epoch.
 
-* Give each successful checkpoint a unique `--memory-generation`. Use its immediate predecessor as `--memory-parent`. A missing or mismatched parent produces a full capture with no parent in the manifest. Repeat with G2/G1 and G3/G2.
-* Each capture has a `memory-delta.json` manifest. Its inherited runs use byte offsets into the **logical** parent pages stream. Fill the gaps from the packed local `pages.img` in order and retain the trailing bytes, including private memory files. Publish `checkpoint.img` and `pages_meta.img` with the complete logical `pages.img` in a separate directory. The capture directory is rejected by restore.
-* `checkpoint --skip-cold-pages` defaults to true for tracked captures. False drains pending pages before capture. Clean parent pages remain eligible for inheritance in both modes.
-* `restore --memory-generation` binds the published split memory image to the ID used by future checkpoints.
+## Demand reads
+
 * Demand loading uses the global `--restore-page-prefetch=none` with `restore --background`. The default `all`, a synchronous restore, and an explicit `wait --restore` each load all remaining pages. `--restore-map-unit=0` selects one page for demand loading on Systrap and 32 MiB for prefetch. An explicit unit is a power of two from 4096 through 1073741824 bytes. Local page reads use `--restore-io-parallelism` (default 12, range 1–128) and `--restore-io-read-size` (default 4194304, 4096-byte multiples up to 67108864). Zero selects the corresponding default.
-* An external root filestore can use `restore --filestore-baseline-file=PATH` for a complete immutable file. Supply a fresh local writable root filestore with `--overlay2=root:dir=PATH,size=128M` and omit `--filestore-adopt-dir`. For create-time lazy adoption use both `--filestore-adopt-dir=DIR` and `--filestore-lazy-restore=lazy` with Systrap. For XFS checkpoint and publication see [the filestore tests](../filestore-poc/README.md).
+* An external root filestore can use `restore --filestore-baseline-file=PATH` for a complete immutable file. Supply a fresh local writable root filestore with `--overlay2=root:dir=PATH,size=128M` and omit `--filestore-adopt-dir`. For create-time lazy adoption use both `--filestore-adopt-dir=DIR` and `--filestore-lazy-restore=lazy` with Systrap. For writable shared mappings see [the filestore tests](../filestore-poc/README.md).
 
 ## Read-only parent pages for Systrap fan-out
 
@@ -83,10 +92,10 @@ SIGBUS. Restrict sharing to an appropriate trust domain given page-cache timing
 side channels.
 
 ```sh
-runsc --platform=systrap --memory-dirty-tracking=write-protect \
+runsc --platform=systrap --checkpoint-mode=auto \
     --restore-parent-pages=immutable --restore-page-prefetch=none \
     --restore-map-unit=65536 restore --background --detach \
-    --bundle="$bundle" --memory-generation=G2 --image-path="$published2" "$dst"
+    --bundle="$bundle" --image-path=/images/G2 "$dst"
 ```
 
 Only tracked background demand restores with a generation and a flat
@@ -106,7 +115,7 @@ result as usual. A later restore can independently choose either policy.
 
 ### Optional retained copy sources
 
-A trusted storage manager may retain immutable generations outside the public namespace. In this mode it must protect the lazy origin for the lifetime of the sandbox and the current head and all uncertain writes until superseded or deleted. Do not enable private checkpoint pins at the same time. Restore still receives ordinary read descriptors. The manager can offer alternate read-only copy descriptors on the destination mount at checkpoint time. No parent argument is accepted or required.
+A trusted storage manager may retain immutable generations outside the public namespace. In this mode it must protect the lazy origin for the lifetime of the sandbox and the current head and all uncertain writes until superseded or deleted. Do not enable private checkpoint pins at the same time. Restore still receives ordinary read descriptors. The manager can offer alternate read-only copy descriptors on the destination mount at checkpoint time. The caller supplies no parent path.
 
 Pass `--copy-sources='{"Version":1,"Candidates":[]}'` for a first save. Each subsequent candidate has `Role` (pages.img or filestore-0), `Generation`, `Digest` (lowercase SHA-256 of the complete manifest), `Reader` and `Copier` (each an object with integer Dev, Ino and Size), and `DirFD` (an inherited, readable directory descriptor for the complete immutable runsc image on the publication mount). The provider attests the correspondence of the two views. The publisher opens the fixed member name read-only relative to that descriptor and checks the manifest against the Sentry, each descriptor against its own identity and both sizes against each other. This does not authenticate untrusted providers or make mutable files safe.
 

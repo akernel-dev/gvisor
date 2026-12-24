@@ -134,28 +134,33 @@ func validateCompletionReceipt(r *checkpoint.ResumePublishReceipt, opts Checkpoi
 // directory even if removing the temporary hard link failed. On error or a
 // private stop, retain both receipts. Otherwise remove the image receipt
 // last so interrupted full-mode cleanup can resume.
-func (opts CheckpointOpts) finishSidecar(imagePath string, imgDirFD, snapDirFD int, imgID, snapID fileIdentityRef, pubErr error) error {
-	snapshotDir := opts.FilestoreSnapshotDir
-	if err := errors.Join(pubErr, syncDirFDFn(snapDirFD, snapshotDir)); err != nil {
+func (d *captureDirs) finishSidecar(imagePath string, opts *CheckpointOpts, pubErr error) error {
+	if err := errors.Join(pubErr, syncDirFDFn(d.snapshot, opts.FilestoreSnapshotDir)); err != nil {
 		return err
 	}
-	if !imgID.ok {
+	if !d.imageReceipt.ok {
 		return nil // No stopping receipts for an online or split-FS save.
 	}
-	if err := syncDirFD(imgDirFD, imagePath); err != nil {
+	if err := syncDirFD(d.image, imagePath); err != nil {
 		return err
 	}
 	if opts.automatic {
 		return nil
 	}
-	if snapID.ok {
-		snapPath := filepath.Join(snapshotDir, checkpoint.SnapshotResumePublishReceiptName)
-		if err := unlinkReceiptAtFn(snapDirFD, checkpoint.SnapshotResumePublishReceiptName, snapPath, snapID.dev, snapID.ino); err != nil {
-			return err
+	return d.removeReceipts(imagePath, opts.FilestoreSnapshotDir)
+}
+
+func (d *captureDirs) removeReceipts(imagePath, snapshotDir string) error {
+	remove := func(dir int, path, name string, id fileIdentityRef) error {
+		if !id.ok {
+			return nil
 		}
+		return unlinkReceiptAtFn(dir, name, filepath.Join(path, name), id.dev, id.ino)
 	}
-	imgPath := filepath.Join(imagePath, checkpoint.ImageResumePublishReceiptName)
-	return unlinkReceiptAtFn(imgDirFD, checkpoint.ImageResumePublishReceiptName, imgPath, imgID.dev, imgID.ino)
+	if err := remove(d.snapshot, snapshotDir, checkpoint.SnapshotResumePublishReceiptName, d.snapReceipt); err != nil {
+		return err
+	}
+	return remove(d.image, imagePath, checkpoint.ImageResumePublishReceiptName, d.imageReceipt)
 }
 
 func removeStaleRegularAtNoFollow(dirFD int, name, displayPath string) error {

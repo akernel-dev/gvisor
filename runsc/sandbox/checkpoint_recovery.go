@@ -239,5 +239,6 @@ func ResumeCheckpointPublish(imagePath string, opts CheckpointOpts) (published b
 		}
 	}
 
-	return true, opts.finishSidecar(imagePath, imgDirFD, snapDirFD, imgReceiptID, snapReceiptID, pubErr)
+	dirs := captureDirs{image: imgDirFD, snapshot: snapDirFD, imageReceipt: imgReceiptID, snapReceipt: snapReceiptID}
+	return true, dirs.finishSidecar(imagePath, &opts, pubErr)
 }

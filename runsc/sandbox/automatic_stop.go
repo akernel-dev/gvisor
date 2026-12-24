@@ -192,16 +192,22 @@ func (intent *stopIntent) bind(work, path string, provider sourceSpec, head *boo
 // A previous invocation may have died after rename or before a successful
 // directory sync. A matching generation string alone is insufficient.
 func finishStoppedImage(path, work, generation string, verifyDirFD int) error {
-	view := path
-	if verifyDirFD != 0 {
-		view = fmt.Sprintf("/proc/self/fd/%d", verifyDirFD)
-	}
-	var opt boot.RestoreOpts
-	defer opt.Close()
-	if err := restoreImage(view, "", &opt); err != nil {
+	var published, verify boot.RestoreOpts
+	defer published.Close()
+	if err := restoreImage(path, "", &published); err != nil {
 		return err
 	}
-	if err := opt.VerifyPublishedImage(generation); err != nil {
+	// A pinned verification directory can outlive a replacement of path.
+	// Verify the fingerprint on the reader, and bind it to the actual output.
+	reader := &published
+	if verifyDirFD != 0 {
+		defer verify.Close()
+		if err := restoreImage(fmt.Sprintf("/proc/self/fd/%d", verifyDirFD), "", &verify); err != nil {
+			return err
+		}
+		reader = &verify
+	}
+	if err := reader.VerifyPublishedImage(generation, &published); err != nil {
 		return fmt.Errorf("invalid existing stopped image: %w", err)
 	}
 	if err := syncImageDir(path); err != nil {

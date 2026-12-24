@@ -124,7 +124,11 @@ func (s *Sandbox) automaticCheckpoint(conf *config.Config, cid, path string, opt
 	}
 	if _, err := os.Lstat(final); err == nil {
 		if intent != nil {
-			return finishStoppedImage(path, work, intent.Generation, provider.VerifyDirFD)
+			if err := finishStoppedImage(path, work, intent.Generation, provider.VerifyDirFD); err != nil {
+				return err
+			}
+			s.Checkpointed = true
+			return nil
 		}
 		return fmt.Errorf("checkpoint destination already exists: %s", final)
 	} else if !errors.Is(err, os.ErrNotExist) {

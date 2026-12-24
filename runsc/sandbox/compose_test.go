@@ -319,10 +319,58 @@ func TestStoppedReplayVerifiesImageBeforeCleanup(t *testing.T) {
 	if err := finishStoppedImage(dest, work, "previous", 0); err == nil {
 		t.Fatal("accepted stale generation")
 	}
+	// A retained verification FD can still see the original directory
+	// after the publisher's path has been reused for another image.
+	ro, err := openImageDir(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	other := t.TempDir()
+	if err := os.Mkdir(filepath.Join(other, automaticDir), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := finishStoppedImage(other, work, "new", int(ro.Fd())); err == nil {
+		t.Fatal("accepted an empty publication through a stale verification view")
+	}
+	// A complete replacement can have identical file sizes.
+	otherImage := filepath.Join(other, automaticDir)
+	for _, name := range []string{"checkpoint.img", "pages_meta.img", "pages.img", "manifest.json"} {
+		data, err := os.ReadFile(filepath.Join(final, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if name == "manifest.json" {
+			data = bytes.Replace(data, []byte(`"new"`), []byte(`"old"`), 1)
+		}
+		if err := os.WriteFile(filepath.Join(otherImage, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := finishStoppedImage(other, work, "new", int(ro.Fd())); err == nil {
+		t.Fatal("accepted a different publication with the same member sizes")
+	}
+	manifest, err := os.ReadFile(filepath.Join(final, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(otherImage, "manifest.json"), manifest, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(filepath.Join(otherImage, "pages.img"), 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := finishStoppedImage(other, work, "new", int(ro.Fd())); err == nil {
+		t.Fatal("accepted a truncated replacement")
+	}
 	if _, err := os.Stat(work); err != nil {
 		t.Fatalf("lost retry material: %v", err)
 	}
-	if err := finishStoppedImage(dest, work, "new", 0); err != nil {
+	if err := os.Truncate(filepath.Join(otherImage, "pages.img"), 4096); err != nil {
+		t.Fatal(err)
+	}
+	// Independent clients need not expose the same inode numbers.
+	if err := finishStoppedImage(other, work, "new", int(ro.Fd())); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(work); !os.IsNotExist(err) {

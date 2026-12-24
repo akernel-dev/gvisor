@@ -207,14 +207,44 @@ type CopyStats struct {
 }
 
 // VerifyPublishedImage applies the restore checks before a stopped publisher
-// forgets its only retry inputs. It borrows the descriptors without consuming
-// the caller's manifest or changing the live head.
-func (o RestoreOpts) VerifyPublishedImage(generation string) error {
+// forgets its only retry inputs. The two views may have different device and
+// inode numbers. Match the manifest bytes and file sizes without reading
+// pages or the root through the publication mount.
+func (reader *RestoreOpts) VerifyPublishedImage(generation string, published *RestoreOpts) error {
+	o := *reader // unpackImage consumes the manifest in the copy only.
 	if err := o.unpackImage(); err != nil {
 		return err
 	}
 	if generation == "" || o.MemoryGeneration != generation {
 		return fmt.Errorf("unexpected published generation")
+	}
+	if reader == published {
+		return nil
+	}
+	if len(reader.Files) != len(published.Files) {
+		return fmt.Errorf("published checkpoint views have different members")
+	}
+	for i, f := range published.Files {
+		want, err := reader.Files[i].Stat()
+		if err != nil {
+			return err
+		}
+		got, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if !got.Mode().IsRegular() || got.Size() != want.Size() {
+			return fmt.Errorf("published checkpoint member %d differs between views", i)
+		}
+		if i == 0 {
+			sum := sha256.New()
+			if _, err := io.CopyN(sum, io.NewSectionReader(f, 0, got.Size()), got.Size()); err != nil {
+				return err
+			}
+			if fmt.Sprintf("%x", sum.Sum(nil)) != o.imageDigest {
+				return fmt.Errorf("published checkpoint manifest differs between views")
+			}
+		}
 	}
 	return nil
 }

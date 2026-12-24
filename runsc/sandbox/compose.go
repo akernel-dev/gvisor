@@ -59,18 +59,6 @@ func (c *imageCopier) copyAt(dst, src *os.File, out, in, n int64) error {
 	if in < 0 || out < 0 || n < 0 || in > math.MaxInt64-n || out > math.MaxInt64-n {
 		return fmt.Errorf("invalid checkpoint range")
 	}
-	if (out|in|n)%checkpointPageSize == 0 {
-		err := unix.IoctlFileCloneRange(int(dst.Fd()), &unix.FileCloneRange{
-			Src_fd: int64(src.Fd()), Src_offset: uint64(in), Src_length: uint64(n), Dest_offset: uint64(out),
-		})
-		if err == nil {
-			c.stats.Cloned += n
-			return nil
-		}
-		if !unavailable(err) {
-			return err
-		}
-	}
 	for n > 0 {
 		read, write := in, out
 		k, err := unix.CopyFileRange(int(src.Fd()), &read, int(dst.Fd()), &write, int(min(n, 1<<30)), 0)
@@ -273,27 +261,6 @@ func (c *imageCopier) root(dst, local *os.File, e *checkpoint.FilestoreSidecarEn
 	}
 	if st.Size() != size {
 		return fmt.Errorf("wrong frozen size")
-	}
-	// A complete frozen inode already contains exactly the desired bytes.
-	// Let the filesystem share all its immutable extents without faulting
-	// two generations of local data into the page cache for comparison.
-	if !head.Origin && e.Delta == nil {
-		err := unix.IoctlFileClone(int(dst.Fd()), int(local.Fd()))
-		if err == nil {
-			c.data = []checkpoint.FilestoreExtent{}
-			if err := checkpoint.ForEachData(local, 0, size, func(off, end int64) error {
-				c.recordData(off, end)
-				c.stats.RootCloned += end - off
-				c.stats.Cloned += end - off
-				return nil
-			}); err != nil {
-				return err
-			}
-			return c.verifyComposedRoot(dst, e)
-		}
-		if !unavailable(err) {
-			return err
-		}
 	}
 	return c.composeRoot(dst, local, e, head)
 }

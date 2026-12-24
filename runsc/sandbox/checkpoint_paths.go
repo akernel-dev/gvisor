@@ -232,7 +232,7 @@ func sameDirEntryAtNoFollow(parentDirFD int, name string, targetDirFD int) (bool
 
 // validateCheckpointDirLayout enforces disjoint imagePath and snapshotDir
 // directories, with one strictly validated compatibility exception for
-// ordinary (non-extent) reflink checkpoints: snapshotDir may be the direct
+// ordinary (non-extent) sidecar checkpoints: snapshotDir may be the direct
 // child directory "filestores" inside imagePath (D and D/filestores) when
 // neither directory is a symlink and fstatat(imgDirFD, "filestores",
 // AT_SYMLINK_NOFOLLOW) matches fstat(snapDirFD) by (dev, ino).
@@ -277,8 +277,8 @@ func validateCheckpointDirLayout(imagePath, snapshotDir string, extentSnapshot, 
 	}
 
 	// Only the direct child directory named "filestores" inside imagePath is
-	// permitted for non-extent reflink snapshots (matching sandboxd's ordinary
-	// reflink artifact layout).
+	// permitted for non-extent sidecar snapshots (matching sandboxd's ordinary
+	// sidecar artifact layout).
 	absImg, err := filepath.Abs(imagePath)
 	if err != nil {
 		return false, -1, -1, fmt.Errorf("resolving image path %q: %w", imagePath, err)

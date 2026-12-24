@@ -519,7 +519,7 @@ func TestCheckpointStoppingRealURPCSendBoundaryClassification(t *testing.T) {
 }
 
 // TestCheckpointNestedFilestoresSubdirCompat verifies P1-1: ordinary
-// non-extent reflink checkpoints continue to accept sandboxd's documented
+// non-extent sidecar checkpoints continue to accept sandboxd's documented
 // D + D/filestores layout across both --leave-running (with pre-rename retry)
 // and stopping (with --resume-publish), while rejecting extent nesting,
 // non-"filestores" subdirectories, symlinked D/filestores, extra image-dir

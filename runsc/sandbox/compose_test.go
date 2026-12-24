@@ -162,12 +162,12 @@ func TestIntersectFrozen(t *testing.T) {
 	}
 }
 
-func TestFrozenCloneAndPrivateWrite(t *testing.T) {
+func TestFrozenCopyAndPrivateWrite(t *testing.T) {
 	data := bytes.Repeat([]byte{7}, 1<<20)
 	before := testImageFile(t, data)
 	after := testImageFile(t, nil)
-	if err := unix.IoctlFileClone(int(after.Fd()), int(before.Fd())); err != nil {
-		t.Skipf("reflink unavailable: %v", err)
+	if _, _, err := checkpoint.CopySparse(after, before); err != nil {
+		t.Fatal(err)
 	}
 	const changed = 17 * 4096
 	if _, err := after.WriteAt([]byte{9}, changed); err != nil {

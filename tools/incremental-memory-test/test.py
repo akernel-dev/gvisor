@@ -12,36 +12,6 @@ import time
 from pathlib import Path
 
 
-def publish(capture, parent, generation):
-    side = json.loads((capture / "memory-delta.json").read_text())
-    assert side["generation"] == f"G{generation}"
-    assert side.get("parent") == (f"G{generation - 1}" if generation else None)
-    packed = (capture / "pages.img").read_bytes()
-    logical = bytearray()
-    cursor = 0
-    runs = side.get("inherited", [])
-    if generation:
-        inherited = sum(run["length"] for run in runs)
-        # Huge-page COW can recopy a full 2 MiB extent on a single write.
-        assert inherited >= 8 * 1024**2, (generation, inherited, len(packed), side["main_logical_bytes"])
-    for run in runs:
-        n = run["out_logical_off"] - len(logical)
-        off, length = run["parent_pages_off"], run["length"]
-        assert 0 <= n <= len(packed) - cursor and off + length <= len(parent)
-        logical.extend(packed[cursor : cursor + n])
-        cursor += n
-        logical.extend(parent[off : off + length])
-    logical.extend(packed[cursor:])
-    assert len(logical) >= side["main_logical_bytes"]
-    directory = capture.with_name("published-" + capture.name)
-    directory.mkdir()
-    for name in ("checkpoint.img", "pages_meta.img"):
-        shutil.copyfile(capture / name, directory / name)
-    (directory / "pages.img").write_bytes(logical)
-    print(f"G{generation}: {len(packed)} packed bytes, {len(logical)} logical bytes", flush=True)
-    return directory, logical
-
-
 def run_test(tmp, runsc, policy):
     fs, control = tmp / "rootfs", tmp / "control"
     (fs / "control").mkdir(parents=True)
@@ -61,7 +31,7 @@ def run_test(tmp, runsc, policy):
     runtime = tmp / "runtime-source"
     base = ["--platform=systrap", "--network=none",
             "--ignore-cgroups", "--gofer-network-namespace=new", "--host-settings=ignore", "--file-access-mounts=shared",
-            "--memory-dirty-tracking=write-protect", "--restore-page-prefetch=none",
+            "--restore-page-prefetch=none",
             f"--restore-parent-pages={policy}"]
 
     def call(*args, check=True):
@@ -74,10 +44,10 @@ def run_test(tmp, runsc, policy):
                 raise TimeoutError(f"guest failed verification at step {g}, role {role}")
             time.sleep(0.05)
 
-    parent = b""
+    generations = set()
     cid = "source"
     try:
-        call("run", "--detach", cid)
+        call("--checkpoint-mode=auto", "run", "--detach", cid)
         for g in range(4):
             if g:
                 (control / f"step-{g}").touch()
@@ -85,13 +55,11 @@ def run_test(tmp, runsc, policy):
             if g:
                 wait(g, 1)
             capture = tmp / f"G{g}"
-            args = ["checkpoint", "--compression=none", "--leave-running", f"--memory-generation=G{g}"]
-            if g:
-                args.append(f"--memory-parent=G{g - 1}")
+            args = ["checkpoint", "--compression=none", "--leave-running"]
             if g == 2:
-                # Force a checkpoint write error after the RPC owns its files.
+                # Preserve a reserved name, then force ENOSPC during publication.
                 capture.mkdir()
-                sidecar = capture / "memory-delta.json"
+                sidecar = capture / "runsc"
                 sidecar.write_bytes(b"existing")
                 assert call(*args, f"--image-path={capture}", cid, check=False).returncode
                 assert list(capture.iterdir()) == [sidecar] and sidecar.read_bytes() == b"existing"
@@ -103,13 +71,26 @@ def run_test(tmp, runsc, policy):
                 finally:
                     subprocess.run(["umount", capture], check=True)
             call(*args, f"--image-path={capture}", cid)
-            image, parent = publish(capture, parent, g)
+            image = capture / "runsc"
+            info = json.loads((image / "manifest.json").read_bytes())
+            generation = info["generation"]
+            assert generation and generation not in generations
+            generations.add(generation)
+            assert not (image / "memory-delta.json").exists()
+            stats = info["stats"]
+            assert stats["ram_inherited"] + stats["ram_captured"] == (image / "pages.img").stat().st_size
+            if g:
+                # Huge-page COW can recopy 2 MiB on a single write.
+                assert stats["ram_inherited"] >= 8 * 1024**2, stats
+                shutil.rmtree(tmp / f"G{g - 1}")
+            else:
+                assert stats["ram_inherited"] == 0
+            print(f"G{g}: {stats}", flush=True)
             if g in (0, 3):
                 call("delete", "--force", cid)
                 cid = f"restored-{g}"
                 runtime = tmp / f"runtime-{cid}"
-                call("restore", "--detach", "--background", f"--memory-generation=G{g}",
-                     f"--image-path={image}", cid)
+                call("restore", "--detach", "--background", f"--image-path={capture}", cid)
         (control / "step-4").touch()
         wait(4, 0)
         wait(4, 1)

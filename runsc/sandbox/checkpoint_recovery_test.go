@@ -636,6 +636,41 @@ func TestLocalCaptureReservedMarker(t *testing.T) {
 	}
 }
 
+func TestCompressedSaveReservesSplitPageNames(t *testing.T) {
+	resetCheckpointTestHooks(t)
+	checkpointCallFn = func(*Sandbox, string, any, any) error {
+		t.Fatal("stopping RPC attempted for a mixed image")
+		return nil
+	}
+	for _, name := range []string{"pages_meta.img", "pages.img"} {
+		t.Run(name, func(t *testing.T) {
+			sb := &Sandbox{ID: "full"}
+			dir := t.TempDir()
+			opts := CheckpointOpts{Compression: "flate-best-speed"}
+			path := filepath.Join(dir, name)
+			if err := os.WriteFile(path, []byte("keep"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := sb.Checkpoint(&config.Config{}, sb.ID, dir, opts); !errors.Is(err, fs.ErrExist) {
+				t.Fatalf("stale file: %v", err)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != "keep" {
+				t.Fatalf("changed existing file: %q, %v", data, err)
+			}
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			opts.SplitFSCheckpointPaths = []string{name + "/=/"}
+			if err := sb.Checkpoint(&config.Config{}, sb.ID, dir, opts); err == nil {
+				t.Fatal("accepted split-FS directory at a reserved page filename")
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+				t.Fatalf("unexpected files: %v, %v", entries, err)
+			}
+		})
+	}
+}
+
 func TestCheckpointNamespaces(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.Mkdir(filepath.Join(dir, "runsc"), 0700); err != nil {

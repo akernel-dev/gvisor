@@ -283,10 +283,14 @@ func CheckLocalCapture(imagePath string, paths []string) error {
 	return checkLocalCaptureAt(unix.AT_FDCWD, imagePath, bundles)
 }
 
+func checkLocalCaptureAt(dirFD int, dir string, bundles []fscheckpoint.Bundle) error {
+	return checkReservedNamesAt(dirFD, dir, bundles, "memory-delta.json", automaticDir)
+}
+
 // A bare filename prefix gains an underscore. A directory prefix would
 // occupy the marker itself and make the resulting image unrestorable.
-func checkLocalCaptureAt(dirFD int, dir string, bundles []fscheckpoint.Bundle) error {
-	for _, name := range []string{"memory-delta.json", automaticDir} {
+func checkReservedNamesAt(dirFD int, dir string, bundles []fscheckpoint.Bundle, names ...string) error {
+	for _, name := range names {
 		for _, b := range bundles {
 			if b.Prefix == name+"/" {
 				return fmt.Errorf("split filesystem checkpoint prefix %q conflicts with reserved %s", b.Prefix, name)
@@ -343,6 +347,13 @@ func (u *localUncommittedArtifacts) addImage(opt *control.SaveOpts, direct bool)
 	names := []string{checkpointfiles.StateFileName}
 	if opt.HavePagesFile {
 		names = append(names, checkpointfiles.PagesMetadataFileName, checkpointfiles.PagesFileName)
+	} else {
+		// Restore infers a split image from the presence of pages metadata.
+		// A compressed save creates neither file, so O_EXCL cannot catch a
+		// stale pair or a conflicting split-FS directory before stopping.
+		if err := checkReservedNamesAt(u.dirFD, "", bundles, checkpointfiles.PagesMetadataFileName, checkpointfiles.PagesFileName); err != nil {
+			return err
+		}
 	}
 	for _, name := range names {
 		flags := unix.O_RDWR

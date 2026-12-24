@@ -6,7 +6,7 @@ runsc=$(realpath "$1")
 scratch=$(mktemp -d "$2/alias.XXXXXXXX")
 runtime=$(mktemp -d /tmp/runsc-alias.XXXXXXXX)
 src=$(dirname "$0")
-common=("$runsc" "--root=$runtime" --platform=systrap --network=none --ignore-cgroups
+common=("$runsc" "--root=$runtime" --platform=systrap --network=none --ignore-cgroups --host-settings=ignore
         --filestore-parent-mountns=true)
 cleanup() {
     "${common[@]}" delete --force reader >/dev/null 2>&1 || true
@@ -32,6 +32,7 @@ b=("${common[@]}" "--overlay2=root:dir=$scratch/live-b,size=128M"
    "--filestore-adopt-dir=$scratch/g0" --filestore-lazy-restore=lazy)
 "${a[@]}" run --detach --bundle="$scratch/bundle" source </dev/null
 "${a[@]}" exec source /workload seed
+warm=$("${a[@]}" exec source /busybox sha256sum /warm-file)
 "${a[@]}" checkpoint --compression=none --skip-filestore-pages \
     --image-path="$scratch/image" --filestore-snapshot-dir="$scratch/g0" source
 "${a[@]}" delete --force source
@@ -45,4 +46,22 @@ b=("${common[@]}" "--overlay2=root:dir=$scratch/live-b,size=128M")
 "${b[@]}" restore --detach --bundle="$scratch/bundle" --image-path="$scratch/image" \
     --filestore-baseline-file="$scratch/g0/filestore-0" reader </dev/null
 "${b[@]}" exec reader /workload aliases
+# A full save from this lazy reader must be self-contained. Exercise both
+# private pages and inherited neighbours after deleting the original image.
+hole=$("${b[@]}" exec reader /workload hole-mutate)
+verify=hole-verify
+if [[ "$hole" == *'"guestPunchSupported":false'* ]]; then
+    verify=hole-unavailable
+fi
+mkdir -p "$scratch"/{image2,live-c}
+"${b[@]}" checkpoint --compression=none --skip-filestore-pages \
+    --image-path="$scratch/image2" --filestore-snapshot-dir="$scratch/g1" reader
 "${b[@]}" delete --force reader
+rm -rf "$scratch"/{image,g0,live-b}
+c=("${common[@]}" "--overlay2=root:dir=$scratch/live-c,size=128M")
+"${c[@]}" restore --detach --bundle="$scratch/bundle" --image-path="$scratch/image2" \
+    --filestore-baseline-file="$scratch/g1/filestore-0" reader </dev/null
+"${c[@]}" exec reader /workload aliases-verify
+"${c[@]}" exec reader /workload "$verify"
+test "$warm" = "$("${c[@]}" exec reader /busybox sha256sum /warm-file)"
+"${c[@]}" delete --force reader

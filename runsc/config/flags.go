@@ -138,6 +138,8 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	flagSet.String("shared-root", "", "directory for storage of state shared across sandboxes on the system. Defaults to the value of --root. Point this at a shared system-wide directory if --root is not reused across sandboxes. Access to --shared-root allows identification of running sandboxes, but not control over them.")
 
 	// Flags that control sandbox runtime behavior: MM related.
+	flagSet.String("checkpoint-pin-dir", "", "private root for automatic checkpoints when open files may not survive unlink")
+	flagSet.String("checkpoint-mode", "full", "checkpoint policy: full or auto (standalone Systrap incremental images)")
 	flagSet.String("memory-dirty-tracking", "off", "enable experimental Systrap application memory dirty tracking")
 	flagSet.Bool("app-huge-pages", true, "enable use of huge pages for application memory; requires /sys/kernel/mm/transparent_hugepage/shmem_enabled = advise")
 
@@ -363,6 +365,9 @@ func NewFromFlags(flagSet *flag.FlagSet) (*Config, error) {
 		conf.RootDir = DefaultRootDir()
 	}
 
+	if conf.CheckpointMode == "auto" {
+		conf.EnableAutomaticCheckpoints()
+	}
 	if err := conf.Validate(); err != nil {
 		return nil, err
 	}
@@ -559,6 +564,18 @@ func getVal(field reflect.Value) string {
 		return field.String()
 	default:
 		panic("unknown type " + field.Kind().String())
+	}
+}
+
+// EnableAutomaticCheckpoints selects the same defaults for an explicit
+// launch and for automatic image detection, preserving operator overrides.
+func (c *Config) EnableAutomaticCheckpoints() {
+	c.CheckpointMode = "auto"
+	if _, set := c.explicitlySet["memory-dirty-tracking"]; !set {
+		c.MemoryDirtyTracking = "write-protect"
+	}
+	if _, set := c.explicitlySet["restore-page-prefetch"]; !set {
+		c.RestorePagePrefetch = "none"
 	}
 }
 

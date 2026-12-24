@@ -291,6 +291,11 @@ type Loader struct {
 	// Lock order: saveMu is taken before mu.
 	saveMu sync.Mutex
 
+	// checkpointHead owns read-only references independent of the guest
+	// loader, so public snapshots may be unlinked immediately.
+	// +checklocks:mu
+	checkpointHead CheckpointHead
+
 	// mu guards the fields below.
 	mu sync.Mutex
 
@@ -1190,6 +1195,10 @@ func (l *Loader) Destroy() {
 	// long-running control operations that are in flight, e.g.
 	// profiling operations.
 	l.ctrl.stop()
+	l.mu.Lock()
+	l.checkpointHead.Close()
+	l.checkpointHead = CheckpointHead{}
+	l.mu.Unlock()
 
 	// Release all kernel resources. This is only safe after we can no longer
 	// save/restore.

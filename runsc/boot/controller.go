@@ -612,6 +612,10 @@ func (cm *containerManager) PortForward(opts *PortForwardOpts, _ *struct{}) erro
 
 // RestoreOpts contains options related to restoring a container's file system.
 type RestoreOpts struct {
+	// AutoHead binds a complete split image to the next checkpoint.
+	AutoHead         bool
+	originData       []checkpoint.FilestoreExtent
+	MainBytes        int64
 	MemoryGeneration string `json:"memory_generation,omitempty"`
 	// FilePayload contains, in order:
 	// 1. checkpoint state file.
@@ -709,10 +713,32 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error) 
 		return fmt.Errorf("filesystem restore files were donated during sandbox creation, but split filesystem restore was not requested")
 	}
 
+	if o.AutoHead {
+		if err := o.unpackImage(); err != nil {
+			return err
+		}
+	}
 	if err := o.validate(cm.l.root.conf); err != nil {
 		return err
 	}
 
+	if o.AutoHead {
+		if !o.HavePagesFile || o.UseCheckpointGofer || o.MemoryGeneration == "" || cm.l.root.conf.CheckpointMode != "auto" {
+			return fmt.Errorf("invalid automatic checkpoint restore")
+		}
+		head := CheckpointHead{Generation: o.MemoryGeneration, MainBytes: o.MainBytes, Root: o.FilestoreBaselineFile, Origin: o.FilestoreBaselineFile, OriginData: o.originData}
+		head.Files = append(head.Files, o.Files[2])
+		if head.Root {
+			head.Files = append(head.Files, o.Files[3], o.Files[3])
+		}
+		if err := head.Validate(); err != nil {
+			return err
+		}
+		if err := head.duplicate(); err != nil {
+			return err
+		}
+		cm.l.checkpointHead = head
+	}
 	stateFile, pagesMetadata, pagesFile, err := getRestoreReaders(o, cm.l.root.conf)
 	if err != nil {
 		return err

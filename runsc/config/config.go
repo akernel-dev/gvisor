@@ -400,6 +400,12 @@ type Config struct {
 	// exists, but is mostly idle. Not supported in rootless mode.
 	DirectFS bool `flag:"directfs"`
 
+	// CheckpointMode selects standalone generation management for Systrap.
+	CheckpointMode string `flag:"checkpoint-mode"`
+
+	// CheckpointPinDir is an optional private root for retaining live files.
+	CheckpointPinDir string `flag:"checkpoint-pin-dir"`
+
 	// MemoryDirtyTracking enables Systrap application memory write tracking.
 	MemoryDirtyTracking string `flag:"memory-dirty-tracking"`
 
@@ -626,6 +632,18 @@ func (c *Config) Validate() error {
 	}
 	if c.FilestoreLazyRestore == RestoreLazy && (c.Platform != "systrap" || c.FilestoreAdoptDir == "") {
 		return fmt.Errorf("lazy filestore adoption requires systrap and --filestore-adopt-dir")
+	}
+	if c.CheckpointPinDir != "" && !filepath.IsAbs(c.CheckpointPinDir) {
+		return fmt.Errorf("checkpoint-pin-dir must be absolute")
+	}
+	switch c.CheckpointMode {
+	case "", "full":
+	case "auto":
+		if c.MemoryDirtyTracking != "write-protect" || c.FilestoreAdoptDir != "" {
+			return fmt.Errorf("automatic checkpoints require write tracking and a fresh writable layer")
+		}
+	default:
+		return fmt.Errorf("invalid checkpoint mode %q", c.CheckpointMode)
 	}
 	if c.MemoryDirtyTracking != "" && c.MemoryDirtyTracking != "off" && c.MemoryDirtyTracking != "write-protect" {
 		return fmt.Errorf("unknown memory-dirty-tracking mode %q", c.MemoryDirtyTracking)

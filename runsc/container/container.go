@@ -36,6 +36,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/control"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/erofs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
@@ -1522,14 +1523,10 @@ func (c *Container) createGoferFilestores(conf *config.Config, ovlConf config.Ov
 	// unmounted from the host's mount namespace. We will use /proc/pid/root
 	// to access gofer's mount namespace. See proc_pid_root(5). The explicit
 	// FilestoreParentMountNS option instead pins the launcher mount for
-	// same-mount reflink snapshots on kernels that reject namespace copies.
+	// same-mount sidecar snapshots on kernels that reject namespace copies.
 	goferRootfs := fmt.Sprintf("/proc/%d/root", c.GoferPid.Load())
 
-	// If set, adopt pre-existing host files (from a checkpoint artifact) as
-	// the filestores instead of creating new anonymous ones, in mount order
-	// (root first). Artifacts are selected by sidecar resource identity when
-	// a runsc-issued filestores.json is present, and reflink-cloned when
-	// --filestore-clone-on-adopt is enabled (default).
+	// Match external files by resource ID and keep the input immutable.
 	var adopter *filestoreAdopter
 	if conf.FilestoreAdoptDir != "" {
 		var aerr error
@@ -1610,16 +1607,27 @@ func (c *Container) createGoferFilestore(goferRootfs string, ovlConf config.Over
 	case specutils.SelfOverlay:
 		return c.createGoferFilestoreInSelf(goferRootfs, mountSrc, mountHints)
 	case specutils.AnonOverlay:
-		if adopter != nil {
-			return adopter.adopt(c, mountDest)
-		}
 		if parentMountNS {
 			// Match the mount used by the host-side checkpoint destinations.
 			// The usual gofer-root lookup retains a distinct mount object on
-			// older kernels and makes FICLONE fail with EXDEV on the same XFS.
+			// older kernels and can make copy_file_range fail with EXDEV on the same XFS.
 			goferRootfs = ""
 		}
-		return c.createGoferFilestoreInDir(goferRootfs, ovlConf.Medium().HostFileDir())
+		file, err := c.createGoferFilestoreInDir(goferRootfs, ovlConf.Medium().HostFileDir())
+		if err != nil || adopter == nil {
+			return file, err
+		}
+		base, err := adopter.adopt(c, mountDest)
+		if err != nil {
+			file.Close()
+			return nil, err
+		}
+		defer base.Close()
+		if _, _, err := checkpoint.CopySparse(file, base); err != nil {
+			file.Close()
+			return nil, fmt.Errorf("copy filestore for %q: %w", mountDest, err)
+		}
+		return file, nil
 	default:
 		return nil, fmt.Errorf("unexpected upper layer with filestore %s", goferConf)
 	}

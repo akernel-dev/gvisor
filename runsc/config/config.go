@@ -121,20 +121,8 @@ type Config struct {
 	// source for a separate local backing file.
 	FilestoreLazyRestore FilestoreRestoreMode `flag:"filestore-lazy-restore"`
 
-	// FilestoreCloneOnAdopt makes restore adopt a reflink (FICLONE) private
-	// copy of each filestore artifact instead of the artifact itself. This
-	// keeps the artifact an immutable template: multiple restores from the
-	// same directory get write-isolated copies at O(1) cost, and the restored
-	// sandbox's truncation/mutation never touches the template. It requires a
-	// reflink-capable filesystem; set it to false for a consuming restore that
-	// mutates the artifacts in place (e.g. fd-hold fallbacks on ext4).
-	FilestoreCloneOnAdopt bool `flag:"filestore-clone-on-adopt"`
-
-	// FilestoreParentMountNS creates anonymous filestores in the runsc
-	// launcher's mount namespace. Older kernels require source and destination
-	// descriptors to reference the same mount for FICLONE, even when both mounts
-	// expose the same filesystem. This permits checkpoints outside the gofer
-	// namespace, but the backing mount remains pinned until the sandbox exits.
+	// FilestoreParentMountNS keeps anonymous overlays on the launcher's
+	// mount for range copies. It pins the mount until sandbox exit.
 	FilestoreParentMountNS bool `flag:"filestore-parent-mountns"`
 
 	// FSGoferHostUDS is deprecated: use host-uds=all.

@@ -1,6 +1,12 @@
 # Checkpoint/Restore
 
-For anonymous disk-backed filestores saved with `--skip-filestore-pages` and `--filestore-snapshot-dir`, older kernels may reject FICLONE between different mount-namespace copies of the same filesystem with `EXDEV`. Start the source with `--filestore-parent-mountns=true` to open its anonymous backing files in the runsc launcher's mount namespace, matching checkpoint destinations opened there. This option is disabled by default and does not change self-backed overlays. It retains a reference to the backing mount until the sandbox exits; drain all users before unmounting that filesystem. Restore with `--filestore-adopt-dir` and clone-on-adopt keeps artifacts reusable and already opens each private clone in the launcher namespace.
+For anonymous disk-backed filestores, `--skip-filestore-pages` with
+`--filestore-snapshot-dir` saves a separate immutable copy while tasks are
+paused. Restore with `--filestore-adopt-dir` creates private writable files.
+The optional `--filestore-parent-mountns=true` places backing files on the
+launcher's mount to enable same-mount range copies. Drain users before
+unmounting. A filesystem that cannot copy ranges falls back to buffered
+I/O, which can increase pause time. No storage-specific mode is required.
 
 [TOC]
 

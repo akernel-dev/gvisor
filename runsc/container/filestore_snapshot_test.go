@@ -126,9 +126,13 @@ func TestFilestoreArtifactAdoption(t *testing.T) {
 			if err := os.WriteFile(artifactPath, []byte(tc.artifact), 0600); err != nil {
 				t.Fatal(err)
 			}
-			// Consuming adoption exercises validation on filesystems without
-			// reflink support. Clone-on-adopt uses the same validation.
 			a, err := newFilestoreAdopter(&config.Config{FilestoreAdoptDir: dir}, c)
+			if tc.legacy {
+				if err == nil {
+					t.Fatal("accepted artifact without a sidecar")
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}

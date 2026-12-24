@@ -1,6 +1,6 @@
 #!/bin/bash
 # Verify a pre-faulted read-only MAP_SHARED alias across first writes after restore.
-# Run as root in a private mount namespace with a reflink-capable XFS scratch dir.
+# Run as root in a private mount namespace with an XFS scratch dir.
 set -euo pipefail
 runsc=$(realpath "$1")
 scratch=$(mktemp -d "$2/alias.XXXXXXXX")

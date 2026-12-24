@@ -26,7 +26,7 @@ runsc checkpoint --leave-running --image-path=/images/G2 B
 
 Restore detects the image format before creating a new sandbox. For a previously created instance, supply `--checkpoint-mode=incremental` to `create`. The mode enables write protection and defaults to demand paging. For trusted immutable data, `--restore-parent-pages=immutable` enables read-only mappings with copy on write during background restore. Use `wait --restore` separately if forced prefetch is desired.
 
-Each output has a complete `runsc/` directory with a manifest, state, split page metadata, flat pages and optionally a root filestore. A single directory rename publishes the image after file and directory sync. Treat published files as immutable and use a fresh destination for every capture. The caller owns the output path exclusively for the operation. An image has no parent path or reference to another image. Deleting another generation is safe. After a successful restore, deleting the source directory is safe under the retention contract below. This format is experimental and requires matching binaries. The overlay contract currently supports a single root filestore or memory-only save, with uncompressed state and no separate filesystem checkpoints.
+Each output has a complete `runsc/` directory with a manifest, state, split page metadata, flat pages and optionally a root filestore. A single directory rename publishes the image after file and directory sync. Treat published files as immutable and use a fresh destination for every capture. The caller owns the output path exclusively for the operation. The top-level `runsc/` directory is reserved for incremental images. Keep flat checkpoints, including their `checkpoint.img`, in separate destinations. A mixed layout is rejected before restore. An image has no parent path or reference to another image. Deleting another generation is safe. After a successful restore, deleting the source directory is safe under the retention contract below. This format is experimental and requires matching binaries. The overlay contract currently supports a single root filestore or memory-only save, with uncompressed state and no separate filesystem checkpoints.
 
 The Sentry retains open references to the immutable restore origin and committed tracking head. Dirty tracking advances only after publication. Write protection also records writes between capture and commit. A failed online publication retains the old generation. A stopping checkpoint saves the required inputs to a private recovery directory before stopping. Retry a failed publication with the same checkpoint command and instance, using an empty destination if the original storage is full. Keep the runtime state and private workspace until recovery completes. An incomplete capture without a complete sidecar or usable receipts may require intervention. Never discard a pending stopping capture by deleting the runtime state.
 
@@ -71,8 +71,25 @@ allocated origin ranges locally **before** stopping. With a retention
 provider it persists source identities and reopens validated descriptors
 on retry. This distinction affects stopping latency and cold reads.
 
+An online save consumes the private filestore manifest directly. Only the
+complete image needs durable publication. A stopping save instead persists
+the inputs and arms an intent immediately before issuing the save RPC.
+A retry can discard an interrupted preparation with no intent and only
+empty capture files. Once armed, an interrupted request may already have
+stopped the sandbox. The retry validates the paired completion receipts
+and captured files, or verifies an already published image, before removing
+the workspace. If the CLI dies between arming the intent and dispatch,
+missing receipts leave the outcome uncertain. Preserve the workspace for
+inspection. Retrying never sends a second save in this state.
+
 The separate full-mode filestore sidecar recovery command applies to
 explicitly managed mounts. It never advances an automatic memory epoch.
+A full snapshot of a lazy root includes the inherited data. It reads the
+immutable baseline for inherited ranges and the local file for private
+ranges, preserving private holes as zeroes. The regression in
+[`test_shared_mmap.sh`](../filestore-poc/test_shared_mmap.sh) restores
+the new full snapshot after removing its source and checks the contents
+of shared mappings and the neighbours of a punched hole.
 
 ## Demand reads
 

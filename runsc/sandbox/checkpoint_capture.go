@@ -578,6 +578,19 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 			}
 		}
 	}
+	if opts.automatic && opts.Resume {
+		// This private capture is consumed by assembleImage in this CLI.
+		// It has no public sidecar or durable replay contract. Transfer
+		// ownership of both the files and the staged epoch to the caller.
+		if err := opts.FilestoreSidecarFile.Close(); err != nil {
+			return fmt.Errorf("close private filestore manifest: %w", err)
+		}
+		localArtifacts.release()
+		filestoreFilesCleanup.Release()
+		sidecarTmpCleanup.Release()
+		discardPending.Release()
+		return nil
+	}
 	if err := syncFilestoreSidecar(opts.FilestoreSidecarFile); err != nil {
 		return opts.sidecarError("fsync", opt.ResumePublish != nil, err)
 	}
@@ -588,10 +601,8 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		sidecarTmpCleanup.Release()
 	}
 
-	// A stopping capture needs the binding for receipt-based recovery.
-	// A private online capture never leaves this process. Its only consumer
-	// validates the delta and frozen ownership directly in assembleImage.
-	if opts.ExtentSnapshot && !(opts.automatic && opts.Resume) {
+	// Bind persistent frozen layers to the captured process image.
+	if opts.ExtentSnapshot {
 		capPublished, capID, err := writeExtentImageManifestAtFn(pinnedSnapDirFD, pinnedImgDirFD, opts.FilestoreSnapshotDir, imagePath, opt.FilestoreSnapshot[0].SnapshotID, opt.HavePagesFile, opt.MemoryGeneration != "")
 		if capPublished && opts.Resume {
 			capturePath := filepath.Join(opts.FilestoreSnapshotDir, "capture.json")
@@ -636,7 +647,9 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 	sidecarTmpCleanup.Release()
 	captureCleanup.Release()
 	receiptCleanup.Release()
-	s.Checkpointed = true
+	if !opts.automatic {
+		s.Checkpointed = true
+	}
 
 	// Always fsync the snapshot directory once filestores.json is externally
 	// visible, even if post-link unlink of filestores.json.tmp returned an

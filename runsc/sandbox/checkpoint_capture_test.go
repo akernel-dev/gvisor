@@ -1009,3 +1009,33 @@ func TestCheckpointPreservesPreexistingManifestOnConflict(t *testing.T) {
 		}
 	}
 }
+
+func TestPrivateOnlineCaptureOnlyPublishesCompleteImage(t *testing.T) {
+	resetCheckpointTestHooks(t)
+	sb := startFakeCheckpointControlServer(t, &containerManager{
+		checkpointFn: func(o *control.SaveOpts) error {
+			if !o.Resume || !o.DeferMemoryDeltaCommit || o.ResumePublish != nil {
+				return fmt.Errorf("unexpected online capture options")
+			}
+			return simulateSentrySaveFiles(o, 1, false)
+		},
+	})
+	syncFilestoreSidecar = func(*os.File) error { return fmt.Errorf("sync of disposable capture") }
+	publishFileAtFn = failPublishSidecarEPERM
+	syncDirFDFn = func(int, string) error { return fmt.Errorf("sync of disposable directory") }
+	work, out := t.TempDir(), t.TempDir()
+	opts := CheckpointOpts{Compression: "none", Resume: true}
+	targets := []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}}
+	var head, next boot.CheckpointHead
+	defer next.Close()
+	if keep, err := sb.captureAutomatic(&config.Config{}, "c", work, &opts, targets, nil, &head); err != nil || keep || sb.Checkpointed {
+		t.Fatalf("private capture: keep=%t, checkpointed=%t, err=%v", keep, sb.Checkpointed, err)
+	}
+	im := imageManifest{Version: 1, Generation: opts.MemoryGeneration}
+	if err := assembleImage(out, filepath.Join(work, "capture"), filepath.Join(work, "frozen"), &head, &im, &next, 0, nil, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	if !next.Root || im.Root == nil || im.Root.Delta != nil {
+		t.Fatal("missing or incomplete assembled root")
+	}
+}

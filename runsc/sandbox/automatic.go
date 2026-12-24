@@ -240,6 +240,7 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 	}
 	out = ""
 	durable, keep = true, false
+	s.Checkpointed = true
 	if opts.Resume {
 		if err := s.commitHead(&next, head.Generation, opts.CopySources != ""); err != nil {
 			return err
@@ -374,7 +375,11 @@ func assembleImage(out, raw, frozen string, head *boot.CheckpointHead, im *image
 	if err := c.pages(out, packed, side, head, im, disposable); err != nil {
 		return err
 	}
-	rootSide, err := os.Open(filepath.Join(frozen, "filestores.json"))
+	sidecar := "filestores.json"
+	if disposable {
+		sidecar += ".tmp"
+	}
+	rootSide, err := os.Open(filepath.Join(frozen, sidecar))
 	if err != nil {
 		return err
 	}

@@ -286,26 +286,35 @@ func CheckLocalCapture(imagePath string, paths []string) error {
 	if err != nil {
 		return err
 	}
-	return checkLocalCaptureAt(unix.AT_FDCWD, filepath.Join(imagePath, "memory-delta.json"), bundles)
+	return checkLocalCaptureAt(unix.AT_FDCWD, imagePath, bundles)
 }
 
 // A bare filename prefix gains an underscore. A directory prefix would
 // occupy the marker itself and make the resulting image unrestorable.
-func checkLocalCaptureAt(dirFD int, marker string, bundles []fscheckpoint.Bundle) error {
-	for _, b := range bundles {
-		if b.Prefix == "memory-delta.json/" {
-			return fmt.Errorf("split filesystem checkpoint prefix %q conflicts with reserved memory-delta.json", b.Prefix)
+func checkLocalCaptureAt(dirFD int, dir string, bundles []fscheckpoint.Bundle) error {
+	for _, name := range []string{"memory-delta.json", automaticDir} {
+		for _, b := range bundles {
+			if b.Prefix == name+"/" {
+				return fmt.Errorf("split filesystem checkpoint prefix %q conflicts with reserved %s", b.Prefix, name)
+			}
+		}
+		if err := rejectMarkerAt(dirFD, filepath.Join(dir, name)); err != nil {
+			return err
 		}
 	}
-	fd, err := unix.Openat(dirFD, marker, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if errors.Is(err, unix.ENOENT) {
+	return nil
+}
+
+// A symlink, including a dangling one, also occupies a reserved name.
+func rejectMarkerAt(dirFD int, name string) error {
+	exists, err := existsAtNoFollow(dirFD, name)
+	if err == nil && !exists {
 		return nil
 	}
 	if err == nil {
-		_ = unix.Close(fd)
 		err = fs.ErrExist
 	}
-	return &os.PathError{Op: "check reserved marker", Path: marker, Err: err}
+	return &os.PathError{Op: "check reserved marker", Path: name, Err: err}
 }
 
 func setCheckpointOptsFilesForLocalCheckpoint(conf *config.Config, imagePath string, pinnedImgDirFD int, opts CheckpointOpts, bundles []fscheckpoint.Bundle, opt *control.SaveOpts) (_ *localUncommittedArtifacts, retErr error) {
@@ -386,7 +395,7 @@ func createSaveFiles(path string, direct bool, compression statefile.Compression
 }
 
 func createSaveFilesAt(artifacts *localUncommittedArtifacts, direct bool, compression statefile.CompressionLevel, bundles []fscheckpoint.Bundle) (_ []*os.File, retErr error) {
-	if err := checkLocalCaptureAt(artifacts.dirFD, "memory-delta.json", bundles); err != nil {
+	if err := checkLocalCaptureAt(artifacts.dirFD, "", bundles); err != nil {
 		return nil, err
 	}
 	var files []*os.File

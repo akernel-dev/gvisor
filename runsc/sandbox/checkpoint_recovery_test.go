@@ -624,16 +624,35 @@ func TestLocalCaptureReservedMarker(t *testing.T) {
 			}
 		})
 	}
-	for _, prefix := range []string{"memory-delta.json/", "memory-delta.json", "memory-delta-backup/"} {
+	for _, prefix := range []string{"memory-delta.json/", "memory-delta.json", "memory-delta-backup/", "runsc/", "runsc", "runsc-backup/"} {
 		called = false
 		dir := t.TempDir()
 		opts := CheckpointOpts{Compression: "none", SplitFSCheckpointPaths: []string{prefix + "=/"}}
 		err := sb.Checkpoint(&config.Config{}, "c", dir, opts)
-		if err == nil || called != (prefix != "memory-delta.json/") {
+		if err == nil || called != (prefix != "memory-delta.json/" && prefix != "runsc/") {
 			t.Fatalf("prefix %q returned %v, RPC called %t", prefix, err, called)
 		}
 		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
 			t.Fatalf("prefix %q left %v, %v", prefix, entries, err)
 		}
+	}
+}
+
+func TestCheckpointNamespaces(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "runsc"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckLocalCapture(dir, nil); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("flat save with reserved directory: %v", err)
+	}
+	if err := checkIncrementalLayout(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "checkpoint.img"), []byte("flat"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkIncrementalLayout(dir); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("mixed checkpoint layout: %v", err)
 	}
 }

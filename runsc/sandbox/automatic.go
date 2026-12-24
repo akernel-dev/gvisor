@@ -16,6 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
 	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/runsc/boot"
 	"gvisor.dev/gvisor/runsc/config"
@@ -48,9 +49,18 @@ func openImageDir(path string) (*os.File, error) {
 	return os.NewFile(uintptr(raw), path), nil
 }
 
+// A flat checkpoint and a committed incremental image must never compete
+// for the same restore path. Ignore caller-owned metadata in the parent.
+func checkIncrementalLayout(path string) error {
+	return rejectMarkerAt(unix.AT_FDCWD, filepath.Join(path, checkpointfiles.StateFileName))
+}
+
 // Each file is opened relative to one pinned directory. No path is needed
 // after Restore returns, even for delayed reads or a subsequent checkpoint.
 func restoreImage(path, pins string, opt *boot.RestoreOpts) error {
+	if err := checkIncrementalLayout(path); err != nil {
+		return err
+	}
 	dir, err := openImageDir(filepath.Join(path, automaticDir))
 	if err != nil {
 		return err
@@ -86,6 +96,9 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 		return fmt.Errorf("automatic checkpoint requires an uncompressed image without external capture options")
 	}
 	if err := os.MkdirAll(path, 0700); err != nil {
+		return err
+	}
+	if err := checkIncrementalLayout(path); err != nil {
 		return err
 	}
 	final := filepath.Join(path, automaticDir)

@@ -612,7 +612,7 @@ func (s *Sandbox) RestoreWithFiles(conf *config.Config, spec *specs.Spec, cid st
 
 	log.Debugf("Restore sandbox %q from path %q", s.ID, imagePath)
 
-	if !s.FSRestore && HasFSCheckpointManifest(imagePath) {
+	if s.CheckpointWork == "" && !s.FSRestore && HasFSCheckpointManifest(imagePath) {
 		return fmt.Errorf("cannot restore split filesystem checkpoint: sandbox was created without filesystem restore support")
 	}
 
@@ -703,10 +703,8 @@ func (s *Sandbox) setRestoreOpts(conf *config.Config, imagePath string, direct b
 }
 
 func (s *Sandbox) setRestoreOptsForLocalCheckpointFiles(conf *config.Config, imagePath string, direct bool, files RestoreFiles, opt *boot.RestoreOpts) error {
-	if _, err := os.Stat(filepath.Join(imagePath, "memory-delta.json")); err == nil {
-		return fmt.Errorf("tracked memory capture must be published before restore")
-	} else if !os.IsNotExist(err) {
-		return err
+	if err := checkLocalCaptureAt(unix.AT_FDCWD, imagePath, nil); err != nil {
+		return fmt.Errorf("cannot restore a private capture or incremental image as a flat checkpoint: %w", err)
 	}
 
 	if files.FilestoreBaseline != "" && conf.Platform != "systrap" {
@@ -2121,7 +2119,7 @@ func openFSCheckpointLocalFiles(imagePath, prefix string, openFlags int, direct 
 	}
 	defer artifacts.close()
 	if openFlags&os.O_CREATE != 0 {
-		if err := checkLocalCaptureAt(dirFD, "memory-delta.json", []fscheckpoint.Bundle{{Prefix: prefix}}); err != nil {
+		if err := checkLocalCaptureAt(dirFD, "", []fscheckpoint.Bundle{{Prefix: prefix}}); err != nil {
 			return nil, err
 		}
 	}

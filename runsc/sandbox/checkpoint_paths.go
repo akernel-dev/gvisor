@@ -377,7 +377,7 @@ func validateCheckpointDirLayoutAt(imagePath, snapshotDir string, extentSnapshot
 // descriptors or lease hard links) untouched.
 func isCheckpointImageArtifactName(name string) bool {
 	switch name {
-	case checkpointfiles.StateFileName,
+	case automaticDir, checkpointfiles.StateFileName,
 		checkpointfiles.PagesMetadataFileName,
 		checkpointfiles.PagesFileName,
 		checkpointfiles.FSCheckpointDir,

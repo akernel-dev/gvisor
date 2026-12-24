@@ -224,7 +224,7 @@ type Args struct {
 func New(conf *config.Config, args Args) (*Container, error) {
 	log.Debugf("Create container, cid: %s, rootDir: %q", args.ID, conf.RootDir)
 
-	if specutils.IsRootContainer(args.Spec) && args.FSRestoreImagePath == "" && args.CheckpointDirPath != "" {
+	if specutils.IsRootContainer(args.Spec) && !conf.IncrementalCheckpoints() && args.FSRestoreImagePath == "" && args.CheckpointDirPath != "" {
 		if sandbox.HasFSCheckpointManifest(args.CheckpointDirPath) {
 			args.FSRestoreImagePath = args.CheckpointDirPath
 		}

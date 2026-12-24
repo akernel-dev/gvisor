@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 
@@ -126,12 +127,10 @@ func createCheckpointFileAt(dirFD int, name, displayPath string, flags int, mode
 	return f, fileIdentityRef{dev: st.Dev, ino: st.Ino, ok: true}, nil
 }
 
-func fileIdentity(f *os.File) (uint64, uint64, error) {
-	var st unix.Stat_t
-	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
-		return 0, 0, err
-	}
-	return st.Dev, st.Ino, nil
+// identityOf uses the fstat already taken by openRegularAtNoFollow.
+func identityOf(fi os.FileInfo) fileIdentityRef {
+	st := fi.Sys().(*syscall.Stat_t)
+	return fileIdentityRef{dev: st.Dev, ino: st.Ino, ok: true}
 }
 
 func unlinkIfSameIdentityAt(dirFD int, name, displayPath string, wantDev, wantIno uint64) error {

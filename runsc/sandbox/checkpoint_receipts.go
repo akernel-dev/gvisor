@@ -15,6 +15,7 @@
 package sandbox
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -31,37 +32,52 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
 )
 
-func readOptionalCompletionReceiptAt(dirFD int, displayPath, name string) ([]byte, *checkpoint.ResumePublishReceipt, fileIdentityRef, error) {
-	f, fi, err := openRegularAtNoFollow(dirFD, name, displayPath)
-	if err != nil {
+// readReceipts compares the two byte streams before decoding once. Only
+// public post-publication cleanup may already have removed the second one.
+func (d *captureDirs) readReceipts(imagePath string, opts CheckpointOpts) (*checkpoint.ResumePublishReceipt, error) {
+	read := func(fd int, dir, name string, id *fileIdentityRef) ([]byte, error) {
+		f, fi, err := openRegularAtNoFollow(fd, name, filepath.Join(dir, name))
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil, fileIdentityRef{}, nil
+			return nil, nil
 		}
-		return nil, nil, fileIdentityRef{}, err
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		if fi.Size() == 0 {
+			return nil, fmt.Errorf("completion receipt %q is empty", f.Name())
+		}
+		*id = identityOf(fi)
+		return io.ReadAll(f)
 	}
-	defer f.Close()
-	dev, ino, err := fileIdentity(f)
+	raw, err := read(d.image, imagePath, checkpoint.ImageResumePublishReceiptName, &d.imageReceipt)
 	if err != nil {
-		return nil, nil, fileIdentityRef{}, fmt.Errorf("stating completion receipt %q: %w", displayPath, err)
+		return nil, fmt.Errorf("reading image completion receipt: %w", err)
 	}
-	if fi.Size() == 0 {
-		return nil, nil, fileIdentityRef{}, fmt.Errorf("completion receipt %q is empty", displayPath)
-	}
-	data, err := io.ReadAll(f)
+	other, err := read(d.snapshot, opts.FilestoreSnapshotDir, checkpoint.SnapshotResumePublishReceiptName, &d.snapReceipt)
 	if err != nil {
-		return nil, nil, fileIdentityRef{}, fmt.Errorf("reading completion receipt %q: %w", displayPath, err)
+		return nil, fmt.Errorf("reading snapshot completion receipt: %w", err)
 	}
-	var hdr struct {
-		Version int `json:"version"`
-	}
-	if json.Unmarshal(data, &hdr) == nil && hdr.Version == 1 {
-		return nil, nil, fileIdentityRef{}, fmt.Errorf("completion receipt %q uses legacy version 1, which is no longer supported (requires version %d with sidecar_sha256, sidecar_dev, and sidecar_ino)", displayPath, checkpoint.ResumePublishReceiptVersion)
+	switch {
+	case !d.imageReceipt.ok && d.snapReceipt.ok:
+		return nil, fmt.Errorf("image completion receipt missing; refusing single-snapshot-receipt recovery")
+	case !d.imageReceipt.ok:
+		return nil, fmt.Errorf("completion receipts missing: %w", fs.ErrNotExist)
+	case d.snapReceipt.ok && !bytes.Equal(raw, other):
+		return nil, fmt.Errorf("image and snapshot completion receipts are not byte-identical")
 	}
 	var r checkpoint.ResumePublishReceipt
-	if err := decodeStrictJSONWithSchema(data, resumePublishReceiptSchema, &r); err != nil {
-		return nil, nil, fileIdentityRef{}, fmt.Errorf("parsing completion receipt %q: %w", displayPath, err)
+	if err := decodeStrictJSONWithSchema(raw, resumePublishReceiptSchema, &r); err != nil {
+		var hdr struct { Version int }
+		if json.Unmarshal(raw, &hdr) == nil && hdr.Version == 1 {
+			return nil, fmt.Errorf("legacy version 1 completion receipt lacks sidecar identity")
+		}
+		return nil, fmt.Errorf("parsing completion receipt: %w", err)
 	}
-	return data, &r, fileIdentityRef{dev: dev, ino: ino, ok: true}, nil
+	if err := validateCompletionReceipt(&r, opts); err != nil {
+		return nil, err
+	}
+	return &r, nil
 }
 
 func validateCompletionReceipt(r *checkpoint.ResumePublishReceipt, opts CheckpointOpts) error {
@@ -244,9 +260,6 @@ func validateFilestoreExtents(extents []checkpoint.FilestoreExtent, sizeBytes ui
 }
 
 func validateFilestoreSidecarFromFile(snapDirFD int, snapshotDir string, tmpFile *os.File, tmpPath string, extentSnapshot bool, receipt *checkpoint.ResumePublishReceipt) (*checkpoint.FilestoreSidecar, error) {
-	if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("seeking filestore sidecar temp file %q: %w", tmpPath, err)
-	}
 	data, err := io.ReadAll(tmpFile)
 	if err != nil {
 		return nil, fmt.Errorf("reading filestore sidecar temp file %q: %w", tmpPath, err)

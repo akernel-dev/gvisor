@@ -15,16 +15,12 @@
 package sandbox
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
 	"path/filepath"
 
 	"golang.org/x/sys/unix"
-
-	"gvisor.dev/gvisor/pkg/cleanup"
-	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 )
 
 // ResumeCheckpointPublish completes host-side filestore manifest publication
@@ -72,93 +68,52 @@ func ResumeCheckpointPublish(imagePath string, opts CheckpointOpts) (published b
 		return false, fmt.Errorf("--resume-publish is not supported for GCS checkpoint directories")
 	}
 
-	imgReceiptPath := filepath.Join(imagePath, checkpoint.ImageResumePublishReceiptName)
-	snapReceiptPath := filepath.Join(opts.FilestoreSnapshotDir, checkpoint.SnapshotResumePublishReceiptName)
-	imgReceiptRaw, imgReceipt, imgReceiptID, err := readOptionalCompletionReceiptAt(imgDirFD, imgReceiptPath, checkpoint.ImageResumePublishReceiptName)
+	dirs := captureDirs{image: imgDirFD, snapshot: snapDirFD}
+	imgReceipt, err := dirs.readReceipts(imagePath, opts)
 	if err != nil {
-		return false, fmt.Errorf("validating image completion receipt: %w", err)
-	}
-	snapReceiptRaw, snapReceipt, snapReceiptID, err := readOptionalCompletionReceiptAt(snapDirFD, snapReceiptPath, checkpoint.SnapshotResumePublishReceiptName)
-	if err != nil {
-		return false, fmt.Errorf("validating snapshot completion receipt: %w", err)
-	}
-	if imgReceipt == nil {
-		if snapReceipt != nil {
-			return false, fmt.Errorf("image completion receipt %q is missing; refusing single-snapshot-receipt recovery", imgReceiptPath)
-		}
-		return false, fmt.Errorf("completion receipts missing from %q and %q: %w", imagePath, opts.FilestoreSnapshotDir, fs.ErrNotExist)
-	}
-	if opts.automatic && snapReceipt == nil {
-		return false, fmt.Errorf("missing private snapshot completion receipt")
-	}
-	if snapReceipt != nil && !bytes.Equal(imgReceiptRaw, snapReceiptRaw) {
-		return false, fmt.Errorf("image and snapshot completion receipts are not byte-identical")
-	}
-
-	finalPath := filepath.Join(opts.FilestoreSnapshotDir, "filestores.json")
-	tmpPath := filepath.Join(opts.FilestoreSnapshotDir, "filestores.json.tmp")
-	var finalSt, tmpSt unix.Stat_t
-	finalErr := unix.Fstatat(snapDirFD, "filestores.json", &finalSt, unix.AT_SYMLINK_NOFOLLOW)
-	if finalErr != nil && !errors.Is(finalErr, unix.ENOENT) {
-		return false, fmt.Errorf("checking existing filestore snapshot manifest %q: %w", finalPath, finalErr)
-	}
-	finalExists := finalErr == nil
-	tmpErr := unix.Fstatat(snapDirFD, "filestores.json.tmp", &tmpSt, unix.AT_SYMLINK_NOFOLLOW)
-	if tmpErr != nil && !errors.Is(tmpErr, unix.ENOENT) {
-		return false, fmt.Errorf("checking existing filestore snapshot temp manifest %q: %w", tmpPath, tmpErr)
-	}
-	tmpExists := tmpErr == nil
-
-	// Minimal legal resume state table:
-	//   1. (!finalExists && tmpExists): require byte-identical dual receipts.
-	//   2. (finalExists && !tmpExists): allow dual receipts or imgReceipt-only.
-	//   3. (finalExists && tmpExists):  require dual receipts AND same-inode regular hard-link alias.
-	staleHardlinkTmp := false
-	switch {
-	case !finalExists && tmpExists:
-		if snapReceipt == nil {
-			return false, fmt.Errorf("snapshot completion receipt %q is required before filestores.json is published", snapReceiptPath)
-		}
-	case finalExists && !tmpExists:
-		// Dual receipts or imgReceipt-only (post-snap-receipt-unlink crash).
-	case finalExists && tmpExists:
-		if snapReceipt == nil {
-			return false, fmt.Errorf("cannot recover coexisting filestores.json and filestores.json.tmp without both completion receipts")
-		}
-		if (finalSt.Mode&unix.S_IFMT) != unix.S_IFREG || (tmpSt.Mode&unix.S_IFMT) != unix.S_IFREG ||
-			finalSt.Dev != tmpSt.Dev || finalSt.Ino != tmpSt.Ino {
-			return false, fmt.Errorf("filestores.json %q and filestores.json.tmp %q are distinct files: %w", finalPath, tmpPath, fs.ErrExist)
-		}
-		staleHardlinkTmp = true
-	default:
-		return false, fmt.Errorf("neither %q nor %q exists: %w", finalPath, tmpPath, fs.ErrNotExist)
-	}
-
-	if err := validateCompletionReceipt(imgReceipt, opts); err != nil {
 		return false, err
 	}
 
-	// Open and validate the sidecar file (filestores.json.tmp pre-publish,
-	// filestores.json post-publish), verifying size, (dev, ino), SHA-256, and schema.
-	sidecarName, sidecarPath := "filestores.json.tmp", tmpPath
-	if finalExists {
-		sidecarName, sidecarPath = "filestores.json", finalPath
+	// The final name wins only if a coexisting temporary name is its
+	// hard link. Only a public final name with no temp permits one receipt.
+	finalPath := filepath.Join(cleanSnapDir, "filestores.json")
+	tmpPath := filepath.Join(cleanSnapDir, "filestores.json.tmp")
+	sidecarFile, sidecarStat, err := openRegularAtNoFollow(snapDirFD, "filestores.json", finalPath)
+	finalExists := err == nil
+	if errors.Is(err, fs.ErrNotExist) {
+		sidecarFile, sidecarStat, err = openRegularAtNoFollow(snapDirFD, "filestores.json.tmp", tmpPath)
 	}
-	sidecarFile, sidecarStat, err := openRegularAtNoFollow(snapDirFD, sidecarName, sidecarPath)
 	if err != nil {
-		return false, fmt.Errorf("invalid filestore sidecar %q: %w", sidecarPath, err)
+		return false, fmt.Errorf("opening filestore sidecar: %w", err)
 	}
-	closeSidecar := cleanup.Make(func() { _ = sidecarFile.Close() })
-	defer closeSidecar.Clean()
+	defer func() {
+		if sidecarFile != nil {
+			_ = sidecarFile.Close()
+		}
+	}()
+	sidecarPath := sidecarFile.Name()
+	id := identityOf(sidecarStat)
+	staleHardlinkTmp := false
+	if finalExists {
+		var tmp unix.Stat_t
+		err := unix.Fstatat(snapDirFD, "filestores.json.tmp", &tmp, unix.AT_SYMLINK_NOFOLLOW)
+		if err == nil {
+			if tmp.Mode&unix.S_IFMT != unix.S_IFREG || tmp.Dev != id.dev || tmp.Ino != id.ino {
+				return false, fmt.Errorf("%q and %q are distinct files: %w", finalPath, tmpPath, fs.ErrExist)
+			}
+			staleHardlinkTmp = true
+		} else if !errors.Is(err, unix.ENOENT) {
+			return false, fmt.Errorf("checking %q: %w", tmpPath, err)
+		}
+	}
+	if !dirs.snapReceipt.ok && (opts.automatic || !finalExists || staleHardlinkTmp) {
+		return false, fmt.Errorf("missing snapshot completion receipt for %q", sidecarPath)
+	}
 	if sidecarStat.Size() != imgReceipt.SidecarBytes {
 		return false, fmt.Errorf("filestore sidecar %q size %d does not match completion receipt %d", sidecarPath, sidecarStat.Size(), imgReceipt.SidecarBytes)
 	}
-	sidecarDev, sidecarIno, err := fileIdentity(sidecarFile)
-	if err != nil {
-		return false, fmt.Errorf("stating filestore sidecar %q: %w", sidecarPath, err)
-	}
-	if sidecarDev != imgReceipt.SidecarDev || sidecarIno != imgReceipt.SidecarIno {
-		return false, fmt.Errorf("filestore sidecar %q identity (%d:%d) does not match completion receipt (%d:%d)", sidecarPath, sidecarDev, sidecarIno, imgReceipt.SidecarDev, imgReceipt.SidecarIno)
+	if id.dev != imgReceipt.SidecarDev || id.ino != imgReceipt.SidecarIno {
+		return false, fmt.Errorf("filestore sidecar %q identity does not match completion receipt", sidecarPath)
 	}
 	sidecar, err := validateFilestoreSidecarFromFile(snapDirFD, opts.FilestoreSnapshotDir, sidecarFile, sidecarPath, opts.ExtentSnapshot, imgReceipt)
 	if err != nil {
@@ -176,15 +131,10 @@ func ResumeCheckpointPublish(imagePath string, opts CheckpointOpts) (published b
 	capturePath := filepath.Join(opts.FilestoreSnapshotDir, "capture.json")
 	captureTmpPath := filepath.Join(opts.FilestoreSnapshotDir, "capture.json.tmp")
 	if !opts.ExtentSnapshot {
-		if exists, err := existsAtNoFollow(snapDirFD, "capture.json"); err != nil {
-			return false, fmt.Errorf("checking %q: %w", capturePath, err)
-		} else if exists {
-			return false, fmt.Errorf("unexpected extent capture manifest %q for non-extent capture: %w", capturePath, fs.ErrExist)
-		}
-		if exists, err := existsAtNoFollow(snapDirFD, "capture.json.tmp"); err != nil {
-			return false, fmt.Errorf("checking %q: %w", captureTmpPath, err)
-		} else if exists {
-			return false, fmt.Errorf("unexpected extent capture temp manifest %q for non-extent capture: %w", captureTmpPath, fs.ErrExist)
+		for _, name := range []string{"capture.json", "capture.json.tmp"} {
+			if err := rejectMarkerAt(snapDirFD, name); err != nil {
+				return false, fmt.Errorf("unexpected extent manifest in %q: %w", cleanSnapDir, err)
+			}
 		}
 	} else {
 		snapshotID := sidecar.Filestores[0].Delta.Frozen.SnapshotID
@@ -215,30 +165,19 @@ func ResumeCheckpointPublish(imagePath string, opts CheckpointOpts) (published b
 		}
 	}
 
-	var pubErr error
 	if !finalExists {
 		if err := syncFilestoreSidecar(sidecarFile); err != nil {
 			return false, fmt.Errorf("failed to fsync filestores.json.tmp: %w", err)
 		}
-		closeSidecar.Release()
 		if err := sidecarFile.Close(); err != nil {
 			return false, fmt.Errorf("failed to close filestores.json.tmp: %w", err)
 		}
-		published, pubErr = publishFileAtFn(snapDirFD, "filestores.json.tmp", "filestores.json", tmpPath, finalPath)
-		if !published {
-			return false, fmt.Errorf("failed to rename filestores.json into place: %w", pubErr)
-		}
-	} else {
-		closeSidecar.Release()
-		_ = sidecarFile.Close()
-		published = true
-		if staleHardlinkTmp {
-			if err := unlinkIfSameIdentityAt(snapDirFD, "filestores.json.tmp", tmpPath, sidecarDev, sidecarIno); err != nil {
-				pubErr = errors.Join(pubErr, fmt.Errorf("removing stale hard-linked %q: %w", tmpPath, err))
-			}
-		}
+		sidecarFile = nil
+		return dirs.installSidecar(imagePath, &opts)
 	}
-
-	dirs := captureDirs{image: imgDirFD, snapshot: snapDirFD, imageReceipt: imgReceiptID, snapReceipt: snapReceiptID}
+	var pubErr error
+	if staleHardlinkTmp {
+		pubErr = unlinkIfSameIdentityAt(snapDirFD, "filestores.json.tmp", tmpPath, id.dev, id.ino)
+	}
 	return true, dirs.finishSidecar(imagePath, &opts, pubErr)
 }

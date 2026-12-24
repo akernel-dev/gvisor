@@ -270,8 +270,8 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		s.Checkpointed = true
 	}
 
-	if err := dirs.finishSidecar(imagePath, &opts, pubErr); err != nil {
-		return err
+	if pubErr != nil {
+		return pubErr
 	}
 	discardPending.Release()
 	return nil
@@ -475,9 +475,7 @@ func (dirs *captureDirs) publishSidecar(imagePath string, opts *CheckpointOpts, 
 			return false, fmt.Errorf("binding process image to filestore snapshot: %w", err)
 		}
 	}
-	final := filepath.Join(opts.FilestoreSnapshotDir, "filestores.json")
-	var pubErr error
-	published, pubErr = publishFileAtFn(dirs.snapshot, "filestores.json.tmp", "filestores.json", dirs.sidecar.Name(), final)
+	published, pubErr := dirs.installSidecar(imagePath, opts)
 	if !published {
 		if !opts.Resume {
 			if opt.ResumePublish != nil {
@@ -492,4 +490,15 @@ func (dirs *captureDirs) publishSidecar(imagePath string, opts *CheckpointOpts, 
 		return false, fmt.Errorf("failed to rename filestores.json into place: %w", pubErr)
 	}
 	return true, pubErr
+}
+
+// installSidecar is the only transition from a completed temporary
+// manifest to a visible capture, both on first publication and on retry.
+func (d *captureDirs) installSidecar(imagePath string, opts *CheckpointOpts) (bool, error) {
+	dir := opts.FilestoreSnapshotDir
+	published, err := publishFileAtFn(d.snapshot, "filestores.json.tmp", "filestores.json", filepath.Join(dir, "filestores.json.tmp"), filepath.Join(dir, "filestores.json"))
+	if !published {
+		return false, err
+	}
+	return true, d.finishSidecar(imagePath, opts, err)
 }

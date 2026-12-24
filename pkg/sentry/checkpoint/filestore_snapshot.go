@@ -23,6 +23,8 @@ import (
 	"os"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // PostCoreSaveError wraps an error writing auxiliary publication metadata
@@ -268,6 +270,11 @@ func WriteResumePublishReceipts(target *ResumePublishTarget, sidecarBytes int64,
 // It is defined here (rather than in pkg/sentry/state) so that both
 // pkg/sentry/kernel and pkg/sentry/state can use it without an import cycle.
 type FilestoreSnapshot struct {
+	// AllowCopy permits in-freeze copying when clone is unavailable.
+	AllowCopy bool
+	// Transient is set only for private online captures. The publisher
+	// synchronizes the completed output before installing the new head.
+	Transient bool
 	// SnapshotID requests a frozen ownership map for adjacent-snapshot publication.
 	SnapshotID string
 	// ID identifies the private MemoryFile to snapshot.
@@ -493,4 +500,44 @@ func FingerprintReaderAt(file io.ReaderAt, size int64) (string, error) {
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// ForEachData walks [start,end) of a stable sparse inode, skipping only known
+// holes. Callers use positioned I/O and a zero-initialized destination. When
+// seek is unsupported the remaining interval is ordinary data.
+func ForEachData(f *os.File, start, end int64, visit func(int64, int64) error) error {
+	for start < end {
+		data, err := unix.Seek(int(f.Fd()), start, unix.SEEK_DATA)
+		switch err {
+		case unix.ENXIO:
+			return nil
+		case unix.ENOSYS, unix.EINVAL, unix.EOPNOTSUPP:
+			return visit(start, end)
+		case nil:
+		default:
+			return err
+		}
+		if data >= end {
+			return nil
+		}
+		if data < start {
+			return fmt.Errorf("SEEK_DATA moved backwards")
+		}
+		hole, err := unix.Seek(int(f.Fd()), data, unix.SEEK_HOLE)
+		switch err {
+		case unix.ENOSYS, unix.EINVAL, unix.EOPNOTSUPP:
+			return visit(data, end)
+		case nil:
+		default:
+			return err
+		}
+		if hole <= data {
+			return fmt.Errorf("SEEK_HOLE did not advance")
+		}
+		if err := visit(data, min(hole, end)); err != nil {
+			return err
+		}
+		start = hole
+	}
+	return nil
 }

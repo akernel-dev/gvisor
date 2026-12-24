@@ -72,6 +72,8 @@ type State struct {
 // FilestoreSnapshotTarget identifies one filestore snapshot destination for
 // the Save RPC's FilePayload.
 type FilestoreSnapshotTarget struct {
+	// AllowCopy permits in-freeze copying when clone is unavailable.
+	AllowCopy  bool
 	SnapshotID string                `json:"snapshot_id,omitempty"`
 	ResourceID checkpoint.ResourceID `json:"resource_id"`
 	// Name is the artifact file name the destination will get in the
@@ -525,6 +527,8 @@ func setSaveOptsForLocalCheckpointFiles(o *SaveOpts, saveOpts *state.SaveOpts) e
 		destFile := saveOpts.OwnFilestoreFile(dest.ReleaseToFile("filestore snapshot dest"))
 		saveOpts.FilestoreSnapshots = append(saveOpts.FilestoreSnapshots, checkpoint.FilestoreSnapshot{
 			SnapshotID: t.SnapshotID,
+			AllowCopy:  t.AllowCopy,
+			Transient:  t.AllowCopy && o.Resume,
 			ID:         t.ResourceID,
 			Name:       t.Name,
 			Dest:       destFile,
@@ -649,7 +653,7 @@ func (s *State) finishResume(staged string, resumeErr error) error {
 
 // preSave is called before saving the kernel.
 func preSave(k *kernel.Kernel, o *state.SaveOpts, execOpts *SaveRestoreExecOpts) error {
-	if err := k.ValidateSave(k.SupervisorContext(), &kernel.SaveOpts{
+	if err := k.PrepareSave(k.SupervisorContext(), &kernel.SaveOpts{
 		MemoryDelta:                    o.MemoryDelta,
 		MemoryGeneration:               o.MemoryGeneration,
 		MemoryParent:                   o.MemoryParent,

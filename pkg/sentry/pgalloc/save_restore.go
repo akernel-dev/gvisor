@@ -262,6 +262,12 @@ func (f *MemoryFile) BeginSaveWindow() {
 // the backing file and dst must be on a filesystem supporting reflink
 // (e.g. XFS/btrfs); otherwise this fails loudly (EOPNOTSUPP/EXDEV).
 func (f *MemoryFile) SnapshotToFd(dst *os.File, snapshotID string) (size uint64, fingerprint string, delta *checkpoint.FilestoreDelta, err error) {
+	return f.SnapshotToFdWithFallback(dst, snapshotID, false, false)
+}
+
+// SnapshotToFdWithFallback keeps the live file quiescent until a complete
+// frozen copy exists, even when the filesystem cannot clone the inode.
+func (f *MemoryFile) SnapshotToFdWithFallback(dst *os.File, snapshotID string, allowCopy, transient bool) (size uint64, fingerprint string, delta *checkpoint.FilestoreDelta, err error) {
 	if f.file == nil {
 		return 0, "", nil, fmt.Errorf("MemoryFile %p has no backing file to snapshot", f)
 	}
@@ -278,11 +284,44 @@ func (f *MemoryFile) SnapshotToFd(dst *os.File, snapshotID string) (size uint64,
 	}
 	started := time.Now()
 	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, dst.Fd(), unix.FICLONE, f.file.Fd()); errno != 0 {
-		return 0, "", nil, fmt.Errorf("FICLONE of filestore backing file to snapshot failed (%w); --filestore-snapshot-dir requires a reflink-capable filesystem (e.g. XFS) for both the backing filestore and the snapshot directory", errno)
+		if !allowCopy || (errno != unix.EXDEV && errno != unix.EOPNOTSUPP && errno != unix.ENOTTY && errno != unix.ENOSYS && errno != unix.EINVAL) {
+			return 0, "", nil, fmt.Errorf("FICLONE of filestore backing file to snapshot failed: %w", errno)
+		}
+		info, err := f.file.Stat()
+		if err != nil {
+			return 0, "", nil, err
+		}
+		// Preserve holes for sparse overlays, including cleared local ranges.
+		if err := dst.Truncate(0); err != nil {
+			return 0, "", nil, err
+		}
+		if err := dst.Truncate(info.Size()); err != nil {
+			return 0, "", nil, err
+		}
+		buf := make([]byte, 256<<10)
+		err = checkpoint.ForEachData(f.file, 0, info.Size(), func(off, end int64) error {
+			for off < end {
+				b := buf[:min(int64(len(buf)), end-off)]
+				if _, err := f.file.ReadAt(b, off); err != nil {
+					return err
+				}
+				if _, err := dst.WriteAt(b, off); err != nil {
+					return err
+				}
+				off += int64(len(b))
+			}
+			return nil
+		})
+		if err != nil {
+			return 0, "", nil, err
+		}
+		log.Infof("Filestore freeze used buffered copy: %d bytes", info.Size())
 	}
 	cloned := time.Now()
-	if err := dst.Sync(); err != nil {
-		return 0, "", nil, fmt.Errorf("failed to fsync filestore snapshot: %w", err)
+	if !transient {
+		if err := dst.Sync(); err != nil {
+			return 0, "", nil, fmt.Errorf("failed to fsync filestore snapshot: %w", err)
+		}
 	}
 	synced := time.Now()
 	fi, err := dst.Stat()

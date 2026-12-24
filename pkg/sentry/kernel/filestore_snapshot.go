@@ -29,6 +29,17 @@ import (
 // tracking state and mounted private filestores before state.SaveOpts.Save
 // pauses or stops the sandbox. It is read-only and has no side effects.
 func (k *Kernel) ValidateSave(ctx context.Context, opts *SaveOpts, havePagesFile bool, fsOpts *FSSaveOpts) error {
+	return k.validateSave(ctx, opts, havePagesFile, fsOpts, false)
+}
+
+// PrepareSave validates the complete request before starting any writeback.
+// An online first capture can have a large dirty upper. Flush the accumulated
+// writes before pausing tasks so that FICLONE waits only for recent writes.
+func (k *Kernel) PrepareSave(ctx context.Context, opts *SaveOpts, havePagesFile bool, fsOpts *FSSaveOpts) error {
+	return k.validateSave(ctx, opts, havePagesFile, fsOpts, true)
+}
+
+func (k *Kernel) validateSave(ctx context.Context, opts *SaveOpts, havePagesFile bool, fsOpts *FSSaveOpts, prepare bool) error {
 	if opts == nil {
 		return nil
 	}
@@ -99,7 +110,10 @@ func (k *Kernel) ValidateSave(ctx context.Context, opts *SaveOpts, havePagesFile
 			if err := unix.Fstat(int(s.Dest.Fd()), &dstSt); err != nil {
 				return fmt.Errorf("snapshotting filestore %+v failed: stating snapshot destination: %w", s.ID, err)
 			}
-			if srcSt.Dev != dstSt.Dev {
+			if srcSt.Dev == dstSt.Dev && srcSt.Ino == dstSt.Ino {
+				return fmt.Errorf("snapshot target aliases its live filestore")
+			}
+			if srcSt.Dev != dstSt.Dev && !s.AllowCopy {
 				return fmt.Errorf("snapshotting filestore %+v failed: destination is on a different filesystem from backing file: %w", s.ID, unix.EXDEV)
 			}
 			if s.SnapshotID != "" && !mf.UsesLazyFilestore() {
@@ -145,6 +159,15 @@ func (k *Kernel) ValidateSave(ctx context.Context, opts *SaveOpts, havePagesFile
 			return fmt.Errorf("no checkpointable filesystems")
 		}
 	}
+	if prepare && opts.Resume && opts.MemoryParent == "" {
+		for _, s := range opts.FilestoreSnapshots {
+			if s.AllowCopy {
+				if err := privateMFs[s.ID].File().Sync(); err != nil {
+					return fmt.Errorf("flushing live filestore: %w", err)
+				}
+			}
+		}
+	}
 	return nil
 }
 
@@ -174,7 +197,7 @@ func (k *Kernel) snapshotFilestores(mfsToSave map[checkpoint.ResourceID]*pgalloc
 		if mf == nil {
 			return nil, fmt.Errorf("filestore snapshot target %+v has no matching private memory file; the caller's mount enumeration is inconsistent with the sandbox's", s.ID)
 		}
-		size, fp, delta, err := mf.SnapshotToFd(s.Dest, s.SnapshotID)
+		size, fp, delta, err := mf.SnapshotToFdWithFallback(s.Dest, s.SnapshotID, s.AllowCopy, s.Transient)
 		if err != nil {
 			return nil, fmt.Errorf("snapshotting filestore %+v failed: %w", s.ID, err)
 		}

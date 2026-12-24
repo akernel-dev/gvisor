@@ -16,6 +16,7 @@ package sandbox
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -102,10 +103,6 @@ func TestResumeCheckpointPublishValidation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		extentPub := ""
-		if extent {
-			extentPub = "external"
-		}
 		receipt := &checkpoint.ResumePublishReceipt{
 			Version:                    checkpoint.ResumePublishReceiptVersion,
 			CaptureID:                  "cap-valid",
@@ -114,7 +111,6 @@ func TestResumeCheckpointPublishValidation(t *testing.T) {
 			ContainerCreatedAtUnixNano: 1700000000111222333,
 			SandboxStartTimeUnixNano:   1700000000444555666,
 			ExtentMode:                 extent,
-			ExtentPublisher:            extentPub,
 			SnapshotID:                 snapID,
 			ImageFiles:                 imageFiles,
 			SnapshotFiles:              map[string]int64{"filestore-0": 6},
@@ -526,74 +522,19 @@ func TestResumeCheckpointPublishValidation(t *testing.T) {
 			mutate: func(t *testing.T, _, _ string, _ *checkpoint.ResumePublishReceipt) {},
 		},
 		{
-			name:   "invalid_extent_publisher_bogus",
+			name:   "retired_publisher_field",
 			extent: true,
 			mutate: func(t *testing.T, imgDir, snapDir string, r *checkpoint.ResumePublishReceipt) {
-				bad := *r
-				bad.ExtentPublisher = "bogus"
-				writeTestReceipts(t, imgDir, snapDir, &bad)
-			},
-		},
-		{
-			name:   "non_extent_with_extent_publisher_standalone",
-			extent: false,
-			mutate: func(t *testing.T, imgDir, snapDir string, r *checkpoint.ResumePublishReceipt) {
-				bad := *r
-				bad.ExtentPublisher = "standalone"
-				writeTestReceipts(t, imgDir, snapDir, &bad)
-			},
-		},
-		{
-			name:   "non_extent_with_extent_publisher_external",
-			extent: false,
-			mutate: func(t *testing.T, imgDir, snapDir string, r *checkpoint.ResumePublishReceipt) {
-				bad := *r
-				bad.ExtentPublisher = "external"
-				writeTestReceipts(t, imgDir, snapDir, &bad)
-			},
-		},
-		{
-			name:   "receipt_null_extent_publisher",
-			extent: true,
-			mutate: func(t *testing.T, imgDir, snapDir string, _ *checkpoint.ResumePublishReceipt) {
-				p1 := filepath.Join(imgDir, checkpoint.ImageResumePublishReceiptName)
-				b, err := os.ReadFile(p1)
+				b, err := json.Marshal(r)
 				if err != nil {
 					t.Fatal(err)
 				}
-				bad := bytes.Replace(b, []byte(`"extent_publisher":"external"`), []byte(`"extent_publisher":null`), 1)
-				if bytes.Equal(b, bad) {
-					t.Fatal("failed to replace extent_publisher in receipt")
+				b = append([]byte(`{"extent_publisher":"external",`), b[1:]...)
+				for _, path := range []string{filepath.Join(imgDir, checkpoint.ImageResumePublishReceiptName), filepath.Join(snapDir, checkpoint.SnapshotResumePublishReceiptName)} {
+					if err := os.WriteFile(path, b, 0600); err != nil {
+						t.Fatal(err)
+					}
 				}
-				_ = os.WriteFile(p1, bad, 0600)
-				_ = os.WriteFile(filepath.Join(snapDir, checkpoint.SnapshotResumePublishReceiptName), bad, 0600)
-			},
-		},
-		{
-			name:   "receipt_wrong_case_key_Extent_Publisher",
-			extent: true,
-			mutate: func(t *testing.T, imgDir, snapDir string, _ *checkpoint.ResumePublishReceipt) {
-				p1 := filepath.Join(imgDir, checkpoint.ImageResumePublishReceiptName)
-				b, err := os.ReadFile(p1)
-				if err != nil {
-					t.Fatal(err)
-				}
-				bad := bytes.Replace(b, []byte(`"extent_publisher"`), []byte(`"Extent_Publisher"`), 1)
-				if bytes.Equal(b, bad) {
-					t.Fatal("failed to replace extent_publisher key case in receipt")
-				}
-				_ = os.WriteFile(p1, bad, 0600)
-				_ = os.WriteFile(filepath.Join(snapDir, checkpoint.SnapshotResumePublishReceiptName), bad, 0600)
-			},
-		},
-		{
-			name:      "standalone_extent_with_memory_delta",
-			extent:    true,
-			deltaJSON: `{"generation":"G1","main_logical_bytes":4096}` + "\n",
-			mutate: func(t *testing.T, imgDir, snapDir string, r *checkpoint.ResumePublishReceipt) {
-				bad := *r
-				bad.ExtentPublisher = "standalone"
-				writeTestReceipts(t, imgDir, snapDir, &bad)
 			},
 		},
 	}

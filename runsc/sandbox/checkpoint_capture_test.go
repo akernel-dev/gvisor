@@ -106,26 +106,14 @@ func TestExtentImageManifestWriteFailure(t *testing.T) {
 	}
 }
 
-func TestExtentPublisher(t *testing.T) {
-	s := &Sandbox{FlatFilestoreOrigin: true}
-	opts := CheckpointOpts{ExtentSnapshot: true, ExtentPublisher: "standalone", SkipFilestorePages: true, FilestoreSnapshotDir: t.TempDir(), FilestoreSnapshotFiles: make([]*os.File, 1), FilestoreSnapshotTargets: []checkpoint.ResourceID{{Path: "/"}}}
-	if err := s.validateExtentPublisher(opts); err != nil {
+func TestExtentCaptureLayout(t *testing.T) {
+	opts := CheckpointOpts{ExtentSnapshot: true, SkipFilestorePages: true, FilestoreSnapshotDir: t.TempDir(), FilestoreSnapshotFiles: make([]*os.File, 1), FilestoreSnapshotTargets: []checkpoint.ResourceID{{Path: "/"}}}
+	if err := validateExtentCapture(opts); err != nil {
 		t.Fatal(err)
 	}
-	if err := (&Sandbox{}).validateExtentPublisher(opts); err == nil {
-		t.Fatal("accepted missing lazy origin")
-	}
-	for _, parent := range []string{"", "G0"} {
-		opts.MemoryParent = parent
-		opts.MemoryGeneration = "G1"
-		opts.ExtentPublisher = "standalone"
-		if err := s.validateExtentPublisher(opts); err == nil {
-			t.Fatal("accepted tracked standalone capture")
-		}
-		opts.ExtentPublisher = "external"
-		if err := (&Sandbox{}).validateExtentPublisher(opts); err != nil {
-			t.Fatalf("sandboxd capture: %v", err)
-		}
+	opts.FilestoreSnapshotTargets[0].Path = "/other"
+	if err := validateExtentCapture(opts); err == nil {
+		t.Fatal("accepted a non-root extent capture")
 	}
 }
 
@@ -884,16 +872,15 @@ func TestCheckpointPostPublishFailurePreservesVisibleGeneration(t *testing.T) {
 					t.Fatal(err)
 				}
 				writeTestReceipts(t, imgDir, snapDir, &checkpoint.ResumePublishReceipt{
-					Version:         checkpoint.ResumePublishReceiptVersion,
-					CaptureID:       "cap-post",
-					SandboxID:       "sb",
-					ContainerID:     "c",
-					ExtentMode:      true,
-					ExtentPublisher: "external",
-					SnapshotID:      "SNAP-POST",
-					ImageFiles:      map[string]int64{"checkpoint.img": 5},
-					SnapshotFiles:   map[string]int64{"filestore-0": 2},
-					SidecarBytes:    tmpInfo.Size(),
+					Version:       checkpoint.ResumePublishReceiptVersion,
+					CaptureID:     "cap-post",
+					SandboxID:     "sb",
+					ContainerID:   "c",
+					ExtentMode:    true,
+					SnapshotID:    "SNAP-POST",
+					ImageFiles:    map[string]int64{"checkpoint.img": 5},
+					SnapshotFiles: map[string]int64{"filestore-0": 2},
+					SidecarBytes:  tmpInfo.Size(),
 				})
 
 				syncCalls := 0

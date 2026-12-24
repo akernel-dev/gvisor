@@ -235,7 +235,6 @@ func TestCheckpointStoppingPostCoreAuxiliaryFailurePreservesCore(t *testing.T) {
 			ContainerCreatedAtUnixNano: o.ResumePublish.ContainerCreatedAtUnixNano,
 			SandboxStartTimeUnixNano:   o.ResumePublish.SandboxStartTimeUnixNano,
 			ExtentMode:                 o.ResumePublish.ExtentMode,
-			ExtentPublisher:            o.ResumePublish.ExtentPublisher,
 			SnapshotID:                 o.ResumePublish.SnapshotID,
 			ImageReceipt:               imgReceiptFile,
 			SnapshotReceipt:            os.NewFile(uintptr(snapDupFD), "snap-receipt"),

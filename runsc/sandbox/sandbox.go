@@ -264,10 +264,6 @@ type Sandbox struct {
 	// Restored will be true when the sandbox has been restored.
 	Restored bool `json:"restored"`
 
-	// FlatFilestoreOrigin records the restore-time baseline, which may
-	// differ from the configuration of a subsequent checkpoint command.
-	FlatFilestoreOrigin bool `json:"flatFilestoreOrigin,omitempty"`
-
 	// savingsMu protects the cached time saved by restoration.
 	savingsMu sync.Mutex `nojson:"true"`
 
@@ -685,7 +681,6 @@ func (s *Sandbox) RestoreWithFiles(conf *config.Config, spec *specs.Spec, cid st
 		}
 		return fmt.Errorf("restoring container %q: %w", cid, err)
 	}
-	s.FlatFilestoreOrigin = opt.FilestoreBaselineFile || conf.FilestoreLazyRestore == config.RestoreLazy
 	s.Restored = true
 	return nil
 }

@@ -65,7 +65,6 @@ type CheckpointOpts struct {
 	// written to FilestoreSidecarFile and renamed into place on success.
 	// Requires SkipFilestorePages.
 	ExtentSnapshot           bool
-	ExtentPublisher          string
 	FilestoreSnapshotDir     string
 	FilestoreSnapshotTargets []checkpoint.ResourceID
 	FilestoreSnapshotFiles   []*os.File
@@ -246,7 +245,7 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 	if identityErr != nil {
 		return identityErr
 	}
-	if err := s.validateExtentPublisher(opts); err != nil {
+	if err := validateExtentCapture(opts); err != nil {
 		return err
 	}
 
@@ -346,21 +345,14 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 			} else if exists {
 				return fmt.Errorf("resume-publish receipt %q already exists: %w", snapReceiptPath, fs.ErrExist)
 			}
+		}
+		if !opts.Resume || opts.automatic {
 			if exists, err := existsAtNoFollow(pinnedImgDirFD, checkpointGCSOptsFileName); err != nil {
 				return fmt.Errorf("checking %q: %w", checkpointGCSOptsFileName, err)
 			} else if exists {
 				return fmt.Errorf("--filestore-snapshot-dir is not supported with the checkpoint gofer")
 			}
-			if err := checkStoppingImageDirClean(pinnedImgDirFD, imagePath, pinnedSnapDirFD, nestedFilestores, opts.ExtentPublisher == "standalone"); err != nil {
-				return err
-			}
-		} else if opts.ExtentPublisher == "standalone" {
-			if exists, err := existsAtNoFollow(pinnedImgDirFD, checkpointGCSOptsFileName); err != nil {
-				return fmt.Errorf("checking %q: %w", checkpointGCSOptsFileName, err)
-			} else if exists {
-				return fmt.Errorf("--filestore-snapshot-dir is not supported with the checkpoint gofer")
-			}
-			if err := checkStoppingImageDirClean(pinnedImgDirFD, imagePath, pinnedSnapDirFD, false, true); err != nil {
+			if err := checkStoppingImageDirClean(pinnedImgDirFD, imagePath, pinnedSnapDirFD, nestedFilestores, opts.automatic); err != nil {
 				return err
 			}
 		}
@@ -458,15 +450,8 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 			opt.FilePayload.Files = append(opt.FilePayload.Files, snapReceiptFile)
 
 			var extentSnapshotID string
-			var extentPublisher string
 			if opts.ExtentSnapshot {
-				if len(opt.FilestoreSnapshot) > 0 {
-					extentSnapshotID = opt.FilestoreSnapshot[0].SnapshotID
-				}
-				extentPublisher = opts.ExtentPublisher
-				if extentPublisher == "" {
-					extentPublisher = "external"
-				}
+				extentSnapshotID = opt.FilestoreSnapshot[0].SnapshotID
 			}
 			var createdAtNano, startTimeNano int64
 			if !opts.ContainerCreatedAt.IsZero() {
@@ -482,7 +467,6 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 				ContainerCreatedAtUnixNano: createdAtNano,
 				SandboxStartTimeUnixNano:   startTimeNano,
 				ExtentMode:                 opts.ExtentSnapshot,
-				ExtentPublisher:            extentPublisher,
 				SnapshotID:                 extentSnapshotID,
 				ImageReceiptFDIndex:        imgReceiptIdx,
 				SnapshotReceiptFDIndex:     snapReceiptIdx,

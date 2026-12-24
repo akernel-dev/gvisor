@@ -114,6 +114,7 @@ func (s *Sandbox) resumeStop(work, cid, path string, provider sourceSpec, opts *
 	} else if provider.Version != 0 {
 		return 0, fmt.Errorf("unexpected copy sources on stopping replay")
 	}
+	opts.automatic = true
 	opts.MemoryGeneration = intent.Generation
 	opts.MemoryParent = intent.Parent
 	opts.FilestoreSnapshotDir = filepath.Join(work, "frozen")

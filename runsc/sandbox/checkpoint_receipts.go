@@ -95,14 +95,6 @@ func validateCompletionReceipt(r *checkpoint.ResumePublishReceipt, opts Checkpoi
 	if !r.ExtentMode && r.SnapshotID != "" {
 		return fmt.Errorf("non-extent completion receipt %q must not specify snapshot_id", r.CaptureID)
 	}
-	switch r.ExtentPublisher {
-	case "", "external", "standalone":
-	default:
-		return fmt.Errorf("completion receipt %q has invalid extent_publisher %q", r.CaptureID, r.ExtentPublisher)
-	}
-	if !r.ExtentMode && r.ExtentPublisher != "" {
-		return fmt.Errorf("non-extent completion receipt %q must not specify extent_publisher", r.CaptureID)
-	}
 	if r.SidecarBytes <= 0 {
 		return fmt.Errorf("completion receipt %q has invalid sidecar_bytes %d", r.CaptureID, r.SidecarBytes)
 	}
@@ -129,9 +121,6 @@ func validateCompletionReceipt(r *checkpoint.ResumePublishReceipt, opts Checkpoi
 	if hasDelta {
 		if !hasMeta || !hasPages || deltaSize <= 0 {
 			return fmt.Errorf("completion receipt %q has invalid memory-delta.json entry", r.CaptureID)
-		}
-		if r.ExtentPublisher == "standalone" {
-			return fmt.Errorf("standalone extent completion receipt %q must not include memory-delta.json", r.CaptureID)
 		}
 		wantCount++
 	}
@@ -413,7 +402,7 @@ func openAndValidateCheckpointImageFiles(imgDirFD int, imagePath string, snapDir
 			continue
 		}
 		if strictImageDir {
-			return nil, nil, fmt.Errorf("unexpected extra entry %q in image directory %q for standalone extent publication", name, imagePath)
+			return nil, nil, fmt.Errorf("unexpected extra entry %q in image directory %q for private capture", name, imagePath)
 		}
 		if isCheckpointImageArtifactName(name) {
 			return nil, nil, fmt.Errorf("unexpected checkpoint artifact %q in image directory %q", name, imagePath)

@@ -87,21 +87,7 @@ func syncDirFD(dirFD int, displayDir string) error {
 	return nil
 }
 
-// validateExtentPublisher distinguishes the standalone flat-image tool from
-// external consumers (including sandboxd) that compose tracked generations.
-func (s *Sandbox) validateExtentPublisher(opts CheckpointOpts) error {
-	switch opts.ExtentPublisher {
-	case "", "external":
-	case "standalone":
-		if !opts.ExtentSnapshot || !s.FlatFilestoreOrigin {
-			return fmt.Errorf("standalone extent publication requires an extent capture and a lazy flat filestore origin")
-		}
-		if opts.MemoryGeneration != "" || opts.MemoryParent != "" {
-			return fmt.Errorf("standalone extent publication requires a complete process image without memory tracking metadata")
-		}
-	default:
-		return fmt.Errorf("unknown filestore extent publisher %q", opts.ExtentPublisher)
-	}
+func validateExtentCapture(opts CheckpointOpts) error {
 	if opts.ExtentSnapshot && (opts.FilestoreSnapshotDir == "" || !opts.SkipFilestorePages || len(opts.FilestoreSnapshotFiles) != 1 || len(opts.FilestoreSnapshotTargets) != 1 || opts.FilestoreSnapshotTargets[0].Path != "/" || len(opts.SplitFSCheckpointPaths) != 0) {
 		return fmt.Errorf("extent publication requires one root filestore snapshot and a local process image")
 	}

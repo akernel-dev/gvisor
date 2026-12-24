@@ -447,7 +447,7 @@ func checkStoppingImageDirClean(imgDirFD int, imagePath string, snapDirFD int, a
 	for _, entry := range entries {
 		name := entry.Name()
 		if strictEmpty {
-			return fmt.Errorf("image directory %q must be empty for standalone extent publication (found %q): %w", imagePath, name, fs.ErrExist)
+			return fmt.Errorf("image directory %q must be empty for private capture (found %q): %w", imagePath, name, fs.ErrExist)
 		}
 		if isCheckpointImageArtifactName(name) {
 			if allowNestedFilestores && name == nestedFilestoreSubdirName {

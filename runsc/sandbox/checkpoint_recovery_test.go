@@ -40,7 +40,7 @@ func TestResumePublishHardExitSubprocess(t *testing.T) {
 	if stage := os.Getenv("RUNSC_TEST_HARD_EXIT_STAGE"); stage != "" {
 		imgDir := os.Getenv("RUNSC_TEST_IMG_DIR")
 		snapDir := os.Getenv("RUNSC_TEST_SNAP_DIR")
-		standalone := os.Getenv("RUNSC_TEST_STANDALONE") == "1"
+		private := os.Getenv("RUNSC_TEST_PRIVATE") == "1"
 		extent := os.Getenv("RUNSC_TEST_EXTENT") != "0"
 
 		sb := startFakeCheckpointControlServer(t, &containerManager{
@@ -49,7 +49,6 @@ func TestResumePublishHardExitSubprocess(t *testing.T) {
 			},
 		})
 		sb.ID = "sb-hard-exit"
-		sb.FlatFilestoreOrigin = standalone
 
 		origPub := publishFileAtFn
 		origRenameat2 := renameat2AtNoReplace
@@ -107,25 +106,25 @@ func TestResumePublishHardExitSubprocess(t *testing.T) {
 			FilestoreSnapshotFiles:   []*os.File{fsFile},
 			FilestoreSidecarFile:     tmpFile,
 		}
-		if standalone {
-			opts.ExtentPublisher = "standalone"
+		if private {
+			opts.automatic = true
 		}
 		_ = sb.Checkpoint(&config.Config{}, "c", imgDir, opts)
 		os.Exit(99)
 	}
 
 	for _, tc := range []struct {
-		name       string
-		stage      string
-		extent     bool
-		standalone bool
+		name    string
+		stage   string
+		extent  bool
+		private bool
 	}{
 		{name: "extent_before_rename", stage: "before-rename", extent: true},
 		{name: "extent_post_link_before_unlink", stage: "post-link-before-unlink", extent: true},
 		{name: "extent_after_rename_before_sync", stage: "after-rename-before-sync", extent: true},
 		{name: "extent_between_receipt_unlinks", stage: "between-receipt-unlinks", extent: true},
-		{name: "standalone_before_rename", stage: "before-rename", extent: true, standalone: true},
-		{name: "standalone_after_rename_before_sync", stage: "after-rename-before-sync", extent: true, standalone: true},
+		{name: "private_before_rename", stage: "before-rename", extent: true, private: true},
+		{name: "private_after_rename_before_sync", stage: "after-rename-before-sync", extent: true, private: true},
 		{name: "non_extent_between_receipt_unlinks", stage: "between-receipt-unlinks", extent: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -137,8 +136,8 @@ func TestResumePublishHardExitSubprocess(t *testing.T) {
 				"RUNSC_TEST_IMG_DIR="+imgDir,
 				"RUNSC_TEST_SNAP_DIR="+snapDir,
 			)
-			if tc.standalone {
-				env = append(env, "RUNSC_TEST_STANDALONE=1")
+			if tc.private {
+				env = append(env, "RUNSC_TEST_PRIVATE=1")
 			}
 			if !tc.extent {
 				env = append(env, "RUNSC_TEST_EXTENT=0")
@@ -153,6 +152,7 @@ func TestResumePublishHardExitSubprocess(t *testing.T) {
 			published, rerr := ResumeCheckpointPublish(imgDir, CheckpointOpts{
 				FilestoreSnapshotDir: snapDir,
 				ExtentSnapshot:       tc.extent,
+				automatic:            tc.private,
 				ExpectedSandboxID:    "sb-hard-exit",
 				ExpectedContainerID:  "c",
 			})
@@ -175,8 +175,8 @@ func TestResumePublishHardExitSubprocess(t *testing.T) {
 			if tc.extent {
 				assertCaptureJSONMatchesDisk(t, snapDir, imgDir, false)
 			}
-			if tc.standalone {
-				// Match standalone publisher's strict exact-image-fileset contract.
+			if tc.private {
+				// Match private capture's strict exact-image-fileset contract.
 				entries, err := os.ReadDir(imgDir)
 				if err != nil {
 					t.Fatal(err)
@@ -187,11 +187,11 @@ func TestResumePublishHardExitSubprocess(t *testing.T) {
 				}
 				for _, want := range []string{"checkpoint.img", "pages_meta.img", "pages.img"} {
 					if !got[want] {
-						t.Fatalf("missing %q in standalone imgDir %v", want, got)
+						t.Fatalf("missing %q in private imgDir %v", want, got)
 					}
 				}
 				if len(got) != 3 {
-					t.Fatalf("unexpected entries in standalone imgDir: %v", got)
+					t.Fatalf("unexpected entries in private imgDir: %v", got)
 				}
 			}
 		})

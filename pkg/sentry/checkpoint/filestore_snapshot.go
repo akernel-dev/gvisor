@@ -98,7 +98,6 @@ type ResumePublishReceipt struct {
 	ContainerCreatedAtUnixNano int64            `json:"container_created_at_unix_nano"`
 	SandboxStartTimeUnixNano   int64            `json:"sandbox_start_time_unix_nano"`
 	ExtentMode                 bool             `json:"extent_mode"`
-	ExtentPublisher            string           `json:"extent_publisher,omitempty"`
 	SnapshotID                 string           `json:"snapshot_id,omitempty"`
 	ImageFiles                 map[string]int64 `json:"image_files"`
 	SnapshotFiles              map[string]int64 `json:"snapshot_files"`
@@ -117,7 +116,6 @@ type ResumePublishTarget struct {
 	ContainerCreatedAtUnixNano int64
 	SandboxStartTimeUnixNano   int64
 	ExtentMode                 bool
-	ExtentPublisher            string
 	SnapshotID                 string
 	ImageReceipt               *os.File
 	SnapshotReceipt            *os.File
@@ -213,7 +211,6 @@ func WriteResumePublishReceipts(target *ResumePublishTarget, sidecarBytes int64,
 		ContainerCreatedAtUnixNano: target.ContainerCreatedAtUnixNano,
 		SandboxStartTimeUnixNano:   target.SandboxStartTimeUnixNano,
 		ExtentMode:                 target.ExtentMode,
-		ExtentPublisher:            target.ExtentPublisher,
 		SnapshotID:                 target.SnapshotID,
 		ImageFiles:                 make(map[string]int64, len(target.ImageStatFiles)),
 		SnapshotFiles:              make(map[string]int64, len(target.SnapshotStatFiles)),

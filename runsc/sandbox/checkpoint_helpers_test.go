@@ -229,7 +229,6 @@ func simulateSentrySaveFiles(o *control.SaveOpts, attempt int, extent bool) erro
 				ContainerCreatedAtUnixNano: o.ResumePublish.ContainerCreatedAtUnixNano,
 				SandboxStartTimeUnixNano:   o.ResumePublish.SandboxStartTimeUnixNano,
 				ExtentMode:                 o.ResumePublish.ExtentMode,
-				ExtentPublisher:            o.ResumePublish.ExtentPublisher,
 				SnapshotID:                 o.ResumePublish.SnapshotID,
 				ImageReceipt:               os.NewFile(uintptr(imgDup), "img-receipt"),
 				SnapshotReceipt:            os.NewFile(uintptr(snapDup), "snap-receipt"),

@@ -62,7 +62,6 @@ var (
 			"container_created_at_unix_nano": jsonScalarNonNull,
 			"sandbox_start_time_unix_nano":   jsonScalarNonNull,
 			"extent_mode":                    jsonScalarNonNull,
-			"extent_publisher":               jsonScalarNonNull,
 			"snapshot_id":                    jsonScalarNonNull,
 			"image_files":                    jsonStringIntMap,
 			"snapshot_files":                 jsonStringIntMap,

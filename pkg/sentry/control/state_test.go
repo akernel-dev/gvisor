@@ -296,7 +296,6 @@ func TestResumePublishOptsValidation(t *testing.T) {
 			ContainerCreatedAtUnixNano: 1700000000123456789,
 			SandboxStartTimeUnixNano:   1700000000987654321,
 			ExtentMode:                 true,
-			ExtentPublisher:            "external",
 			SnapshotID:                 "SNAP-1",
 			ImageReceiptFDIndex:        imgReceiptIdx,
 			SnapshotReceiptFDIndex:     snapReceiptIdx,
@@ -366,7 +365,7 @@ func TestResumePublishOptsValidation(t *testing.T) {
 			r.ContainerCreatedAtUnixNano != 1700000000123456789 ||
 			r.SandboxStartTimeUnixNano != 1700000000987654321 ||
 			!r.ExtentMode ||
-			r.ExtentPublisher != "external" ||
+
 			r.SnapshotID != "SNAP-1" {
 			t.Fatalf("unexpected receipt header: %+v", r)
 		}
@@ -390,7 +389,7 @@ func TestResumePublishOptsValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("valid-stopping-standalone-extent", func(t *testing.T) {
+	t.Run("valid-stopping-untracked-extent", func(t *testing.T) {
 		before := countFDs()
 		o := &SaveOpts{
 			Resume:        false,
@@ -420,7 +419,6 @@ func TestResumePublishOptsValidation(t *testing.T) {
 			SandboxID:              "sb-std",
 			ContainerID:            "c-std",
 			ExtentMode:             true,
-			ExtentPublisher:        "standalone",
 			SnapshotID:             "SNAP-STD",
 			ImageReceiptFDIndex:    imgReceiptIdx,
 			SnapshotReceiptFDIndex: snapReceiptIdx,
@@ -465,8 +463,8 @@ func TestResumePublishOptsValidation(t *testing.T) {
 		if err := json.Unmarshal(imgBytes, &r); err != nil {
 			t.Fatalf("unmarshal receipt: %v", err)
 		}
-		if !r.ExtentMode || r.ExtentPublisher != "standalone" || r.SnapshotID != "SNAP-STD" {
-			t.Fatalf("unexpected standalone receipt header: %+v", r)
+		if !r.ExtentMode || r.SnapshotID != "SNAP-STD" {
+			t.Fatalf("unexpected untracked receipt header: %+v", r)
 		}
 		for _, f := range o.Files {
 			_ = f.Close()
@@ -540,38 +538,6 @@ func TestResumePublishOptsValidation(t *testing.T) {
 					FilestoreSidecarFDIndex: 1,
 					ResumePublish:           &ResumePublishOpts{CaptureID: "c", SandboxID: "s", ContainerID: "k", ExtentMode: false, SnapshotID: "SNAP", ImageReceiptFDIndex: 2, SnapshotReceiptFDIndex: 3},
 				}, 4)
-			},
-		},
-		{
-			name: "reject-invalid-extent-publisher",
-			build: func() *SaveOpts {
-				return withFiles(&SaveOpts{
-					FilestoreSnapshot:       []FilestoreSnapshotTarget{{SnapshotID: "SNAP-1", Name: "filestore-0", ResourceID: checkpoint.ResourceID{ContainerName: "c", Path: "/"}, FDIndex: 1}},
-					FilestoreSidecarFDIndex: 2,
-					ResumePublish:           &ResumePublishOpts{CaptureID: "c", SandboxID: "s", ContainerID: "k", ExtentMode: true, ExtentPublisher: "bogus", SnapshotID: "SNAP-1", ImageReceiptFDIndex: 3, SnapshotReceiptFDIndex: 4},
-				}, 5)
-			},
-		},
-		{
-			name: "reject-non-extent-with-extent-publisher",
-			build: func() *SaveOpts {
-				return withFiles(&SaveOpts{
-					FilestoreSidecarFDIndex: 1,
-					ResumePublish:           &ResumePublishOpts{CaptureID: "c", SandboxID: "s", ContainerID: "k", ExtentMode: false, ExtentPublisher: "standalone", ImageReceiptFDIndex: 2, SnapshotReceiptFDIndex: 3},
-				}, 4)
-			},
-		},
-		{
-			name: "reject-standalone-extent-with-memory-tracking",
-			build: func() *SaveOpts {
-				return withFiles(&SaveOpts{
-					HavePagesFile:           true,
-					MemoryGeneration:        "G1",
-					MemoryParent:            "G0",
-					FilestoreSnapshot:       []FilestoreSnapshotTarget{{SnapshotID: "SNAP-1", Name: "filestore-0", ResourceID: checkpoint.ResourceID{ContainerName: "c", Path: "/"}, FDIndex: 3}},
-					FilestoreSidecarFDIndex: 4,
-					ResumePublish:           &ResumePublishOpts{CaptureID: "c", SandboxID: "s", ContainerID: "k", ExtentMode: true, ExtentPublisher: "standalone", SnapshotID: "SNAP-1", ImageReceiptFDIndex: 5, SnapshotReceiptFDIndex: 6},
-				}, 8)
 			},
 		},
 		{
@@ -885,7 +851,7 @@ func TestPreSaveValidatesLiveKernelStateBeforeStop(t *testing.T) {
 					PagesMetadata:            nopWriteCloser{io.Discard},
 					PagesFile:                newPagesWriter(),
 					FilestoreSnapshots:       []checkpoint.FilestoreSnapshot{{SnapshotID: "S1", ID: rootID, Name: "filestore-0", Dest: newSnapDest(t)}},
-					ResumePublish:            &checkpoint.ResumePublishTarget{ExtentMode: true, ExtentPublisher: "external", SnapshotID: "S1"},
+					ResumePublish:            &checkpoint.ResumePublishTarget{ExtentMode: true, SnapshotID: "S1"},
 				}
 			},
 			wantErr: "extent snapshot requires a lazy filestore origin",
@@ -1050,7 +1016,7 @@ func TestPreSaveValidatesLiveKernelStateBeforeStop(t *testing.T) {
 	})
 
 	// Positive controls: valid external extent (tracked & untracked),
-	// standalone flat extent, reflink, and tracked plain capture all pass.
+	// untracked flat extent, reflink, and tracked plain capture all pass.
 	for _, tc := range []struct {
 		name    string
 		tracked bool
@@ -1064,7 +1030,7 @@ func TestPreSaveValidatesLiveKernelStateBeforeStop(t *testing.T) {
 				return &kernel.SaveOpts{
 					PrivateMFExternalContent: true,
 					FilestoreSnapshots:       []checkpoint.FilestoreSnapshot{{SnapshotID: "S1", ID: rid, Name: "filestore-0", Dest: newSnapDest(t)}},
-					ResumePublish:            &checkpoint.ResumePublishTarget{ExtentMode: true, ExtentPublisher: "external", SnapshotID: "S1"},
+					ResumePublish:            &checkpoint.ResumePublishTarget{ExtentMode: true, SnapshotID: "S1"},
 				}
 			},
 		},
@@ -1079,18 +1045,18 @@ func TestPreSaveValidatesLiveKernelStateBeforeStop(t *testing.T) {
 					SkipColdPages:            true,
 					PrivateMFExternalContent: true,
 					FilestoreSnapshots:       []checkpoint.FilestoreSnapshot{{SnapshotID: "S2", ID: rid, Name: "filestore-0", Dest: newSnapDest(t)}},
-					ResumePublish:            &checkpoint.ResumePublishTarget{ExtentMode: true, ExtentPublisher: "external", SnapshotID: "S2"},
+					ResumePublish:            &checkpoint.ResumePublishTarget{ExtentMode: true, SnapshotID: "S2"},
 				}
 			},
 		},
 		{
-			name:   "lazy_flat_standalone_extent",
+			name:   "lazy_flat_untracked_extent",
 			origin: "lazy-flat",
 			opts: func(t *testing.T, rid checkpoint.ResourceID) *kernel.SaveOpts {
 				return &kernel.SaveOpts{
 					PrivateMFExternalContent: true,
 					FilestoreSnapshots:       []checkpoint.FilestoreSnapshot{{SnapshotID: "S3", ID: rid, Name: "filestore-0", Dest: newSnapDest(t)}},
-					ResumePublish:            &checkpoint.ResumePublishTarget{ExtentMode: true, ExtentPublisher: "standalone", SnapshotID: "S3"},
+					ResumePublish:            &checkpoint.ResumePublishTarget{ExtentMode: true, SnapshotID: "S3"},
 				}
 			},
 		},

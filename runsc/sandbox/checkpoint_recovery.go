@@ -164,7 +164,7 @@ func ResumeCheckpointPublish(imagePath string, opts CheckpointOpts) (published b
 
 	// Open and pin all expected image artifacts via imgDirFD and verify exact
 	// file set, sizes, and local memory-delta invariants.
-	pinnedImages, closeImages, err := openAndValidateCheckpointImageFiles(imgDirFD, imagePath, snapDirFD, nestedFilestores, imgReceipt.ExtentPublisher == "standalone", imgReceipt)
+	pinnedImages, closeImages, err := openAndValidateCheckpointImageFiles(imgDirFD, imagePath, snapDirFD, nestedFilestores, opts.automatic, imgReceipt)
 	if err != nil {
 		return false, err
 	}

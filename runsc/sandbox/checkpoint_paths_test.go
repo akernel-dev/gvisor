@@ -858,14 +858,14 @@ func TestCheckpointDirectSubdirFSManifestDetection(t *testing.T) {
 	})
 }
 
-// TestCheckpointStandaloneExtentStrictImageDir verifies Stage 19 P2-1:
-// --filestore-extent-publisher=standalone enforces an empty imagePath before
+// TestCheckpointPrivateExtentStrictImageDir verifies Stage 19 P2-1:
+// --filestore-extent-publisher=private enforces an empty imagePath before
 // RPC (both stopping and leave-running) and an exact receipt-declared image
 // file set during ResumeCheckpointPublish (matching publish.py's contract),
 // while external extent mode continues allowing caller-owned non-checkpoint
 // files so sandboxd is unaffected.
-func TestCheckpointStandaloneExtentStrictImageDir(t *testing.T) {
-	t.Run("stopping_standalone_pre_rpc_rejects_extra_file_and_subdir", func(t *testing.T) {
+func TestCheckpointPrivateExtentStrictImageDir(t *testing.T) {
+	t.Run("stopping_private_pre_rpc_rejects_extra_file_and_subdir", func(t *testing.T) {
 		for _, tc := range []struct {
 			name  string
 			setup func(t *testing.T, imgDir string)
@@ -907,24 +907,23 @@ func TestCheckpointStandaloneExtentStrictImageDir(t *testing.T) {
 				sb := startFakeCheckpointControlServer(t, &containerManager{
 					checkpointFn: func(*control.SaveOpts) error { rpcCalls.Add(1); return nil },
 				})
-				sb.FlatFilestoreOrigin = true
 				fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 				err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 					Compression:              "none",
 					Resume:                   false,
 					SkipFilestorePages:       true,
 					ExtentSnapshot:           true,
-					ExtentPublisher:          "standalone",
+					automatic:                true,
 					FilestoreSnapshotDir:     snapDir,
 					FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
 					FilestoreSnapshotFiles:   []*os.File{fsFile},
 					FilestoreSidecarFile:     tmpFile,
 				})
 				if !errors.Is(err, fs.ErrExist) {
-					t.Fatalf("Checkpoint(standalone, %s) = %v, want fs.ErrExist", tc.name, err)
+					t.Fatalf("Checkpoint(private, %s) = %v, want fs.ErrExist", tc.name, err)
 				}
 				if rpcCalls.Load() != 0 {
-					t.Fatalf("Sentry RPC called despite %s in standalone imagePath", tc.name)
+					t.Fatalf("Sentry RPC called despite %s in private imagePath", tc.name)
 				}
 				tc.check(t, imgDir)
 				if entries, rerr := os.ReadDir(snapDir); rerr != nil || len(entries) != 0 {
@@ -934,7 +933,7 @@ func TestCheckpointStandaloneExtentStrictImageDir(t *testing.T) {
 		}
 	})
 
-	t.Run("leave_running_standalone_pre_rpc_rejects_extra_file", func(t *testing.T) {
+	t.Run("leave_running_private_pre_rpc_rejects_extra_file", func(t *testing.T) {
 		resetCheckpointTestHooks(t)
 		imgDir, snapDir := t.TempDir(), t.TempDir()
 		notesPath := filepath.Join(imgDir, "notes.txt")
@@ -945,24 +944,23 @@ func TestCheckpointStandaloneExtentStrictImageDir(t *testing.T) {
 		sb := startFakeCheckpointControlServer(t, &containerManager{
 			checkpointFn: func(*control.SaveOpts) error { rpcCalls.Add(1); return nil },
 		})
-		sb.FlatFilestoreOrigin = true
 		fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
 		err := sb.Checkpoint(&config.Config{}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   true,
 			SkipFilestorePages:       true,
 			ExtentSnapshot:           true,
-			ExtentPublisher:          "standalone",
+			automatic:                true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
 			FilestoreSnapshotFiles:   []*os.File{fsFile},
 			FilestoreSidecarFile:     tmpFile,
 		})
 		if !errors.Is(err, fs.ErrExist) {
-			t.Fatalf("Checkpoint(leave-running standalone, notes.txt) = %v, want fs.ErrExist", err)
+			t.Fatalf("Checkpoint(leave-running private, notes.txt) = %v, want fs.ErrExist", err)
 		}
 		if rpcCalls.Load() != 0 {
-			t.Fatal("Sentry RPC called despite notes.txt in leave-running standalone imagePath")
+			t.Fatal("Sentry RPC called despite notes.txt in leave-running private imagePath")
 		}
 		if b, rerr := os.ReadFile(notesPath); rerr != nil || string(b) != "caller-notes\n" {
 			t.Fatalf("notes.txt modified: %q %v", b, rerr)
@@ -978,8 +976,8 @@ func TestCheckpointStandaloneExtentStrictImageDir(t *testing.T) {
 		}
 		sb := startFakeCheckpointControlServer(t, &containerManager{
 			checkpointFn: func(o *control.SaveOpts) error {
-				if o.ResumePublish == nil || o.ResumePublish.ExtentPublisher != "external" {
-					return fmt.Errorf("unexpected ResumePublish.ExtentPublisher: %+v", o.ResumePublish)
+				if o.ResumePublish == nil || !o.ResumePublish.ExtentMode {
+					return fmt.Errorf("unexpected extent capture: %+v", o.ResumePublish)
 				}
 				return simulateSentrySaveFiles(o, 1, true)
 			},
@@ -990,7 +988,6 @@ func TestCheckpointStandaloneExtentStrictImageDir(t *testing.T) {
 			Resume:                   false,
 			SkipFilestorePages:       true,
 			ExtentSnapshot:           true,
-			ExtentPublisher:          "external",
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
 			FilestoreSnapshotFiles:   []*os.File{fsFile},
@@ -1004,18 +1001,17 @@ func TestCheckpointStandaloneExtentStrictImageDir(t *testing.T) {
 		assertCaptureJSONMatchesDisk(t, snapDir, imgDir, false)
 	})
 
-	t.Run("stopping_standalone_resume_publish_rejects_extra_file_then_succeeds_after_removal", func(t *testing.T) {
+	t.Run("stopping_private_resume_publish_rejects_extra_file_then_succeeds_after_removal", func(t *testing.T) {
 		resetCheckpointTestHooks(t)
 		imgDir, snapDir := t.TempDir(), t.TempDir()
 		sb := startFakeCheckpointControlServer(t, &containerManager{
 			checkpointFn: func(o *control.SaveOpts) error {
-				if o.ResumePublish == nil || o.ResumePublish.ExtentPublisher != "standalone" {
-					return fmt.Errorf("unexpected ResumePublish.ExtentPublisher: %+v", o.ResumePublish)
+				if o.ResumePublish == nil || !o.ResumePublish.ExtentMode {
+					return fmt.Errorf("unexpected extent capture: %+v", o.ResumePublish)
 				}
 				return simulateSentrySaveFiles(o, 1, true)
 			},
 		})
-		sb.FlatFilestoreOrigin = true
 		origRename := publishFileAtFn
 		publishFileAtFn = failPublishSidecarEPERM
 		fsFile, tmpFile := openTestSnapshotFiles(t, snapDir)
@@ -1024,18 +1020,18 @@ func TestCheckpointStandaloneExtentStrictImageDir(t *testing.T) {
 			Resume:                   false,
 			SkipFilestorePages:       true,
 			ExtentSnapshot:           true,
-			ExtentPublisher:          "standalone",
+			automatic:                true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
 			FilestoreSnapshotFiles:   []*os.File{fsFile},
 			FilestoreSidecarFile:     tmpFile,
 		})
 		if !errors.Is(err, syscall.EPERM) {
-			t.Fatalf("Checkpoint(standalone) = %v, want EPERM", err)
+			t.Fatalf("Checkpoint(private) = %v, want EPERM", err)
 		}
 		publishFileAtFn = origRename
 
-		// Confirm Sentry receipts durably recorded extent_publisher="standalone".
+		// The private recovery layout must be checked on every retry.
 		recBytes, err := os.ReadFile(filepath.Join(imgDir, checkpoint.ImageResumePublishReceiptName))
 		if err != nil {
 			t.Fatal(err)
@@ -1044,8 +1040,8 @@ func TestCheckpointStandaloneExtentStrictImageDir(t *testing.T) {
 		if err := json.Unmarshal(recBytes, &rec); err != nil {
 			t.Fatal(err)
 		}
-		if !rec.ExtentMode || rec.ExtentPublisher != "standalone" {
-			t.Fatalf("unexpected standalone receipt: %+v", rec)
+		if !rec.ExtentMode {
+			t.Fatalf("unexpected private receipt: %+v", rec)
 		}
 
 		// Drop extra notes.txt before --resume-publish: must be rejected without
@@ -1054,14 +1050,14 @@ func TestCheckpointStandaloneExtentStrictImageDir(t *testing.T) {
 		if err := os.WriteFile(notesPath, []byte("extra-before-resume\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		published, rerr := ResumeCheckpointPublish(imgDir, CheckpointOpts{
+		published, rerr := ResumeCheckpointPublish(imgDir, CheckpointOpts{automatic: true,
 			FilestoreSnapshotDir: snapDir,
 			ExtentSnapshot:       true,
 			ExpectedSandboxID:    sb.ID,
 			ExpectedContainerID:  "c",
 		})
-		if published || rerr == nil || !strings.Contains(rerr.Error(), "standalone") {
-			t.Fatalf("ResumeCheckpointPublish(standalone + notes.txt) = (%t, %v), want standalone rejection", published, rerr)
+		if published || rerr == nil || !strings.Contains(rerr.Error(), "private") {
+			t.Fatalf("ResumeCheckpointPublish(private + notes.txt) = (%t, %v), want private rejection", published, rerr)
 		}
 		if b, err := os.ReadFile(notesPath); err != nil || string(b) != "extra-before-resume\n" {
 			t.Fatalf("notes.txt modified on rejected resume-publish: %q %v", b, err)
@@ -1082,14 +1078,14 @@ func TestCheckpointStandaloneExtentStrictImageDir(t *testing.T) {
 		if err := os.Mkdir(extraSubdir, 0755); err != nil {
 			t.Fatal(err)
 		}
-		published, rerr = ResumeCheckpointPublish(imgDir, CheckpointOpts{
+		published, rerr = ResumeCheckpointPublish(imgDir, CheckpointOpts{automatic: true,
 			FilestoreSnapshotDir: snapDir,
 			ExtentSnapshot:       true,
 			ExpectedSandboxID:    sb.ID,
 			ExpectedContainerID:  "c",
 		})
-		if published || rerr == nil || !strings.Contains(rerr.Error(), "standalone") {
-			t.Fatalf("ResumeCheckpointPublish(standalone + userdir) = (%t, %v), want standalone rejection", published, rerr)
+		if published || rerr == nil || !strings.Contains(rerr.Error(), "private") {
+			t.Fatalf("ResumeCheckpointPublish(private + userdir) = (%t, %v), want private rejection", published, rerr)
 		}
 		if fi, err := os.Stat(extraSubdir); err != nil || !fi.IsDir() {
 			t.Fatalf("userdir modified on rejected resume-publish: %v %v", fi, err)
@@ -1097,14 +1093,14 @@ func TestCheckpointStandaloneExtentStrictImageDir(t *testing.T) {
 		if err := os.Remove(extraSubdir); err != nil {
 			t.Fatal(err)
 		}
-		published, rerr = ResumeCheckpointPublish(imgDir, CheckpointOpts{
+		published, rerr = ResumeCheckpointPublish(imgDir, CheckpointOpts{automatic: true,
 			FilestoreSnapshotDir: snapDir,
 			ExtentSnapshot:       true,
 			ExpectedSandboxID:    sb.ID,
 			ExpectedContainerID:  "c",
 		})
 		if !published || rerr != nil {
-			t.Fatalf("ResumeCheckpointPublish(standalone after removing notes.txt) = (%t, %v), want (true, nil)", published, rerr)
+			t.Fatalf("ResumeCheckpointPublish(private after removing notes.txt) = (%t, %v), want (true, nil)", published, rerr)
 		}
 		assertCaptureJSONMatchesDisk(t, snapDir, imgDir, false)
 		entries, err := os.ReadDir(imgDir)
@@ -1117,11 +1113,11 @@ func TestCheckpointStandaloneExtentStrictImageDir(t *testing.T) {
 		}
 		wantNames := map[string]bool{"checkpoint.img": true, "pages_meta.img": true, "pages.img": true}
 		if len(gotNames) != len(wantNames) {
-			t.Fatalf("final standalone imagePath entries = %v, want %v", gotNames, wantNames)
+			t.Fatalf("final private imagePath entries = %v, want %v", gotNames, wantNames)
 		}
 		for k := range wantNames {
 			if !gotNames[k] {
-				t.Fatalf("missing %q in final standalone imagePath: %v", k, gotNames)
+				t.Fatalf("missing %q in final private imagePath: %v", k, gotNames)
 			}
 		}
 	})

@@ -177,7 +177,6 @@ type ResumePublishOpts struct {
 	ContainerCreatedAtUnixNano int64  `json:"container_created_at_unix_nano,omitempty"`
 	SandboxStartTimeUnixNano   int64  `json:"sandbox_start_time_unix_nano,omitempty"`
 	ExtentMode                 bool   `json:"extent_mode,omitempty"`
-	ExtentPublisher            string `json:"extent_publisher,omitempty"`
 	SnapshotID                 string `json:"snapshot_id,omitempty"`
 	ImageReceiptFDIndex        int    `json:"image_receipt_fd_index"`
 	SnapshotReceiptFDIndex     int    `json:"snapshot_receipt_fd_index"`
@@ -260,17 +259,7 @@ func setSaveOpts(o *SaveOpts, saveOpts *state.SaveOpts) error {
 		if !o.ResumePublish.ExtentMode && o.ResumePublish.SnapshotID != "" {
 			return fmt.Errorf("non-extent resume-publish completion receipts must not set snapshot_id")
 		}
-		switch o.ResumePublish.ExtentPublisher {
-		case "", "external", "standalone":
-		default:
-			return fmt.Errorf("invalid resume-publish extent_publisher %q", o.ResumePublish.ExtentPublisher)
-		}
-		if !o.ResumePublish.ExtentMode && o.ResumePublish.ExtentPublisher != "" {
-			return fmt.Errorf("non-extent resume-publish completion receipts must not set extent_publisher")
-		}
-		if o.ResumePublish.ExtentPublisher == "standalone" && o.MemoryGeneration != "" {
-			return fmt.Errorf("standalone extent resume-publish completion receipts cannot include memory tracking")
-		}
+
 	}
 	// TODO(b/541219576): Support checkpoint gofer with split checkpoint.
 	if len(o.SplitFSCheckpointPaths) > 0 && o.UseCheckpointGofer {
@@ -450,7 +439,6 @@ func setSaveOptsForLocalCheckpointFiles(o *SaveOpts, saveOpts *state.SaveOpts) e
 			ContainerCreatedAtUnixNano: rp.ContainerCreatedAtUnixNano,
 			SandboxStartTimeUnixNano:   rp.SandboxStartTimeUnixNano,
 			ExtentMode:                 rp.ExtentMode,
-			ExtentPublisher:            rp.ExtentPublisher,
 			SnapshotID:                 rp.SnapshotID,
 			ImageStatFiles:             imageStatFiles,
 			SnapshotStatFiles:          make(map[string]*os.File, len(o.FilestoreSnapshot)),

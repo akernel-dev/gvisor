@@ -18,7 +18,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -182,9 +181,8 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 	var (
 		snapshotInPayload bool
 		pinnedImgDirFD    = -1
-		ownsImgDirFD      bool
+		ownDirs           bool
 		pinnedSnapDirFD   = -1
-		ownsSnapDirFD     bool
 	)
 	if opts.PinnedImageDir != nil {
 		pinnedImgDirFD = int(opts.PinnedImageDir.Fd())
@@ -193,10 +191,8 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		pinnedSnapDirFD = int(opts.PinnedSnapshotDir.Fd())
 	}
 	defer func() {
-		if ownsImgDirFD && pinnedImgDirFD >= 0 {
+		if ownDirs {
 			_ = unix.Close(pinnedImgDirFD)
-		}
-		if ownsSnapDirFD && pinnedSnapDirFD >= 0 {
 			_ = unix.Close(pinnedSnapDirFD)
 		}
 	}()
@@ -205,23 +201,21 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		if !snapshotInPayload {
 			retErr = errors.Join(retErr, f.Close())
 		}
-		if pinnedSnapDirFD >= 0 && id.ok {
-			if err := unlinkIfSameIdentityAt(pinnedSnapDirFD, filepath.Base(f.Name()), f.Name(), id.dev, id.ino); err != nil {
-				retErr = errors.Join(retErr, err)
-			}
+		if !id.ok {
+			retErr = errors.Join(retErr, fmt.Errorf("refusing to remove %q without verified file identity", f.Name()))
 			return
 		}
-		if id.ok {
-			if dirFD, err := unix.Open(filepath.Dir(f.Name()), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0); err == nil {
-				uerr := unlinkIfSameIdentityAt(dirFD, filepath.Base(f.Name()), f.Name(), id.dev, id.ino)
-				_ = unix.Close(dirFD)
-				if uerr != nil {
-					retErr = errors.Join(retErr, uerr)
-				}
+		dirFD := pinnedSnapDirFD
+		if dirFD < 0 {
+			fd, err := unix.Open(filepath.Dir(f.Name()), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+			if err != nil {
+				retErr = errors.Join(retErr, err)
 				return
 			}
+			defer unix.Close(fd)
+			dirFD = fd
 		}
-		retErr = errors.Join(retErr, fmt.Errorf("refusing to remove %q without verified directory/file identity", f.Name()))
+		retErr = errors.Join(retErr, unlinkIfSameIdentityAt(dirFD, filepath.Base(f.Name()), f.Name(), id.dev, id.ino))
 	}
 	filestoreFilesCleanup := cleanup.Make(func() {
 		for i, f := range opts.FilestoreSnapshotFiles {
@@ -276,53 +270,25 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		}
 		opts.FilestoreSnapshotDir = cleanSnapDir
 
-		requireNoFollow := !opts.Resume && len(bundles) == 0
-		nestedFilestores, imgDirFD, snapDirFD, ownImg, ownSnap, err := validateCheckpointDirLayoutAt(imagePath, opts.FilestoreSnapshotDir, opts.ExtentSnapshot, requireNoFollow, pinnedImgDirFD, pinnedSnapDirFD)
+		var nestedFilestores bool
+		switch {
+		case pinnedImgDirFD >= 0 && pinnedSnapDirFD >= 0:
+			nestedFilestores, err = pinnedCheckpointLayout(pinnedImgDirFD, pinnedSnapDirFD, opts.ExtentSnapshot)
+		case pinnedImgDirFD < 0 && pinnedSnapDirFD < 0:
+			requireNoFollow := !opts.Resume && len(bundles) == 0
+			nestedFilestores, pinnedImgDirFD, pinnedSnapDirFD, err = validateCheckpointDirLayout(imagePath, opts.FilestoreSnapshotDir, opts.ExtentSnapshot, requireNoFollow)
+			ownDirs = err == nil
+		default:
+			return fmt.Errorf("checkpoint directories must be pinned as a pair")
+		}
 		if err != nil {
 			return err
 		}
-		if ownImg {
-			pinnedImgDirFD = imgDirFD
-			ownsImgDirFD = true
-		}
-		if ownSnap {
-			pinnedSnapDirFD = snapDirFD
-			ownsSnapDirFD = true
-		}
-		if pinnedImgDirFD < 0 {
-			fd, err := unix.Open(imagePath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-			if err != nil {
-				return fmt.Errorf("opening image directory %q: %w", imagePath, err)
-			}
-			pinnedImgDirFD = fd
-			ownsImgDirFD = true
-		}
-		if pinnedSnapDirFD < 0 {
-			fd, err := unix.Open(opts.FilestoreSnapshotDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-			if err != nil {
-				return fmt.Errorf("opening filestore snapshot directory %q: %w", opts.FilestoreSnapshotDir, err)
-			}
-			pinnedSnapDirFD = fd
-			ownsSnapDirFD = true
-		}
 
-		final := filepath.Join(opts.FilestoreSnapshotDir, "filestores.json")
-		if exists, err := existsAtNoFollow(pinnedSnapDirFD, "filestores.json"); err != nil {
-			return fmt.Errorf("checking existing filestore snapshot manifest %q: %w", final, err)
-		} else if exists {
-			return fmt.Errorf("filestore snapshot manifest %q already exists: %w", final, fs.ErrExist)
-		}
-		capturePath := filepath.Join(opts.FilestoreSnapshotDir, "capture.json")
-		if exists, err := existsAtNoFollow(pinnedSnapDirFD, "capture.json"); err != nil {
-			return fmt.Errorf("checking existing extent capture manifest %q: %w", capturePath, err)
-		} else if exists {
-			return fmt.Errorf("extent capture manifest %q already exists: %w", capturePath, fs.ErrExist)
-		}
-		captureTmpPath := filepath.Join(opts.FilestoreSnapshotDir, "capture.json.tmp")
-		if exists, err := existsAtNoFollow(pinnedSnapDirFD, "capture.json.tmp"); err != nil {
-			return fmt.Errorf("checking existing extent capture temp manifest %q: %w", captureTmpPath, err)
-		} else if exists {
-			return fmt.Errorf("extent capture temp manifest %q already exists: %w", captureTmpPath, fs.ErrExist)
+		for _, name := range []string{"filestores.json", "capture.json", "capture.json.tmp"} {
+			if err := rejectMarkerAt(pinnedSnapDirFD, name); err != nil {
+				return fmt.Errorf("checking filestore snapshot %q: %w", opts.FilestoreSnapshotDir, err)
+			}
 		}
 		if !opts.Resume && len(bundles) == 0 {
 			// Verify snapshotDir contains no undeclared preexisting filestore-N
@@ -334,17 +300,11 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 			if err := checkNoUnexpectedFilestoreArtifacts(pinnedSnapDirFD, opts.FilestoreSnapshotDir, declaredFilestores); err != nil {
 				return err
 			}
-			imgReceiptPath := filepath.Join(imagePath, checkpoint.ImageResumePublishReceiptName)
-			if exists, err := existsAtNoFollow(pinnedImgDirFD, checkpoint.ImageResumePublishReceiptName); err != nil {
-				return fmt.Errorf("checking existing resume-publish receipt %q: %w", imgReceiptPath, err)
-			} else if exists {
-				return fmt.Errorf("resume-publish receipt %q already exists: %w", imgReceiptPath, fs.ErrExist)
+			if err := rejectMarkerAt(pinnedImgDirFD, checkpoint.ImageResumePublishReceiptName); err != nil {
+				return err
 			}
-			snapReceiptPath := filepath.Join(opts.FilestoreSnapshotDir, checkpoint.SnapshotResumePublishReceiptName)
-			if exists, err := existsAtNoFollow(pinnedSnapDirFD, checkpoint.SnapshotResumePublishReceiptName); err != nil {
-				return fmt.Errorf("checking existing resume-publish receipt %q: %w", snapReceiptPath, err)
-			} else if exists {
-				return fmt.Errorf("resume-publish receipt %q already exists: %w", snapReceiptPath, fs.ErrExist)
+			if err := rejectMarkerAt(pinnedSnapDirFD, checkpoint.SnapshotResumePublishReceiptName); err != nil {
+				return err
 			}
 		}
 		if !opts.Resume || opts.automatic {
@@ -427,28 +387,28 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		snapshotInPayload = true
 
 		if !opts.Resume && len(bundles) == 0 {
-			imgReceiptPath := filepath.Join(imagePath, checkpoint.ImageResumePublishReceiptName)
-			imgReceiptFile, imgID, err := createCheckpointFileAt(pinnedImgDirFD, checkpoint.ImageResumePublishReceiptName, imgReceiptPath, unix.O_WRONLY, 0600)
-			if err != nil {
-				return fmt.Errorf("creating image completion receipt %q: %w", imgReceiptPath, err)
+			addReceipt := func(dirFD int, dir, name string) (fileIdentityRef, error) {
+				path := filepath.Join(dir, name)
+				f, id, err := createCheckpointFileAt(dirFD, name, path, unix.O_WRONLY, 0600)
+				if err != nil {
+					return id, fmt.Errorf("creating checkpoint receipt %q: %w", path, err)
+				}
+				opt.FilePayload.Files = append(opt.FilePayload.Files, f)
+				receiptCleanup.Add(func() {
+					retErr = errors.Join(retErr, unlinkIfSameIdentityAt(dirFD, name, path, id.dev, id.ino))
+				})
+				return id, nil
 			}
-			imgReceiptID = imgID
-			receiptCleanup.Add(func() {
-				retErr = errors.Join(retErr, unlinkIfSameIdentityAt(pinnedImgDirFD, checkpoint.ImageResumePublishReceiptName, imgReceiptPath, imgID.dev, imgID.ino))
-			})
-			snapReceiptPath := filepath.Join(opts.FilestoreSnapshotDir, checkpoint.SnapshotResumePublishReceiptName)
-			snapReceiptFile, snapID, err := createCheckpointFileAt(pinnedSnapDirFD, checkpoint.SnapshotResumePublishReceiptName, snapReceiptPath, unix.O_WRONLY, 0600)
-			if err != nil {
-				return errors.Join(fmt.Errorf("creating snapshot completion receipt %q: %w", snapReceiptPath, err), imgReceiptFile.Close())
-			}
-			snapReceiptID = snapID
-			receiptCleanup.Add(func() {
-				retErr = errors.Join(retErr, unlinkIfSameIdentityAt(pinnedSnapDirFD, checkpoint.SnapshotResumePublishReceiptName, snapReceiptPath, snapID.dev, snapID.ino))
-			})
 			imgReceiptIdx := len(opt.FilePayload.Files)
-			opt.FilePayload.Files = append(opt.FilePayload.Files, imgReceiptFile)
+			imgReceiptID, err = addReceipt(pinnedImgDirFD, imagePath, checkpoint.ImageResumePublishReceiptName)
+			if err != nil {
+				return err
+			}
 			snapReceiptIdx := len(opt.FilePayload.Files)
-			opt.FilePayload.Files = append(opt.FilePayload.Files, snapReceiptFile)
+			snapReceiptID, err = addReceipt(pinnedSnapDirFD, opts.FilestoreSnapshotDir, checkpoint.SnapshotResumePublishReceiptName)
+			if err != nil {
+				return err
+			}
 
 			var extentSnapshotID string
 			if opts.ExtentSnapshot {

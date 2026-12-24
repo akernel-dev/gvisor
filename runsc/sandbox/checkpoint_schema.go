@@ -179,37 +179,6 @@ func validateJSONSchemaValue(dec *json.Decoder, schema *jsonSchema) error {
 		}
 		return nil
 	}
-	if schema.mapValueScalar {
-		if tok != json.Delim('{') {
-			return fmt.Errorf("expected JSON object, got %v", tok)
-		}
-		seen := make(map[string]struct{})
-		for dec.More() {
-			keyTok, err := dec.Token()
-			if err != nil {
-				return err
-			}
-			key, ok := keyTok.(string)
-			if !ok {
-				return fmt.Errorf("expected string JSON object key")
-			}
-			if _, dup := seen[key]; dup {
-				return fmt.Errorf("duplicate JSON key %q", key)
-			}
-			seen[key] = struct{}{}
-			if err := validateJSONSchemaValue(dec, jsonScalarNonNull); err != nil {
-				return fmt.Errorf("field %q: %w", key, err)
-			}
-		}
-		end, err := dec.Token()
-		if err != nil {
-			return err
-		}
-		if end != json.Delim('}') {
-			return fmt.Errorf("expected closing '}'")
-		}
-		return nil
-	}
 	if schema.elemSchema != nil {
 		if tok != json.Delim('[') {
 			return fmt.Errorf("expected JSON array, got %v", tok)
@@ -246,7 +215,9 @@ func validateJSONSchemaValue(dec *json.Decoder, schema *jsonSchema) error {
 		}
 		seen[key] = struct{}{}
 		childSchema, allowed := schema.allowed[key]
-		if !allowed {
+		if schema.mapValueScalar {
+			childSchema = jsonScalarNonNull
+		} else if !allowed {
 			return fmt.Errorf("unknown or improperly cased JSON key %q", key)
 		}
 		if err := validateJSONSchemaValue(dec, childSchema); err != nil {
@@ -274,14 +245,8 @@ func decodeStrictJSONWithSchema(data []byte, schema *jsonSchema, dst any) error 
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
-		return err
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return fmt.Errorf("unexpected trailing JSON data")
-	}
-	return nil
+	// validateJSONSchema already consumed the complete stream through EOF.
+	return dec.Decode(dst)
 }
 
 func isLowerHexSHA256(s string) bool {

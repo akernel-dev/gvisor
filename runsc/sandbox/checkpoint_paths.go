@@ -24,7 +24,6 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
 )
@@ -176,43 +175,10 @@ func OpenPinnedCheckpointDirs(imagePath, snapshotDir string, extentSnapshot, req
 	if err != nil {
 		return nil, nil, fmt.Errorf("checking filestore snapshot directory %q: %w", snapshotDir, err)
 	}
-	_, imgFD, snapFD, _, _, err := validateCheckpointDirLayoutAt(cleanImg, cleanSnap, extentSnapshot, requireNoFollow, -1, -1)
+	_, imgFD, snapFD, err := validateCheckpointDirLayout(cleanImg, cleanSnap, extentSnapshot, requireNoFollow)
 	if err != nil {
 		return nil, nil, err
 	}
-	closeOnErr := cleanup.Make(func() {
-		if imgFD >= 0 {
-			_ = unix.Close(imgFD)
-		}
-		if snapFD >= 0 {
-			_ = unix.Close(snapFD)
-		}
-	})
-	defer closeOnErr.Clean()
-
-	if imgFD < 0 {
-		imgFD, err = unix.Open(cleanImg, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-		if err != nil {
-			return nil, nil, fmt.Errorf("opening image directory %q: %w", cleanImg, err)
-		}
-	}
-	if snapFD < 0 {
-		snapFD, err = unix.Open(cleanSnap, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-		if err != nil {
-			return nil, nil, fmt.Errorf("opening filestore snapshot directory %q: %w", cleanSnap, err)
-		}
-	}
-	var imgSt, snapSt unix.Stat_t
-	if err := unix.Fstat(imgFD, &imgSt); err != nil {
-		return nil, nil, fmt.Errorf("stating image directory %q: %w", cleanImg, err)
-	}
-	if err := unix.Fstat(snapFD, &snapSt); err != nil {
-		return nil, nil, fmt.Errorf("stating filestore snapshot directory %q: %w", cleanSnap, err)
-	}
-	if imgSt.Dev == snapSt.Dev && imgSt.Ino == snapSt.Ino {
-		return nil, nil, fmt.Errorf("image path %q and --filestore-snapshot-dir %q must be disjoint directories (cannot be equal or nested)", cleanImg, cleanSnap)
-	}
-	closeOnErr.Release()
 	return os.NewFile(uintptr(imgFD), cleanImg), os.NewFile(uintptr(snapFD), cleanSnap), nil
 }
 
@@ -230,144 +196,68 @@ func sameDirEntryAtNoFollow(parentDirFD int, name string, targetDirFD int) (bool
 	return childSt.Dev == targetSt.Dev && childSt.Ino == targetSt.Ino, nil
 }
 
-// validateCheckpointDirLayout enforces disjoint imagePath and snapshotDir
-// directories, with one strictly validated compatibility exception for
-// ordinary (non-extent) sidecar checkpoints: snapshotDir may be the direct
-// child directory "filestores" inside imagePath (D and D/filestores) when
-// neither directory is a symlink and fstatat(imgDirFD, "filestores",
-// AT_SYMLINK_NOFOLLOW) matches fstat(snapDirFD) by (dev, ino).
-//
-// When requireNoFollow is true (stopping captures without split-FS bundles and
-// ResumeCheckpointPublish) or when validating the nested D/filestores layout,
-// open FDs for both directories are returned to the caller (otherwise -1).
+// validateCheckpointDirLayout opens the pair once. Either both descriptors
+// are returned to the caller or both are closed. Only the exact direct child
+// D/filestores is allowed to overlap, and only for a non-extent snapshot.
 func validateCheckpointDirLayout(imagePath, snapshotDir string, extentSnapshot, requireNoFollow bool) (bool, int, int, error) {
-	openedImgFD, openedSnapFD := -1, -1
-	defer func() {
-		if openedImgFD >= 0 {
-			_ = unix.Close(openedImgFD)
-		}
-		if openedSnapFD >= 0 {
-			_ = unix.Close(openedSnapFD)
-		}
-	}()
-
-	if requireNoFollow {
-		var err error
-		openedImgFD, err = openDirNoFollow(imagePath)
-		if err != nil {
-			return false, -1, -1, fmt.Errorf("opening image directory %q: %w", imagePath, err)
-		}
-		openedSnapFD, err = openDirNoFollow(snapshotDir)
-		if err != nil {
-			return false, -1, -1, fmt.Errorf("opening filestore snapshot directory %q: %w", snapshotDir, err)
-		}
-	}
-
-	overlap, err := directoriesOverlap(imagePath, snapshotDir)
+	nested, err := checkpointLayout(imagePath, snapshotDir, extentSnapshot)
 	if err != nil {
-		return false, -1, -1, fmt.Errorf("checking checkpoint directory layout (%q vs %q): %w", imagePath, snapshotDir, err)
+		return false, -1, -1, err
 	}
-	if !overlap {
-		retImgFD, retSnapFD := openedImgFD, openedSnapFD
-		openedImgFD, openedSnapFD = -1, -1
-		return false, retImgFD, retSnapFD, nil
-	}
-	if extentSnapshot {
-		return false, -1, -1, fmt.Errorf("image path %q and --filestore-snapshot-dir %q must be disjoint directories (cannot be equal or nested)", imagePath, snapshotDir)
-	}
-
-	// Only the direct child directory named "filestores" inside imagePath is
-	// permitted for non-extent sidecar snapshots (matching sandboxd's ordinary
-	// sidecar artifact layout).
-	absImg, err := filepath.Abs(imagePath)
-	if err != nil {
-		return false, -1, -1, fmt.Errorf("resolving image path %q: %w", imagePath, err)
-	}
-	absSnap, err := filepath.Abs(snapshotDir)
-	if err != nil {
-		return false, -1, -1, fmt.Errorf("resolving filestore snapshot directory %q: %w", snapshotDir, err)
-	}
-	if filepath.Dir(absSnap) != absImg || filepath.Base(absSnap) != nestedFilestoreSubdirName {
-		return false, -1, -1, fmt.Errorf("image path %q and --filestore-snapshot-dir %q must be disjoint directories (only direct child %q is allowed for non-extent snapshots)", imagePath, snapshotDir, nestedFilestoreSubdirName)
-	}
-
-	// Always verify the nested D/filestores layout without following trailing
-	// symlinks on either directory, and bind the child entry identity by
-	// (dev, ino) via fstatat(AT_SYMLINK_NOFOLLOW).
-	if openedImgFD < 0 {
-		openedImgFD, err = openDirNoFollow(imagePath)
-		if err != nil {
-			return false, -1, -1, fmt.Errorf("opening image directory %q: %w", imagePath, err)
+	open := func(path string) (int, error) {
+		if requireNoFollow || nested {
+			return openDirNoFollow(path)
 		}
+		return unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	}
-	if openedSnapFD < 0 {
-		openedSnapFD, err = openDirNoFollow(snapshotDir)
-		if err != nil {
-			return false, -1, -1, fmt.Errorf("opening filestore snapshot directory %q: %w", snapshotDir, err)
-		}
-	}
-	var imgSt, snapSt unix.Stat_t
-	if err := unix.Fstat(openedImgFD, &imgSt); err != nil {
-		return false, -1, -1, fmt.Errorf("stating image directory %q: %w", imagePath, err)
-	}
-	if err := unix.Fstat(openedSnapFD, &snapSt); err != nil {
-		return false, -1, -1, fmt.Errorf("stating filestore snapshot directory %q: %w", snapshotDir, err)
-	}
-	if imgSt.Dev == snapSt.Dev && imgSt.Ino == snapSt.Ino {
-		return false, -1, -1, fmt.Errorf("image path %q and --filestore-snapshot-dir %q must be disjoint directories (cannot be equal or nested)", imagePath, snapshotDir)
-	}
-	sameChild, err := sameDirEntryAtNoFollow(openedImgFD, nestedFilestoreSubdirName, openedSnapFD)
+	img, err := open(imagePath)
 	if err != nil {
-		return false, -1, -1, fmt.Errorf("verifying nested %q subdirectory in %q: %w", nestedFilestoreSubdirName, imagePath, err)
+		return false, -1, -1, fmt.Errorf("opening image directory %q: %w", imagePath, err)
 	}
-	if !sameChild {
-		return false, -1, -1, fmt.Errorf("image path %q and --filestore-snapshot-dir %q must be disjoint directories (%q is not the verified direct subdirectory)", imagePath, snapshotDir, nestedFilestoreSubdirName)
-	}
-	canonImg, err := filepath.EvalSymlinks(absImg)
+	snap, err := open(snapshotDir)
 	if err != nil {
-		return false, -1, -1, fmt.Errorf("resolving canonical image path %q: %w", imagePath, err)
+		_ = unix.Close(img)
+		return false, -1, -1, fmt.Errorf("opening filestore snapshot directory %q: %w", snapshotDir, err)
 	}
-	canonSnap, err := filepath.EvalSymlinks(absSnap)
+	actual, err := pinnedCheckpointLayout(img, snap, extentSnapshot)
+	if err == nil && actual != nested {
+		err = fmt.Errorf("checkpoint directories must be disjoint or use the verified direct child %q", nestedFilestoreSubdirName)
+	}
 	if err != nil {
-		return false, -1, -1, fmt.Errorf("resolving canonical snapshot path %q: %w", snapshotDir, err)
+		_ = unix.Close(img)
+		_ = unix.Close(snap)
+		return false, -1, -1, err
 	}
-	if filepath.Dir(filepath.Clean(canonSnap)) != filepath.Clean(canonImg) || filepath.Base(filepath.Clean(canonSnap)) != nestedFilestoreSubdirName {
-		return false, -1, -1, fmt.Errorf("image path %q and --filestore-snapshot-dir %q must be disjoint directories (cannot be equal or nested)", imagePath, snapshotDir)
-	}
-	retImgFD, retSnapFD := openedImgFD, openedSnapFD
-	openedImgFD, openedSnapFD = -1, -1
-	return true, retImgFD, retSnapFD, nil
+	return nested, img, snap, nil
 }
 
-func validateCheckpointDirLayoutAt(imagePath, snapshotDir string, extentSnapshot, requireNoFollow bool, preImgFD, preSnapFD int) (bool, int, int, bool, bool, error) {
-	if preImgFD >= 0 && preSnapFD >= 0 {
-		var imgSt, snapSt unix.Stat_t
-		if err := unix.Fstat(preImgFD, &imgSt); err != nil {
-			return false, -1, -1, false, false, fmt.Errorf("stating pinned image directory %q: %w", imagePath, err)
-		}
-		if err := unix.Fstat(preSnapFD, &snapSt); err != nil {
-			return false, -1, -1, false, false, fmt.Errorf("stating pinned filestore snapshot directory %q: %w", snapshotDir, err)
-		}
-		if imgSt.Dev == snapSt.Dev && imgSt.Ino == snapSt.Ino {
-			return false, -1, -1, false, false, fmt.Errorf("image path %q and --filestore-snapshot-dir %q must be disjoint directories (cannot be equal or nested)", imagePath, snapshotDir)
-		}
-		sameChild, err := sameDirEntryAtNoFollow(preImgFD, nestedFilestoreSubdirName, preSnapFD)
-		if err == nil && sameChild {
-			if extentSnapshot {
-				return false, -1, -1, false, false, fmt.Errorf("image path %q and --filestore-snapshot-dir %q must be disjoint directories (cannot be equal or nested)", imagePath, snapshotDir)
-			}
-			return true, preImgFD, preSnapFD, false, false, nil
-		}
-		if err != nil && !errors.Is(err, unix.ENOENT) {
-			return false, -1, -1, false, false, fmt.Errorf("verifying nested %q subdirectory in %q: %w", nestedFilestoreSubdirName, imagePath, err)
-		}
-		return false, preImgFD, preSnapFD, false, false, nil
+// Reuse the pinned pair during capture, including cleanup on error. Looking
+// up the original names again could select a replacement directory.
+func pinnedCheckpointLayout(img, snap int, extentSnapshot bool) (bool, error) {
+	var a, b unix.Stat_t
+	if err := unix.Fstat(img, &a); err != nil {
+		return false, err
 	}
-	nested, imgFD, snapFD, err := validateCheckpointDirLayout(imagePath, snapshotDir, extentSnapshot, requireNoFollow)
+	if err := unix.Fstat(snap, &b); err != nil {
+		return false, err
+	}
+	if a.Mode&unix.S_IFMT != unix.S_IFDIR || b.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return false, fmt.Errorf("expected pinned checkpoint directories")
+	}
+	if a.Dev == b.Dev && a.Ino == b.Ino {
+		return false, fmt.Errorf("image and filestore snapshot directories must be disjoint")
+	}
+	nested, err := sameDirEntryAtNoFollow(img, nestedFilestoreSubdirName, snap)
+	if errors.Is(err, unix.ENOENT) {
+		return false, nil
+	}
 	if err != nil {
-		return false, -1, -1, false, false, err
+		return false, fmt.Errorf("verifying nested %q directory: %w", nestedFilestoreSubdirName, err)
 	}
-	return nested, imgFD, snapFD, imgFD >= 0, snapFD >= 0, nil
+	if nested && extentSnapshot {
+		return false, fmt.Errorf("extent snapshot directories must be disjoint")
+	}
+	return nested, nil
 }
 
 // isCheckpointImageArtifactName reports whether name belongs to the runsc
@@ -509,40 +399,34 @@ func openRegularAtNoFollow(dirFD int, name, displayPath string) (*os.File, os.Fi
 	return f, fi, nil
 }
 
-// directoriesOverlap reports whether paths a and b refer to the same directory
-// or one is nested inside the other (checked both lexically and after symlink
-// resolution so a symlinked subdirectory like D/filestores -> /other is still
-// caught as overlapping D).
-func directoriesOverlap(a, b string) (bool, error) {
-	resolve := func(p string) (string, string, os.FileInfo, error) {
+// checkpointLayout checks both lexical and resolved paths. An alias may
+// neither hide an overlap nor turn an arbitrary subdirectory into filestores.
+func checkpointLayout(image, snapshot string, extent bool) (bool, error) {
+	resolve := func(p string) (string, string, error) {
 		abs, err := filepath.Abs(p)
 		if err != nil {
-			return "", "", nil, err
+			return "", "", err
 		}
-		abs = filepath.Clean(abs)
-		fi, statErr := os.Stat(abs)
-		if canon, err := filepath.EvalSymlinks(abs); err == nil {
-			return abs, filepath.Clean(canon), fi, statErr
-		}
-		return abs, abs, fi, statErr
+		canonical, err := filepath.EvalSymlinks(abs)
+		return abs, canonical, err
 	}
-	absA, ca, fia, errA := resolve(a)
-	if errA != nil {
-		return false, errA
+	a, ca, err := resolve(image)
+	if err != nil {
+		return false, fmt.Errorf("resolve image directory %q: %w", image, err)
 	}
-	absB, cb, fib, errB := resolve(b)
-	if errB != nil {
-		return false, errB
+	b, cb, err := resolve(snapshot)
+	if err != nil {
+		return false, fmt.Errorf("resolve filestore snapshot directory %q: %w", snapshot, err)
 	}
-	if fia != nil && fib != nil && os.SameFile(fia, fib) {
+	within := func(parent, child string) bool {
+		rel, err := filepath.Rel(parent, child)
+		return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	}
+	if !within(a, b) && !within(b, a) && !within(ca, cb) && !within(cb, ca) {
+		return false, nil
+	}
+	if !extent && b == filepath.Join(a, nestedFilestoreSubdirName) && cb == filepath.Join(ca, nestedFilestoreSubdirName) {
 		return true, nil
 	}
-	isWithin := func(parent, child string) bool {
-		rel, err := filepath.Rel(parent, child)
-		if err != nil {
-			return false
-		}
-		return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
-	}
-	return isWithin(absA, absB) || isWithin(absB, absA) || isWithin(ca, cb) || isWithin(cb, ca), nil
+	return false, fmt.Errorf("image path %q and --filestore-snapshot-dir %q must be disjoint directories", image, snapshot)
 }

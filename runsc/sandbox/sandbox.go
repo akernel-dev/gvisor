@@ -160,6 +160,15 @@ func (p *Pid) MarshalJSON() ([]byte, error) {
 // are synchronized within each instance. Saving or loading an instance
 // requires exclusive access to its serialized fields.
 type Sandbox struct {
+	// CheckpointPins is private to this instance, independent of public images.
+	CheckpointPins string `json:"checkpointPins,omitempty"`
+
+	// CheckpointRecovery is the instance-private stopping capture directory.
+	CheckpointRecovery string `json:"checkpointRecovery,omitempty"`
+
+	// CheckpointWork is the private capture location for automatic mode.
+	CheckpointWork string `json:"checkpointWork,omitempty"`
+
 	// ID is the id of the sandbox (immutable). By convention, this is the same
 	// ID as the first container run in the sandbox.
 	ID string `json:"id"`
@@ -375,6 +384,14 @@ func New(conf *config.Config, args *Args) (*Sandbox, error) {
 		StartTime:           starttime.Get(),
 		NoRootContainer:     args.NoRootContainer,
 	}
+	if conf.CheckpointMode == "auto" {
+		s.CheckpointWork = conf.RootDir
+		o := conf.GetOverlay2()
+		if m := o.RootOverlayMedium(); m.IsBackedByAnon() {
+			s.CheckpointWork = m.HostFileDir()
+		}
+		s.CheckpointRecovery = filepath.Join(s.CheckpointWork, ".runsc-stop-"+rand.Text())
+	}
 	if args.Spec != nil && args.Spec.Annotations != nil {
 		s.PodName = args.Spec.Annotations[podNameAnnotation]
 		s.Namespace = args.Spec.Annotations[namespaceAnnotation]
@@ -388,6 +405,17 @@ func New(conf *config.Config, args *Args) (*Sandbox, error) {
 		}
 	})
 	defer c.Clean()
+
+	if s.CheckpointWork != "" && conf.CheckpointPinDir != "" {
+		if err := os.MkdirAll(conf.CheckpointPinDir, 0700); err != nil {
+			return nil, err
+		}
+		pins, err := os.MkdirTemp(conf.CheckpointPinDir, ".runsc-")
+		if err != nil {
+			return nil, err
+		}
+		s.CheckpointPins = pins
+	}
 
 	if len(conf.PodInitConfig) > 0 {
 		initConf, err := boot.LoadInitConfig(conf.PodInitConfig)
@@ -606,7 +634,14 @@ func (s *Sandbox) RestoreWithFiles(conf *config.Config, spec *specs.Spec, cid st
 			_ = f.Close()
 		}
 	}()
-	if err := s.setRestoreOpts(conf, imagePath, direct, files, &opt); err != nil {
+	if s.CheckpointWork != "" {
+		if files.MemoryGeneration != "" || files.FilestoreBaseline != "" || s.FSRestore {
+			return fmt.Errorf("automatic restore cannot use external capture options")
+		}
+		if err := restoreImage(imagePath, s.CheckpointPins, &opt); err != nil {
+			return err
+		}
+	} else if err := s.setRestoreOpts(conf, imagePath, direct, files, &opt); err != nil {
 		return err
 	}
 
@@ -1790,6 +1825,9 @@ func (s *Sandbox) destroy() error {
 		}
 	}
 
+	if s.CheckpointPins != "" {
+		return os.RemoveAll(s.CheckpointPins)
+	}
 	return nil
 }
 
@@ -1857,6 +1895,8 @@ func (s *Sandbox) SignalProcessGroup(cid string, pgid int32, sig unix.Signal) er
 
 // CheckpointOpts contains the options for checkpointing a sandbox.
 type CheckpointOpts struct {
+	// automatic delays epoch commit until the complete image is installed.
+	automatic                      bool
 	MemoryGeneration, MemoryParent string
 	SkipColdPages                  bool
 	Compression                    statefile.CompressionLevel
@@ -2235,6 +2275,7 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 			}
 			opt.FilestoreSnapshot = append(opt.FilestoreSnapshot, control.FilestoreSnapshotTarget{
 				SnapshotID: snapshotID,
+				AllowCopy:  opts.automatic,
 				ResourceID: opts.FilestoreSnapshotTargets[i],
 				Name:       fmt.Sprintf("filestore-%d", i),
 				FDIndex:    base + i,
@@ -2479,6 +2520,10 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 	}
 	if opt.DeferMemoryDeltaCommit {
 		discardPending.Release()
+		if opts.automatic {
+			// The sidecar is only a private capture, not a published image.
+			return nil
+		}
 		if err := checkpointCallFn(s, boot.ContMgrCommitMemoryDelta, &boot.MemoryDeltaArgs{MemoryGeneration: opt.MemoryGeneration}, nil); err != nil {
 			// The published manifest and snapshot dir are already durable and
 			// visible (e.g. a short-lived container may have exited right after

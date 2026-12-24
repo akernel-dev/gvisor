@@ -1,0 +1,386 @@
+// Copyright 2026 The gVisor Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+package sandbox
+
+import (
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/state/statefile"
+	"gvisor.dev/gvisor/runsc/boot"
+	"gvisor.dev/gvisor/runsc/config"
+)
+
+const automaticDir = "runsc"
+
+// ConfigureImage selects tracking before creating a new Sentry. A reserved
+// directory without its commit marker is never interpreted as a flat image.
+func ConfigureImage(conf *config.Config, path string) error {
+	st, err := os.Lstat(filepath.Join(path, automaticDir))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !st.IsDir() {
+		return fmt.Errorf("invalid runsc image directory")
+	}
+	conf.EnableAutomaticCheckpoints()
+	return conf.Validate()
+}
+
+func openImageDir(path string) (*os.File, error) {
+	raw, err := unix.Open(path, unix.O_DIRECTORY|unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(raw), path), nil
+}
+
+// Each file is opened relative to one pinned directory. No path is needed
+// after Restore returns, even for delayed reads or a subsequent checkpoint.
+func restoreImage(path, pins string, opt *boot.RestoreOpts) error {
+	dir, err := openImageDir(filepath.Join(path, automaticDir))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	for i, name := range []string{"manifest.json", "checkpoint.img", "pages_meta.img", "pages.img", "filestore-0"} {
+		f, _, err := openRegularAtNoFollow(int(dir.Fd()), name, filepath.Join(dir.Name(), name))
+		if i == 4 && errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("opening checkpoint %s: %w", name, err)
+		}
+		opt.Files = append(opt.Files, f)
+	}
+	if pins != "" {
+		if err := retainFiles(filepath.Join(pins, "origin"), opt.Files[3:]); err != nil {
+			return err
+		}
+	}
+	opt.AutoHead = true
+	opt.FilestoreBaselineFile = len(opt.Files) == 5
+	return nil
+}
+
+// AutomaticCheckpoint runs under the existing root container state lock.
+// Each invocation borrows the committed baseline directly from the Sentry.
+func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opts CheckpointOpts, targets []checkpoint.ResourceID) error {
+	if len(targets) > 1 || len(targets) == 1 && targets[0].Path != "/" {
+		return fmt.Errorf("automatic checkpoint supports at most one root filestore")
+	}
+	if opts.MemoryGeneration != "" || opts.MemoryParent != "" || opts.FilestoreSnapshotDir != "" || opts.ExtentSnapshot || opts.SkipFilestorePages || len(opts.SplitFSCheckpointPaths) > 0 || opts.Compression != statefile.CompressionLevelNone {
+		return fmt.Errorf("automatic checkpoint requires an uncompressed image without external capture options")
+	}
+	if err := os.MkdirAll(path, 0700); err != nil {
+		return err
+	}
+	final := filepath.Join(path, automaticDir)
+	work := s.CheckpointRecovery
+	if work == "" || !s.IsRootContainer(cid) {
+		return fmt.Errorf("automatic checkpoint requires the sandbox root")
+	}
+	var head boot.CheckpointHead
+	defer head.Close()
+	var originalInode uint64
+	pending := false
+	if _, err := os.Lstat(filepath.Join(work, "intent")); err == nil {
+		if opts.Resume {
+			return fmt.Errorf("stopping checkpoint pending")
+		}
+		pending = true
+		originalInode, err = s.resumeStop(work, cid, &opts, &head)
+		if err != nil {
+			return fmt.Errorf("resume stopping checkpoint at %s: %w", work, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if _, err := os.Lstat(final); err == nil {
+		if pending {
+			// Recover an ambiguous final rename or directory sync.
+			var im imageManifest
+			b, err := os.ReadFile(filepath.Join(final, "manifest.json"))
+			if err == nil && json.Unmarshal(b, &im) == nil && im.Generation == opts.MemoryGeneration {
+				if err := syncImageDir(path); err != nil {
+					return err
+				}
+				return os.RemoveAll(work)
+			}
+		}
+		return fmt.Errorf("checkpoint destination already exists: %s", final)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	out, err := os.MkdirTemp(path, ".runsc-publish-")
+	if err != nil {
+		return err
+	}
+	published := false
+	defer func() {
+		if !published {
+			os.RemoveAll(out)
+		}
+	}()
+	if !pending {
+		if err := s.call(boot.ContMgrCheckpointHead, &struct{}{}, &head); err != nil {
+			return fmt.Errorf("borrow checkpoint baseline: %w", err)
+		}
+		if err := head.Validate(); err != nil {
+			return fmt.Errorf("validate checkpoint baseline: %w", err)
+		}
+		if head.Generation != "" && head.Root != (len(targets) > 0) {
+			return fmt.Errorf("checkpoint mounts changed")
+		}
+		if opts.Resume {
+			work, err = os.MkdirTemp(s.CheckpointWork, ".runsc-capture-")
+		} else {
+			err = os.Mkdir(work, 0700)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	keep := pending
+	defer func() {
+		if !keep {
+			os.RemoveAll(work)
+		} else {
+			log.Warningf("stopping checkpoint material retained at %s", work)
+		}
+	}()
+	raw := filepath.Join(work, "capture")
+	frozen := filepath.Join(work, "frozen")
+	if !pending {
+		for _, d := range []string{raw, frozen} {
+			if err := os.Mkdir(d, 0700); err != nil {
+				return err
+			}
+		}
+		opts.automatic = true
+		opts.MemoryGeneration = rand.Text()
+		opts.MemoryParent = head.Generation
+		opts.SkipColdPages = true
+		opts.SkipFilestorePages = true
+		opts.FilestoreSnapshotDir = frozen
+		opts.ExtentSnapshot = head.Origin
+		opts.PinnedImageDir, opts.PinnedSnapshotDir, err = OpenPinnedCheckpointDirs(raw, frozen, opts.ExtentSnapshot, true)
+		if err != nil {
+			return err
+		}
+		defer opts.PinnedImageDir.Close()
+		defer opts.PinnedSnapshotDir.Close()
+		if !opts.Resume {
+			if err := prepareStop(work, &head, opts.MemoryGeneration); err != nil {
+				return err
+			}
+		}
+		if err := opts.PrepareFilestoreSnapshot(targets); err != nil {
+			return err
+		}
+		cfg := *conf
+		cfg.MemoryDirtyTracking = "write-protect"
+		keep = !opts.Resume
+		if err := s.Checkpoint(&cfg, cid, raw, opts); err != nil {
+			if keep {
+				// Only a definitively unstarted/aborted transaction can
+				// be forgotten. Preserve ambiguous outcomes for recovery.
+				if _, e := os.Stat(filepath.Join(raw, "checkpoint.img")); errors.Is(e, os.ErrNotExist) {
+					keep = false
+				}
+			}
+			return err
+		}
+	}
+	// Failure up to publication retains the complete previous dirty set.
+	if opts.Resume {
+		defer func() {
+			if !published {
+				if err := s.call(boot.ContMgrDiscardMemoryDelta, &boot.MemoryDeltaArgs{MemoryGeneration: opts.MemoryGeneration}, nil); err != nil {
+					log.Warningf("discard checkpoint candidate: %v", err)
+				}
+			}
+		}()
+	}
+	im := imageManifest{Version: 1, Generation: opts.MemoryGeneration}
+	var next boot.CheckpointHead
+	defer next.Close()
+	if err := assembleImage(out, raw, frozen, &head, &im, &next, originalInode); err != nil {
+		return fmt.Errorf("compose checkpoint: %w", err)
+	}
+	if opts.Resume && s.CheckpointPins != "" {
+		pin := filepath.Join(s.CheckpointPins, "head-"+im.Generation)
+		files := next.Files[:1]
+		if next.Root {
+			files = next.Files[:2]
+		}
+		if err := retainFiles(pin, files); err != nil {
+			return err
+		}
+		defer func() {
+			if !published {
+				os.RemoveAll(pin)
+			}
+		}()
+	}
+	if err := writeImageFile(out, "manifest.json", func(f *os.File) error { return json.NewEncoder(f).Encode(im) }); err != nil {
+		return err
+	}
+	if err := syncImageDir(out); err != nil {
+		return err
+	}
+	// Publish the entire directory in one rename. An existing committed
+	// generation is a non-empty directory and must never be replaced.
+	if err := os.Rename(out, final); err != nil {
+		return err
+	}
+	published = true
+	if err := syncImageDir(path); err != nil {
+		return fmt.Errorf("checkpoint visible, directory sync incomplete: %w", err)
+	}
+	keep = false
+	if opts.Resume {
+		if err := s.call(boot.ContMgrCommitCheckpointHead, &next, nil); err != nil {
+			// Already published. A lost reply is harmless. The next capture
+			// asks the live Sentry which generation it actually committed.
+			log.Warningf("checkpoint published, baseline commit unconfirmed: %v", err)
+		} else if s.CheckpointPins != "" && head.Generation != "" && filepath.Base(head.Generation) == head.Generation {
+			if err := os.RemoveAll(filepath.Join(s.CheckpointPins, "head-"+head.Generation)); err != nil {
+				log.Warningf("release previous head: %v", err)
+			}
+		}
+	}
+	log.Infof("published checkpoint %s: %+v", im.Generation, im.Stats)
+	return nil
+}
+
+func syncImageDir(path string) error {
+	d, err := openImageDir(path)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+func assembleImage(out, raw, frozen string, head *boot.CheckpointHead, im *imageManifest, next *boot.CheckpointHead, originalInode uint64) error {
+	c := imageCopier{stats: &im.Stats, originalInode: originalInode}
+	for name, size := range map[string]*int64{"checkpoint.img": &im.StateBytes, "pages_meta.img": &im.MetaBytes} {
+		src, err := os.Open(filepath.Join(raw, name))
+		if err != nil {
+			return err
+		}
+		defer src.Close()
+		st, err := src.Stat()
+		if err != nil {
+			return err
+		}
+		*size = st.Size()
+		if err := writeImageFile(out, name, func(dst *os.File) error { return c.copyAt(dst, src, 0, 0, *size) }); err != nil {
+			return err
+		}
+	}
+	side, err := os.Open(filepath.Join(raw, "memory-delta.json"))
+	if err != nil {
+		return err
+	}
+	defer side.Close()
+	packed, err := os.Open(filepath.Join(raw, "pages.img"))
+	if err != nil {
+		return err
+	}
+	defer packed.Close()
+	if err := writeImageFile(out, "pages.img", func(dst *os.File) error { return c.pages(dst, packed, side, head, im) }); err != nil {
+		return err
+	}
+	rootSide, err := os.Open(filepath.Join(frozen, "filestores.json"))
+	if err != nil {
+		return err
+	}
+	defer rootSide.Close()
+	im.Root, err = readFrozen(rootSide)
+	if err != nil {
+		return err
+	}
+	paths := []string{filepath.Join(out, "pages.img")}
+	if im.Root != nil {
+		local, err := os.Open(filepath.Join(frozen, "filestore-0"))
+		if err != nil {
+			return err
+		}
+		defer local.Close()
+		if err := writeImageFile(out, "filestore-0", func(dst *os.File) error { return c.root(dst, local, im.Root, head) }); err != nil {
+			return err
+		}
+		paths = append(paths, filepath.Join(out, "filestore-0"), local.Name(), rootSide.Name())
+		im.RootData = c.data
+		next.Root = true
+		next.Frozen = true
+	}
+	next.Generation = im.Generation
+	next.MainBytes = im.MainBytes
+	for _, p := range paths {
+		f, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		next.Files = append(next.Files, f)
+	}
+	return next.Validate()
+}
+
+// retainFiles keeps private names for lazy pages and the complete root. A
+// provider that invalidates open descriptors on unlink requires names even
+// after a successful restore. Retain the same inodes where possible.
+func retainFiles(pin string, files []*os.File) (retErr error) {
+	if err := os.Mkdir(pin, 0700); err != nil {
+		return err
+	}
+	defer func() {
+		if retErr != nil {
+			os.RemoveAll(pin)
+		}
+	}()
+	c := imageCopier{stats: &copyStats{}}
+	for i, src := range files {
+		info, err := src.Stat()
+		if err != nil {
+			return err
+		}
+		name := filepath.Base(src.Name())
+		dst := filepath.Join(pin, name)
+		if err := os.Link(src.Name(), dst); err == nil {
+			fi, err := os.Lstat(dst)
+			if err != nil {
+				return err
+			}
+			if !os.SameFile(info, fi) {
+				return fmt.Errorf("retained file changed: %s", name)
+			}
+			continue
+		} else if !unavailable(err) && !errors.Is(err, unix.EPERM) && !errors.Is(err, unix.EMLINK) {
+			return err
+		}
+		if err := writeImageFile(pin, name, func(f *os.File) error { return c.copyAt(f, src, 0, 0, info.Size()) }); err != nil {
+			return err
+		}
+		private, err := os.Open(dst)
+		if err != nil {
+			return err
+		}
+		files[i] = private
+		src.Close()
+	}
+	return nil
+}

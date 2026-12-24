@@ -8,6 +8,8 @@ package(
 go_library(
     name = "sandbox",
     srcs = [
+        "automatic.go",
+        "automatic_stop.go",
         "compose.go",
         "network.go",
         "network_unsafe.go",

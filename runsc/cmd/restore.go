@@ -136,6 +136,9 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
 		return util.Errorf("Rootless mode not supported with %q", r.Name())
 	}
 
+	if err := sandbox.ConfigureImage(conf, r.imagePath); err != nil {
+		return util.Errorf("configuring checkpoint: %v", err)
+	}
 	bundleDir := r.bundleDir
 	if bundleDir == "" {
 		bundleDir = getwdOrDie()

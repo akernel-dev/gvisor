@@ -976,7 +976,7 @@ func (c *Container) Checkpoint(conf *config.Config, imagePath string, opts sandb
 	if err := c.checkpointRestoreSupported("checkpoint"); err != nil {
 		return err
 	}
-	if err := c.requireStatus("checkpoint", Created, Running, Paused); err != nil {
+	if err := c.requireStatus("checkpoint", Created, Running, Paused); err != nil && (opts.Resume || c.Sandbox == nil || c.Sandbox.CheckpointWork == "" || c.Status != Stopped) {
 		return err
 	}
 	cleanImgPath, err := sandbox.ValidateConsistentDirPath(imagePath)
@@ -1024,12 +1024,23 @@ func (c *Container) Checkpoint(conf *config.Config, imagePath string, opts sandb
 		if err := fresh.checkpointRestoreSupported("checkpoint"); err != nil {
 			return err
 		}
-		if err := fresh.requireStatus("checkpoint", Created, Running, Paused); err != nil {
+		if err := fresh.requireStatus("checkpoint", Created, Running, Paused); err != nil && (opts.Resume || fresh.Sandbox == nil || fresh.Sandbox.CheckpointWork == "" || fresh.Status != Stopped) {
 			return err
 		}
 		target = fresh
 	}
 
+	if target.Sandbox.CheckpointWork != "" {
+		if len(target.GoferMountConfs) == 0 {
+			return fmt.Errorf("automatic checkpoint requires root mount configuration")
+		}
+		targets, err := target.filestoreSnapshotTargets()
+		if err != nil {
+			return err
+		}
+		opts.ContainerCreatedAt = target.CreatedAt
+		return target.Sandbox.AutomaticCheckpoint(conf, target.ID, imagePath, opts, targets)
+	}
 	removeCreatedSnapDir := func(err error) error { return err }
 	if opts.FilestoreSnapshotDir != "" {
 		if err := sandbox.CheckLocalCapture(imagePath, opts.SplitFSCheckpointPaths); err != nil {

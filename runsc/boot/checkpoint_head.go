@@ -185,11 +185,11 @@ type CopyStats struct {
 	Captured      int64 `json:"ram_captured"`
 	Inherited     int64 `json:"ram_inherited"`
 	RootInherited int64 `json:"root_inherited"`
-	RootCloned    int64 `json:"root_cloned"`
-	RootWritten   int64 `json:"root_written"`
-	Cloned        int64 `json:"cloned"`
-	RangeCopied   int64 `json:"range_copied"`
-	Buffered      int64 `json:"buffered"`
+
+	RootWritten int64 `json:"root_written"`
+
+	RangeCopied int64 `json:"range_copied"`
+	Buffered    int64 `json:"buffered"`
 }
 
 // VerifyPublishedImage applies the restore checks before a stopped publisher

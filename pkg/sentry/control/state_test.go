@@ -964,8 +964,8 @@ func TestPreSaveValidatesLiveKernelStateBeforeStop(t *testing.T) {
 		}
 	})
 
-	// Second mount cross-device FICLONE must fail pre-save with EXDEV.
-	t.Run("reject/cross_device_second_mount", func(t *testing.T) {
+	// A second mount may require a cross-device copy.
+	t.Run("accept/cross_device_second_mount", func(t *testing.T) {
 		sameDir := t.TempDir()
 		var baseSt unix.Stat_t
 		if err := unix.Stat(sameDir, &baseSt); err != nil {
@@ -1010,13 +1010,13 @@ func TestPreSaveValidatesLiveKernelStateBeforeStop(t *testing.T) {
 			},
 		}
 		t.Cleanup(func() { _ = o.Close() })
-		if err := (&State{Kernel: k}).SaveWithOpts(o, &SaveRestoreExecOpts{}); err == nil || !strings.Contains(err.Error(), "different filesystem") {
-			t.Fatalf("SaveWithOpts(cross-device) = %v, want different filesystem error", err)
+		if err := k.ValidateSave(k.SupervisorContext(), &kernel.SaveOpts{PrivateMFExternalContent: true, FilestoreSnapshots: o.FilestoreSnapshots, FilestoreSidecar: o.FilestoreSidecar}, false, nil); err != nil {
+			t.Fatalf("ValidateSave(cross-device) = %v", err)
 		}
 	})
 
 	// Positive controls: valid external extent (tracked & untracked),
-	// untracked flat extent, reflink, and tracked plain capture all pass.
+	// untracked flat extent, sidecar, and tracked plain capture all pass.
 	for _, tc := range []struct {
 		name    string
 		tracked bool
@@ -1061,7 +1061,7 @@ func TestPreSaveValidatesLiveKernelStateBeforeStop(t *testing.T) {
 			},
 		},
 		{
-			name:   "non_lazy_reflink",
+			name:   "non_lazy_sidecar",
 			origin: "non-lazy",
 			opts: func(t *testing.T, rid checkpoint.ResourceID) *kernel.SaveOpts {
 				return &kernel.SaveOpts{

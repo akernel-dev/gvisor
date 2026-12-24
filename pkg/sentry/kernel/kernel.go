@@ -808,7 +808,7 @@ type SaveOpts struct {
 	// FilestoreSnapshots, if non-empty, requests in-freeze-window snapshots
 	// of the private MemoryFiles: after the kernel pauses and before
 	// memory-file metadata is serialized, each MemoryFile identified by ID
-	// has its backing file FICLONE'd (reflink-cloned) to Dest, so the
+	// has its backing file copied to Dest, so the
 	// snapshot and the saved metadata describe the same instant (valid with
 	// Resume/leave-running).
 	FilestoreSnapshots []checkpoint.FilestoreSnapshot

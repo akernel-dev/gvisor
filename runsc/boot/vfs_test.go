@@ -261,7 +261,6 @@ func TestRestoreMemberFilestores(t *testing.T) {
 			member := func(name string, lazy bool) containerInfo {
 				conf := testConfig()
 				conf.FilestoreAdoptDir = dir
-				conf.FilestoreCloneOnAdopt = false
 				conf.FilestoreLazyRestore = config.RestoreStandard
 				if err := os.WriteFile(dir+"/"+name, []byte(contents), 0600); err != nil {
 					t.Fatal(err)

@@ -72,8 +72,8 @@ type State struct {
 // FilestoreSnapshotTarget identifies one filestore snapshot destination for
 // the Save RPC's FilePayload.
 type FilestoreSnapshotTarget struct {
-	// AllowCopy permits in-freeze copying when clone is unavailable.
-	AllowCopy  bool
+	// Transient allows private online staging to defer synchronization.
+	Transient  bool
 	SnapshotID string                `json:"snapshot_id,omitempty"`
 	ResourceID checkpoint.ResourceID `json:"resource_id"`
 	// Name is the artifact file name the destination will get in the
@@ -111,7 +111,7 @@ type SaveOpts struct {
 	PrivateMFExternalContent bool `json:"private_mf_external_content"`
 
 	// FilestoreSnapshot specifies in-freeze-window filestore snapshots: each
-	// private MemoryFile matching a target's ResourceID is FICLONE'd to the
+	// private MemoryFile matching a target's ResourceID is copied to the
 	// target's donated destination FD after the kernel pauses and before
 	// memory-file metadata is serialized, so the snapshot and the saved
 	// metadata describe the same instant (valid with Resume/leave-running).
@@ -515,8 +515,7 @@ func setSaveOptsForLocalCheckpointFiles(o *SaveOpts, saveOpts *state.SaveOpts) e
 		destFile := saveOpts.OwnFilestoreFile(dest.ReleaseToFile("filestore snapshot dest"))
 		saveOpts.FilestoreSnapshots = append(saveOpts.FilestoreSnapshots, checkpoint.FilestoreSnapshot{
 			SnapshotID: t.SnapshotID,
-			AllowCopy:  t.AllowCopy,
-			Transient:  t.AllowCopy && o.Resume,
+			Transient:  t.Transient && o.Resume,
 			ID:         t.ResourceID,
 			Name:       t.Name,
 			Dest:       destFile,

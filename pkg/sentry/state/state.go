@@ -80,7 +80,7 @@ type SaveOpts struct {
 	// FilestoreSnapshots, if non-empty, requests in-window snapshots of the
 	// private MemoryFiles: inside the save freeze window (after Pause, before
 	// memory-file metadata serialization), each MemoryFile identified by ID
-	// has its backing file FICLONE'd to Dest. This makes the snapshot and the
+	// has its backing file copied to Dest. This makes the snapshot and the
 	// saved metadata describe the same instant, so it is correct even with
 	// Resume (leave-running). Name is the artifact file name recorded in the
 	// sidecar. The type lives in pkg/sentry/checkpoint to avoid an import

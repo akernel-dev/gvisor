@@ -337,3 +337,40 @@ func TestWriteResumePublishReceiptsFailures(t *testing.T) {
 		t.Fatalf("PostCoreSaveError unwrap failed: %+v", got)
 	}
 }
+
+func TestCopySparsePrivateView(t *testing.T) {
+	file := func() *os.File {
+		f, err := os.CreateTemp(t.TempDir(), "layer")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		return f
+	}
+	src, dst := file(), file()
+	want := make([]byte, (2<<20)+13)
+	copy(want[4097:], "before")
+	if err := src.Truncate(int64(len(want))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.WriteAt([]byte("before"), 4097); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dst.WriteAt([]byte("stale"), 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := CopySparse(src, src); err == nil {
+		t.Fatal("accepted aliased files")
+	}
+	n, fallback, err := CopySparse(dst, src)
+	if err != nil || n+fallback < 6 || n+fallback > int64(len(want)) {
+		t.Fatalf("range=%d buffered=%d err=%v", n, fallback, err)
+	}
+	if _, err := src.WriteAt([]byte("after!"), 4097); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(dst.Name())
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("private view differs after resume: size=%d err=%v", len(got), err)
+	}
+}

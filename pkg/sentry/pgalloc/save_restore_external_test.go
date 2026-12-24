@@ -17,7 +17,6 @@ package pgalloc
 import (
 	"bytes"
 	"context"
-	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -27,7 +26,6 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -354,20 +352,7 @@ func TestDemandFilestoreSnapshot(t *testing.T) {
 			}
 			continue
 		}
-		if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOTTY) {
-			// On non-reflink test filesystems, copy the allocated range at
-			// the clone boundary, before SaveTo gets a chance to fill holes.
-			if err := dest.Truncate(int64(live.ChunkCount()) * chunkSize); err != nil {
-				t.Fatal(err)
-			}
-			buf := make([]byte, fr.Length())
-			if _, err := live.file.ReadAt(buf, int64(fr.Start)); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := dest.WriteAt(buf, int64(fr.Start)); err != nil {
-				t.Fatal(err)
-			}
-		} else if err != nil {
+		if err != nil {
 			t.Fatal(err)
 		}
 		var next bytes.Buffer
@@ -962,7 +947,7 @@ func TestExternalContentSnapshotCredentialsResetPerSaveWindow(t *testing.T) {
 	}
 
 	// Emulate the state left behind by a completed window-1 SnapshotToFd()
-	// (FICLONE is not available on all test filesystems, so stash the
+	// (store the
 	// credentials the snapshot would have recorded directly).
 	func() {
 		sf, err := os.Open(stalePath)

@@ -29,7 +29,7 @@ import (
 
 // PostCoreSaveError wraps an error writing auxiliary publication metadata
 // (filestores.json.tmp or completion receipts) after every core checkpoint
-// writer (statefile, pages, split-FS, filestore clones, memory-delta) has
+// writer (statefile, pages, split-FS, filestore copies, memory-delta) has
 // completed and closed cleanly.
 type PostCoreSaveError struct {
 	SidecarWritten bool
@@ -258,7 +258,7 @@ func WriteResumePublishReceipts(target *ResumePublishTarget, sidecarBytes int64,
 }
 
 // FilestoreSnapshot identifies a private MemoryFile (by ResourceID) and the
-// destination host file its backing file is FICLONE'd (reflink-cloned) to
+// destination host file its backing file is copied to
 // during a state checkpoint's freeze window. Taking the snapshot inside the
 // window makes the filestore snapshot and the saved memory-state metadata
 // describe the same instant, which is what allows the combination to remain
@@ -267,8 +267,6 @@ func WriteResumePublishReceipts(target *ResumePublishTarget, sidecarBytes int64,
 // It is defined here (rather than in pkg/sentry/state) so that both
 // pkg/sentry/kernel and pkg/sentry/state can use it without an import cycle.
 type FilestoreSnapshot struct {
-	// AllowCopy permits in-freeze copying when clone is unavailable.
-	AllowCopy bool
 	// Transient is set only for private online captures. The publisher
 	// synchronizes the completed output before installing the new head.
 	Transient bool
@@ -280,8 +278,8 @@ type FilestoreSnapshot struct {
 	// snapshot directory (e.g. "filestore-0"); it is recorded in the
 	// filestores.json sidecar manifest.
 	Name string
-	// Dest is the (pre-created, empty) destination file for the reflink
-	// clone. It lives on the same filesystem as the snapshot directory.
+	// Dest is the (pre-created, empty) destination file for the frozen
+	// copy. It lives on the same filesystem as the snapshot directory.
 	Dest *os.File
 }
 
@@ -309,7 +307,7 @@ type FilestoreSidecarEntry struct {
 	Delta *FilestoreDelta `json:"delta,omitempty"`
 }
 
-// FrozenLayer describes ownership at the instant of the XFS reflink.
+// FrozenLayer describes ownership at the instant of the frozen copy.
 type FrozenLayer struct {
 	SnapshotID      string `json:"snapshot_id"`
 	BaseInode       uint64 `json:"base_inode"`
@@ -537,4 +535,61 @@ func ForEachData(f *os.File, start, end int64, visit func(int64, int64) error) e
 		start = hole
 	}
 	return nil
+}
+
+// CopySparse copies a stable source into a private file. The caller excludes
+// writers until this returns. Holes in the source remain zero in the result.
+// Counts cover data ranges only, irrespective of physical block allocation.
+func CopySparse(dst, src *os.File) (ranges, buffered int64, err error) {
+	info, err := src.Stat()
+	if err != nil {
+		return 0, 0, err
+	}
+	out, err := dst.Stat()
+	if err != nil {
+		return 0, 0, err
+	}
+	if !info.Mode().IsRegular() || !out.Mode().IsRegular() || os.SameFile(info, out) {
+		return 0, 0, fmt.Errorf("expected distinct regular files")
+	}
+	if err := dst.Truncate(0); err != nil {
+		return 0, 0, err
+	}
+	if err := dst.Truncate(info.Size()); err != nil {
+		return 0, 0, err
+	}
+	var buf []byte
+	err = ForEachData(src, 0, info.Size(), func(off, end int64) error {
+		for off < end && buf == nil {
+			in, out := off, off
+			n, err := unix.CopyFileRange(int(src.Fd()), &in, int(dst.Fd()), &out, int(min(end-off, 1<<30)), 0)
+			switch err {
+			case unix.EINTR:
+				continue
+			case nil:
+				if n > 0 {
+					off += int64(n)
+					ranges += int64(n)
+					continue
+				}
+			case unix.EXDEV, unix.ENOSYS, unix.EOPNOTSUPP, unix.EINVAL, unix.ENOTTY:
+			default:
+				return err
+			}
+			buf = make([]byte, 256<<10)
+		}
+		for off < end {
+			chunk := buf[:min(int64(len(buf)), end-off)]
+			if _, err := src.ReadAt(chunk, off); err != nil {
+				return err
+			}
+			if _, err := dst.WriteAt(chunk, off); err != nil {
+				return err
+			}
+			off += int64(len(chunk))
+			buffered += int64(len(chunk))
+		}
+		return nil
+	})
+	return ranges, buffered, err
 }

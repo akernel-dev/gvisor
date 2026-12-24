@@ -209,10 +209,8 @@ type SaveOpts struct {
 
 // externalContentInfoLocked returns the exact size and sampled fingerprint to
 // record for an ExternalContent save. If SnapshotToFd() captured an in-window
-// snapshot during the current save, the snapshot's values are used (reflink
-// guarantees they stay stable even if the original file diverges after the
-// window, e.g. with leave-running); otherwise the backing file's current
-// values are sampled (valid because the kernel is paused throughout the save).
+// snapshot during the current save, use its stable values even if the live
+// file diverges after resume. Otherwise sample the paused backing file.
 //
 // Precondition: f.mu is locked.
 func (f *MemoryFile) externalContentInfoLocked() (uint64, string, error) {
@@ -248,26 +246,14 @@ func (f *MemoryFile) BeginSaveWindow() {
 	f.externalSavedFingerprint = ""
 }
 
-// SnapshotToFd reflink-clones (FICLONE) the backing file's current contents to
-// dst, and records the snapshot's size and sampled fingerprint for the ongoing
-// save, so that SaveTo(ExternalContent) embeds values describing the snapshot
-// rather than the original (which may diverge after the save window).
-//
-// It is used to internalize the filestore snapshot into the checkpoint's
-// freeze window (runsc checkpoint --filestore-snapshot-dir), making the
-// snapshot and the saved memory-state metadata describe the same instant.
-//
-// Precondition: the kernel is paused (no writers to the backing file), and
-// SaveTo(ExternalContent) is called on the same MemoryFile afterwards. Both
-// the backing file and dst must be on a filesystem supporting reflink
-// (e.g. XFS/btrfs); otherwise this fails loudly (EOPNOTSUPP/EXDEV).
-func (f *MemoryFile) SnapshotToFd(dst *os.File, snapshotID string) (size uint64, fingerprint string, delta *checkpoint.FilestoreDelta, err error) {
-	return f.SnapshotToFdWithFallback(dst, snapshotID, false, false)
+// SnapshotToFd freezes the backing file in the current paused save window.
+func (f *MemoryFile) SnapshotToFd(dst *os.File, snapshotID string) (uint64, string, *checkpoint.FilestoreDelta, error) {
+	return f.FreezeToFD(dst, snapshotID, false)
 }
 
-// SnapshotToFdWithFallback keeps the live file quiescent until a complete
-// frozen copy exists, even when the filesystem cannot clone the inode.
-func (f *MemoryFile) SnapshotToFdWithFallback(dst *os.File, snapshotID string, allowCopy, transient bool) (size uint64, fingerprint string, delta *checkpoint.FilestoreDelta, err error) {
+// FreezeToFD copies a quiescent backing file before recording its ownership
+// and fingerprint. Only private online staging can defer the durability barrier.
+func (f *MemoryFile) FreezeToFD(dst *os.File, snapshotID string, transient bool) (size uint64, fingerprint string, delta *checkpoint.FilestoreDelta, err error) {
 	if f.file == nil {
 		return 0, "", nil, fmt.Errorf("MemoryFile %p has no backing file to snapshot", f)
 	}
@@ -283,41 +269,11 @@ func (f *MemoryFile) SnapshotToFdWithFallback(dst *os.File, snapshotID string, a
 		}
 	}
 	started := time.Now()
-	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, dst.Fd(), unix.FICLONE, f.file.Fd()); errno != 0 {
-		if !allowCopy || (errno != unix.EXDEV && errno != unix.EOPNOTSUPP && errno != unix.ENOTTY && errno != unix.ENOSYS && errno != unix.EINVAL) {
-			return 0, "", nil, fmt.Errorf("FICLONE of filestore backing file to snapshot failed: %w", errno)
-		}
-		info, err := f.file.Stat()
-		if err != nil {
-			return 0, "", nil, err
-		}
-		// Preserve holes for sparse overlays, including cleared local ranges.
-		if err := dst.Truncate(0); err != nil {
-			return 0, "", nil, err
-		}
-		if err := dst.Truncate(info.Size()); err != nil {
-			return 0, "", nil, err
-		}
-		buf := make([]byte, 256<<10)
-		err = checkpoint.ForEachData(f.file, 0, info.Size(), func(off, end int64) error {
-			for off < end {
-				b := buf[:min(int64(len(buf)), end-off)]
-				if _, err := f.file.ReadAt(b, off); err != nil {
-					return err
-				}
-				if _, err := dst.WriteAt(b, off); err != nil {
-					return err
-				}
-				off += int64(len(b))
-			}
-			return nil
-		})
-		if err != nil {
-			return 0, "", nil, err
-		}
-		log.Infof("Filestore freeze used buffered copy: %d bytes", info.Size())
+	ranges, buffered, err := checkpoint.CopySparse(dst, f.file)
+	if err != nil {
+		return 0, "", nil, fmt.Errorf("freeze filestore: %w", err)
 	}
-	cloned := time.Now()
+	copied := time.Now()
 	if !transient {
 		if err := dst.Sync(); err != nil {
 			return 0, "", nil, fmt.Errorf("failed to fsync filestore snapshot: %w", err)
@@ -332,8 +288,8 @@ func (f *MemoryFile) SnapshotToFdWithFallback(dst *os.File, snapshotID string, a
 	if f.lazy != nil && snapshotID != "" {
 		delta, fp, err = f.lazy.freezeLayer(dst, fi.Size(), snapshotID)
 	} else if f.lazy != nil {
-		// The live inode and clone still have identical contents. Publish the
-		// durable clone, but reuse cached live pages when classifying the delta.
+		// The live inode and frozen copy still have identical contents. Use
+		// cached live pages when classifying the delta.
 		delta, fp, err = f.lazy.snapshotDelta(f.file, fi.Size())
 	} else {
 		fp, err = checkpoint.FingerprintFile(dst)
@@ -341,7 +297,7 @@ func (f *MemoryFile) SnapshotToFdWithFallback(dst *os.File, snapshotID string, a
 	if err != nil {
 		return 0, "", nil, fmt.Errorf("failed to fingerprint filestore snapshot: %w", err)
 	}
-	log.Infof("Filestore snapshot timing: clone_us=%d sync_us=%d scan_and_fingerprint_us=%d", cloned.Sub(started).Microseconds(), synced.Sub(cloned).Microseconds(), time.Since(synced).Microseconds())
+	log.Infof("Filestore snapshot timing: copy_us=%d range_bytes=%d buffered_bytes=%d sync_us=%d scan_and_fingerprint_us=%d", copied.Sub(started).Microseconds(), ranges, buffered, synced.Sub(copied).Microseconds(), time.Since(synced).Microseconds())
 	f.externalSavedSize = uint64(fi.Size())
 	f.externalSavedFingerprint = fp
 	return f.externalSavedSize, f.externalSavedFingerprint, delta, nil
@@ -477,7 +433,7 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		// source so that LoadFrom() can reject a wrong or diverged adopted
 		// file. If an in-checkpoint snapshot (SnapshotToFd) already captured
 		// the contents during this save window, its recorded values are used:
-		// the snapshot file is reflink-stable while the original may diverge
+		// the snapshot file is stable while the original may diverge
 		// after the window (leave-running).
 		extSize, extFP, err := f.externalContentInfoLocked()
 		if err != nil {

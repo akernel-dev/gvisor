@@ -60,7 +60,7 @@ type CheckpointOpts struct {
 
 	// FilestoreSnapshotDir internalizes the filestore capture: inside the
 	// checkpoint's freeze window, each private MemoryFile's backing file is
-	// reflink-cloned to FilestoreSnapshotFiles[i] (created by the container
+	// copied to FilestoreSnapshotFiles[i] (created by the container
 	// process under this directory), and the filestores.json manifest is
 	// written to FilestoreSidecarFile and renamed into place on success.
 	// Requires SkipFilestorePages.
@@ -414,7 +414,7 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 			}
 			opt.FilestoreSnapshot = append(opt.FilestoreSnapshot, control.FilestoreSnapshotTarget{
 				SnapshotID: snapshotID,
-				AllowCopy:  opts.automatic,
+				Transient:  opts.automatic && opts.Resume,
 				ResourceID: opts.FilestoreSnapshotTargets[i],
 				Name:       fmt.Sprintf("filestore-%d", i),
 				FDIndex:    base + i,

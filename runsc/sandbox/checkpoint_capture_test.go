@@ -424,6 +424,7 @@ func TestCheckpointStoppingPrePublishFailurePreservesFilesAndResumesPublish(t *t
 						FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
 					}
 					if tracked {
+						opts.automatic = true
 						opts.generation = "G1"
 						opts.parent = "G0"
 					}
@@ -473,24 +474,14 @@ func TestCheckpointStoppingPrePublishFailurePreservesFilesAndResumesPublish(t *t
 					published, err := ResumeCheckpointPublish(imgDir, CheckpointOpts{
 						FilestoreSnapshotDir: snapDir,
 						extentSnapshot:       extent,
+						automatic:            tracked,
 						ExpectedSandboxID:    sb.ID,
 						ExpectedContainerID:  "c",
 					})
 					if err != nil || !published {
 						t.Fatalf("ResumeCheckpointPublish = (published=%t, err=%v), want (true, nil)", published, err)
 					}
-					if _, err := os.Stat(filepath.Join(snapDir, "filestores.json")); err != nil {
-						t.Fatalf("filestores.json missing after resume-publish: %v", err)
-					}
-					for _, tmp := range []string{
-						filepath.Join(snapDir, "filestores.json.tmp"),
-						filepath.Join(imgDir, checkpoint.ImageResumePublishReceiptName),
-						filepath.Join(snapDir, checkpoint.SnapshotResumePublishReceiptName),
-					} {
-						if _, err := os.Lstat(tmp); !errors.Is(err, fs.ErrNotExist) {
-							t.Fatalf("temp file %s left behind after resume-publish: %v", tmp, err)
-						}
-					}
+					assertReplayedSidecar(t, imgDir, snapDir, tracked)
 					if extent {
 						assertCaptureJSONMatchesDisk(t, snapDir, imgDir, tracked)
 					}

@@ -82,8 +82,11 @@ the workspace. A retry after rename checks the manifest and member sizes at the 
 missing receipts leave the outcome uncertain. Preserve the workspace for
 inspection. Retrying never sends a second save in this state.
 
-The separate full-mode filestore sidecar recovery command applies to
-explicitly managed mounts. It never advances an automatic memory epoch.
+The separate `checkpoint --resume-publish` command applies only to full
+checkpoints with explicitly managed mounts. It rejects incremental captures
+before publishing the sidecar or removing either receipt. Retry an incremental
+checkpoint with the original command and the final image path.
+
 A full snapshot of a lazy root includes the inherited data. It reads the
 immutable baseline for inherited ranges and the local file for private
 ranges, preserving private holes as zeroes. The regression in

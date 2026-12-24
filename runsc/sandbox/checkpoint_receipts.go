@@ -99,6 +99,13 @@ func validateCompletionReceipt(r *checkpoint.ResumePublishReceipt, opts Checkpoi
 	if !opts.ExpectedSandboxStartTime.IsZero() && r.SandboxStartTimeUnixNano != opts.ExpectedSandboxStartTime.UnixNano() {
 		return fmt.Errorf("completion receipt sandbox start timestamp (%d) does not match sandbox %q (%d)", r.SandboxStartTimeUnixNano, opts.ExpectedSandboxID, opts.ExpectedSandboxStartTime.UnixNano())
 	}
+	// A fresh root may be flat even when the memory stream is packed.
+	// Full replay would skip composition and delete the receipts needed
+	// to retry the private capture, even if the sidecar is already visible.
+	deltaSize, hasDelta := r.ImageFiles["memory-delta.json"]
+	if hasDelta && !opts.automatic {
+		return fmt.Errorf("incremental capture requires retrying the stopping checkpoint with the final --image-path and without --resume-publish")
+	}
 	if r.ExtentMode != opts.extentSnapshot {
 		if r.ExtentMode {
 			return fmt.Errorf("capture %q is an extent snapshot; extent recovery required", r.CaptureID)
@@ -126,7 +133,6 @@ func validateCompletionReceipt(r *checkpoint.ResumePublishReceipt, opts Checkpoi
 	}
 	metaSize, hasMeta := r.ImageFiles[checkpointfiles.PagesMetadataFileName]
 	pagesSize, hasPages := r.ImageFiles[checkpointfiles.PagesFileName]
-	deltaSize, hasDelta := r.ImageFiles["memory-delta.json"]
 	wantCount := 1
 	if hasMeta || hasPages {
 		if !hasMeta || !hasPages || metaSize <= 0 || pagesSize < 0 {

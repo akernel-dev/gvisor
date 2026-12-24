@@ -36,6 +36,27 @@ import (
 	"gvisor.dev/gvisor/runsc/donation"
 )
 
+func assertReplayedSidecar(t *testing.T, imgDir, snapDir string, private bool) {
+	t.Helper()
+	if _, serr := os.Stat(filepath.Join(snapDir, "filestores.json")); serr != nil {
+		t.Fatalf("filestores.json missing after resume: %v", serr)
+	}
+	for _, gone := range []string{"filestores.json.tmp", "capture.json.tmp"} {
+		if _, serr := os.Lstat(filepath.Join(snapDir, gone)); !errors.Is(serr, fs.ErrNotExist) {
+			t.Fatalf("stray temp %s left after resume: %v", gone, serr)
+		}
+	}
+	for _, receipt := range []string{
+		filepath.Join(snapDir, checkpoint.SnapshotResumePublishReceiptName),
+		filepath.Join(imgDir, checkpoint.ImageResumePublishReceiptName),
+	} {
+		_, err := os.Lstat(receipt)
+		if private && err != nil || !private && !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("receipt %s after replay (private=%t): %v", receipt, private, err)
+		}
+	}
+}
+
 func TestResumePublishHardExitSubprocess(t *testing.T) {
 	if stage := os.Getenv("RUNSC_TEST_HARD_EXIT_STAGE"); stage != "" {
 		imgDir := os.Getenv("RUNSC_TEST_IMG_DIR")
@@ -156,23 +177,7 @@ func TestResumePublishHardExitSubprocess(t *testing.T) {
 			if !published || rerr != nil {
 				t.Fatalf("ResumeCheckpointPublish(%s) = (%t, %v), want (true, nil)", tc.name, published, rerr)
 			}
-			if _, serr := os.Stat(filepath.Join(snapDir, "filestores.json")); serr != nil {
-				t.Fatalf("filestores.json missing after resume: %v", serr)
-			}
-			for _, gone := range []string{"filestores.json.tmp", "capture.json.tmp"} {
-				if _, serr := os.Lstat(filepath.Join(snapDir, gone)); !errors.Is(serr, fs.ErrNotExist) {
-					t.Fatalf("stray temp %s left after resume: %v", gone, serr)
-				}
-			}
-			for _, receipt := range []string{
-				filepath.Join(snapDir, checkpoint.SnapshotResumePublishReceiptName),
-				filepath.Join(imgDir, checkpoint.ImageResumePublishReceiptName),
-			} {
-				_, err := os.Lstat(receipt)
-				if tc.private && err != nil || !tc.private && !errors.Is(err, fs.ErrNotExist) {
-					t.Fatalf("receipt %s after replay (private=%t): %v", receipt, tc.private, err)
-				}
-			}
+			assertReplayedSidecar(t, imgDir, snapDir, tc.private)
 			if tc.extent {
 				assertCaptureJSONMatchesDisk(t, snapDir, imgDir, false)
 			}

@@ -81,7 +81,7 @@ func (c *Checkpoint) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.copySources, "copy-sources", "", "JSON descriptor bindings from the immutable image provider (automatic checkpoints only)")
 	f.BoolVar(&c.skipFilestorePages, "skip-filestore-pages", false, "skip saving page contents of private (disk-backed) MemoryFiles; only segment metadata is saved and the backing host filestore files must be captured out-of-band and adopted on restore (experimental)")
 	f.StringVar(&c.filestoreSnapshotDir, "filestore-snapshot-dir", "", "directory in which private snapshots of the writable-layer filestores are written inside the checkpoint's freeze window, together with a filestores.json artifact manifest. Requires --skip-filestore-pages and an empty directory. Valid with --leave-running (snapshots and metadata describe the same instant). Restores adopt the directory via --filestore-adopt-dir (experimental)")
-	f.BoolVar(&c.resumePublish, "resume-publish", false, "complete host-side filestore manifest publication for an already-stopped checkpoint capture without contacting the sandbox")
+	f.BoolVar(&c.resumePublish, "resume-publish", false, "complete filestore publication for a stopped full checkpoint. For incremental checkpoints, retry the original checkpoint command")
 	f.BoolVar(&c.direct, "direct", false, "use O_DIRECT for writing checkpoint pages file")
 	f.StringVar(&c.cudaCheckpointPath, "cuda-checkpoint-path", "", "path to the cuda-checkpoint binary in the container")
 	f.BoolVar(&c.cudaCheckpointSequential, "cuda-checkpoint-sequential", false, "run cuda-checkpoint sequentially in the container")

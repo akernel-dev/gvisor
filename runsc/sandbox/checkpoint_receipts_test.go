@@ -554,6 +554,7 @@ func TestResumeCheckpointPublishValidation(t *testing.T) {
 			opts := CheckpointOpts{
 				FilestoreSnapshotDir:       snapDir,
 				extentSnapshot:             optExtent,
+				automatic:                  tc.deltaJSON != "",
 				ExpectedSandboxID:          "sb-valid",
 				ExpectedContainerID:        "c-valid",
 				ExpectedContainerCreatedAt: time.Unix(0, receipt.ContainerCreatedAtUnixNano),
@@ -706,6 +707,29 @@ func TestResumeCheckpointPublishValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("full_replay_rejects_private_delta", func(t *testing.T) {
+		// Even with a flat root, the packed memory stream still needs
+		// composition. Full recovery must not consume its two receipts.
+		delta := `{"generation":"G2","parent":"G1","main_logical_bytes":8192,"inherited":[{"out_logical_off":0,"parent_pages_off":0,"length":4096}]}`
+		img, snap, _ := setupValid(t, false, delta, nil)
+		opts := CheckpointOpts{FilestoreSnapshotDir: snap}
+		for _, visible := range []bool{false, true} {
+			if published, err := ResumeCheckpointPublish(img, opts); published || err == nil || !strings.Contains(err.Error(), "incremental") {
+				t.Fatalf("full replay with visible=%t got (%t, %v), want rejection", visible, published, err)
+			}
+			if _, err := os.Stat(filepath.Join(snap, "filestores.json")); (visible && err != nil) || (!visible && !errors.Is(err, fs.ErrNotExist)) {
+				t.Fatalf("full replay changed sidecar visibility (was %t): %v", visible, err)
+			}
+			// A private retry validates both receipts before and after rename.
+			private := opts
+			private.automatic = true
+			if published, err := ResumeCheckpointPublish(img, private); !published || err != nil {
+				t.Fatalf("private replay with visible=%t got (%t, %v)", visible, published, err)
+			}
+			assertReplayedSidecar(t, img, snap, true)
+		}
+	})
+
 	t.Run("positive_fully_inherited_zero_byte_pages_img", func(t *testing.T) {
 		resetCheckpointTestHooks(t)
 		deltaJSON := `{"generation":"G2","parent":"G1","main_logical_bytes":4096,"inherited":[{"out_logical_off":0,"parent_pages_off":0,"length":4096}]}` + "\n"
@@ -713,6 +737,7 @@ func TestResumeCheckpointPublishValidation(t *testing.T) {
 		published, err := ResumeCheckpointPublish(imgDir, CheckpointOpts{
 			FilestoreSnapshotDir: snapDir,
 			extentSnapshot:       true,
+			automatic:            true,
 			ExpectedSandboxID:    "sb-valid",
 			ExpectedContainerID:  "c-valid",
 		})

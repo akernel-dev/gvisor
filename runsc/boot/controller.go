@@ -712,7 +712,7 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error) 
 	}
 
 	if o.AutoHead {
-		if !o.HavePagesFile || o.UseCheckpointGofer || o.MemoryGeneration == "" || cm.l.root.conf.CheckpointMode != "auto" {
+		if !o.HavePagesFile || o.UseCheckpointGofer || o.MemoryGeneration == "" || !cm.l.root.conf.IncrementalCheckpoints() {
 			return fmt.Errorf("invalid automatic checkpoint restore")
 		}
 		head := CheckpointHead{Generation: o.MemoryGeneration, MainBytes: o.MainBytes, Root: o.FilestoreBaselineFile, Origin: o.FilestoreBaselineFile, OriginData: o.originData}

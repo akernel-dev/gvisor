@@ -44,7 +44,7 @@ def run(args, tmp, other):
         live.mkdir(exist_ok=True)
         flags = [*base, f"--root={tmp}/runtime-{cid}"]
         if cmd[0] in ("run", "create"):
-            flags.append("--checkpoint-mode=auto")
+            flags.append("--checkpoint-mode=incremental")
         if args.pins:
             flags.append(f"--checkpoint-pin-dir={args.pins}")
         if not args.memory_only:

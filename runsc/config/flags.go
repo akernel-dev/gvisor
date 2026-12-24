@@ -139,7 +139,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 
 	// Flags that control sandbox runtime behavior: MM related.
 	flagSet.String("checkpoint-pin-dir", "", "private root for automatic checkpoints when open files may not survive unlink")
-	flagSet.String("checkpoint-mode", "full", "checkpoint policy: full or auto (standalone Systrap incremental images)")
+	flagSet.String("checkpoint-mode", "full", "checkpoint policy: full (default) or incremental (Systrap manages the baseline)")
 	flagSet.String("memory-dirty-tracking", "off", "enable experimental Systrap application memory dirty tracking")
 	flagSet.Bool("app-huge-pages", true, "enable use of huge pages for application memory; requires /sys/kernel/mm/transparent_hugepage/shmem_enabled = advise")
 
@@ -365,7 +365,7 @@ func NewFromFlags(flagSet *flag.FlagSet) (*Config, error) {
 		conf.RootDir = DefaultRootDir()
 	}
 
-	if conf.CheckpointMode == "auto" {
+	if conf.IncrementalCheckpoints() {
 		conf.EnableAutomaticCheckpoints()
 	}
 	if err := conf.Validate(); err != nil {
@@ -567,10 +567,17 @@ func getVal(field reflect.Value) string {
 	}
 }
 
+const checkpointIncremental = "incremental"
+
+// IncrementalCheckpoints reports whether runsc owns the tracking baseline.
+func (c *Config) IncrementalCheckpoints() bool {
+	return c.CheckpointMode == checkpointIncremental
+}
+
 // EnableAutomaticCheckpoints selects the same defaults for an explicit
 // launch and for automatic image detection, preserving operator overrides.
 func (c *Config) EnableAutomaticCheckpoints() {
-	c.CheckpointMode = "auto"
+	c.CheckpointMode = checkpointIncremental
 	if _, set := c.explicitlySet["memory-dirty-tracking"]; !set {
 		c.MemoryDirtyTracking = "write-protect"
 	}

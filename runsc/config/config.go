@@ -638,7 +638,7 @@ func (c *Config) Validate() error {
 	}
 	switch c.CheckpointMode {
 	case "", "full":
-	case "auto":
+	case checkpointIncremental:
 		if c.MemoryDirtyTracking != "write-protect" || c.FilestoreAdoptDir != "" {
 			return fmt.Errorf("automatic checkpoints require write tracking and a fresh writable layer")
 		}

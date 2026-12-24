@@ -1020,7 +1020,7 @@ func TestContainerManagerMemoryDeltaRPCValidation(t *testing.T) {
 	k := &kernel.Kernel{}
 	k.SetMemoryFile(mf)
 	l := &Loader{k: k, state: started}
-	l.root.conf = &config.Config{CheckpointMode: "auto"}
+	l.root.conf = &config.Config{CheckpointMode: "incremental"}
 	defer l.checkpointHead.Close()
 	cm := &containerManager{l: l}
 	head := testCheckpointHeads(t)
@@ -1110,7 +1110,7 @@ func TestConcurrentRestoreAndMemoryDeltaRPCNoRace(t *testing.T) {
 	defer newMF.Destroy()
 
 	l := &Loader{k: oldK, state: created}
-	l.root.conf = &config.Config{CheckpointMode: "auto"}
+	l.root.conf = &config.Config{CheckpointMode: "incremental"}
 	defer l.checkpointHead.Close()
 	head := testCheckpointHeads(t)
 	cm := &containerManager{l: l}

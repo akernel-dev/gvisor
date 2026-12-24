@@ -26,6 +26,36 @@ import (
 	"gvisor.dev/gvisor/runsc/flag"
 )
 
+func TestCheckpointMode(t *testing.T) {
+	for _, mode := range []string{"", "full", "incremental", "auto", "reflink"} {
+		flags := flag.NewFlagSet("test", flag.ContinueOnError)
+		RegisterFlags(flags)
+		if err := flags.Set("platform", "systrap"); err != nil {
+			t.Fatal(err)
+		}
+		if mode != "" {
+			if err := flags.Set("checkpoint-mode", mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c, err := NewFromFlags(flags)
+		switch mode {
+		case "", "full":
+			if err != nil || c.CheckpointMode != "full" || c.IncrementalCheckpoints() {
+				t.Fatalf("mode %q: want full, err=%v", mode, err)
+			}
+		case "incremental":
+			if err != nil || !c.IncrementalCheckpoints() || c.MemoryDirtyTracking != "write-protect" || c.RestorePagePrefetch != "none" {
+				t.Fatalf("missing incremental defaults, err=%v", err)
+			}
+		default:
+			if err == nil || !strings.Contains(err.Error(), "invalid checkpoint mode") {
+				t.Fatalf("mode %q: got %v, want invalid checkpoint mode", mode, err)
+			}
+		}
+	}
+}
+
 func TestRestorePagePolicy(t *testing.T) {
 	for _, values := range [][]string{
 		{"none", "2", "1048576"}, {"all", "128", "67108864"},

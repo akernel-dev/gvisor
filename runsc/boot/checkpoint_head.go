@@ -95,7 +95,7 @@ func (cm *containerManager) GetCheckpointHead(_ *struct{}, out *CheckpointHead) 
 	l := cm.l
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.root.conf.CheckpointMode != "auto" {
+	if !l.root.conf.IncrementalCheckpoints() {
 		return fmt.Errorf("automatic checkpoints disabled")
 	}
 	h := l.checkpointHead
@@ -123,7 +123,7 @@ func (cm *containerManager) CommitCheckpointHead(in *CheckpointHead, _ *struct{}
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.root.conf.CheckpointMode != "auto" || h.Generation == "" || h.Origin || h.Root != h.Frozen {
+	if !l.root.conf.IncrementalCheckpoints() || h.Generation == "" || h.Origin || h.Root != h.Frozen {
 		return fmt.Errorf("invalid checkpoint baseline commit")
 	}
 	if err := h.Validate(); err != nil {

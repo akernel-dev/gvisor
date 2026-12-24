@@ -376,7 +376,7 @@ func New(conf *config.Config, args *Args) (*Sandbox, error) {
 		StartTime:           starttime.Get(),
 		NoRootContainer:     args.NoRootContainer,
 	}
-	if conf.CheckpointMode == "auto" {
+	if conf.IncrementalCheckpoints() {
 		s.CheckpointWork = conf.RootDir
 		o := conf.GetOverlay2()
 		if m := o.RootOverlayMedium(); m.IsBackedByAnon() {

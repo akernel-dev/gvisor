@@ -10,12 +10,12 @@ sudo timeout -k 10s 180s unshare --mount --pid --fork --mount-proc \
 
 The test runs once with ordinary paging and once with immutable parent sharing. Each run saves G0, starts a fresh sandbox with a separate runtime root from a complete G0 `pages.img`, captures G1 through G3 while the guest continues running, then restores the published G3 in another sandbox. At G2 it forces a write failure on a small tmpfs, checks that the failed attempt removed every file it created, unmounts immediately, and retries in the same directory against G1. The test also checks that a conflicting destination is preserved. The parent and child processes check every byte of their private mappings, including pages written through guest stores and pipe reads.
 
-## Automatic checkpoints
+## Incremental checkpoints
 
-Select automatic tracking when creating a Systrap sandbox. The default policy is still `full`. These examples assume a matching runtime bundle, compatible OCI bundles, a private writable directory per instance and an immutable lower filesystem. Use absolute paths.
+Select `incremental` when creating a Systrap sandbox. The runtime chooses its own baseline and writes a full first image. The experimental `auto` spelling and explicit parent and generation options are unsupported. Drain pending captures with the original binary pair before switching formats. The default policy is still `full`. These examples assume a matching runtime bundle, compatible OCI bundles, a private writable directory per instance and an immutable lower filesystem. Use absolute paths.
 
 ```sh
-runsc --platform=systrap --checkpoint-mode=auto --filestore-parent-mountns=true \
+runsc --platform=systrap --checkpoint-mode=incremental --filestore-parent-mountns=true \
     --overlay2=root:dir=/local/a,size=128M run --bundle=/bundle --detach A
 runsc checkpoint --leave-running --image-path=/images/G0 A
 runsc checkpoint --leave-running --image-path=/images/G1 A
@@ -24,7 +24,7 @@ runsc --platform=systrap --filestore-parent-mountns=true --overlay2=root:dir=/lo
 runsc checkpoint --leave-running --image-path=/images/G2 B
 ```
 
-Restore detects the image format before creating a new sandbox. For a previously created instance, supply `--checkpoint-mode=auto` to `create`. The mode enables write protection and defaults to demand paging. For trusted immutable data, `--restore-parent-pages=immutable` enables read-only mappings with copy on write during background restore. Use `wait --restore` separately if forced prefetch is desired.
+Restore detects the image format before creating a new sandbox. For a previously created instance, supply `--checkpoint-mode=incremental` to `create`. The mode enables write protection and defaults to demand paging. For trusted immutable data, `--restore-parent-pages=immutable` enables read-only mappings with copy on write during background restore. Use `wait --restore` separately if forced prefetch is desired.
 
 Each output has a complete `runsc/` directory with a manifest, state, split page metadata, flat pages and optionally a root filestore. A single directory rename publishes the image after file and directory sync. Treat published files as immutable and use a fresh destination for every capture. The caller owns the output path exclusively for the operation. An image has no parent path or reference to another image. Deleting another generation is safe. After a successful restore, deleting the source directory is safe under the retention contract below. This format is experimental and requires matching binaries. The overlay contract currently supports a single root filestore or memory-only save, with uncompressed state and no separate filesystem checkpoints.
 
@@ -92,7 +92,7 @@ SIGBUS. Restrict sharing to an appropriate trust domain given page-cache timing
 side channels.
 
 ```sh
-runsc --platform=systrap --checkpoint-mode=auto \
+runsc --platform=systrap --checkpoint-mode=incremental \
     --restore-parent-pages=immutable --restore-page-prefetch=none \
     --restore-map-unit=65536 restore --background --detach \
     --bundle="$bundle" --image-path=/images/G2 "$dst"

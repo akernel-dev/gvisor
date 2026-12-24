@@ -47,7 +47,7 @@ def run_test(tmp, runsc, policy):
     generations = set()
     cid = "source"
     try:
-        call("--checkpoint-mode=auto", "run", "--detach", cid)
+        call("--checkpoint-mode=incremental", "run", "--detach", cid)
         for g in range(4):
             if g:
                 (control / f"step-{g}").touch()

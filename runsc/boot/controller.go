@@ -547,8 +547,6 @@ func handleCheckpointSaveError(resume bool, err error, res *control.SaveResult) 
 	if err != nil && !resume && res != nil {
 		var postCore *checkpoint.PostCoreSaveError
 		if errors.As(err, &postCore) {
-			res.CoreSaved = true
-			res.SidecarWritten = postCore.SidecarWritten
 			res.PostSaveError = postCore.Error()
 			return nil
 		}

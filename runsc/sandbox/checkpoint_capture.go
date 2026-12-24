@@ -254,11 +254,10 @@ func (s *Sandbox) capture(conf *config.Config, cid, imagePath string, opts Check
 	if opt.DeferMemoryDeltaCommit {
 		state.pending = opt.MemoryGeneration
 	}
-	if !opts.Resume && saveRes.CoreSaved && saveRes.PostSaveError != "" {
+	if !opts.Resume && saveRes.PostSaveError != "" {
+		// Receipts are written before the sidecar. Neither is usable on
+		// a reported metadata failure. Keep the completed core files.
 		localArtifacts.release()
-		if saveRes.SidecarWritten && dirs.sidecar != nil && syncFilestoreSidecar(dirs.sidecar) == nil && dirs.sidecar.Close() == nil {
-			dirs.sidecarID = fileIdentityRef{}
-		}
 		return fmt.Errorf("checkpointing container %q (core checkpoint files completed and preserved on disk, but writing auxiliary publish metadata failed so --resume-publish is unavailable): %s", cid, saveRes.PostSaveError)
 	}
 	if opts.FilestoreSnapshotDir == "" {

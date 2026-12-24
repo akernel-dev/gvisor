@@ -139,7 +139,7 @@ func TestPostCoreSidecarWriteFailureWithoutReceipts(t *testing.T) {
 			want = io.ErrShortWrite
 		}
 		var pce *PostCoreSaveError
-		if !errors.As(err, &pce) || pce.SidecarWritten || !errors.Is(err, want) {
+		if !errors.As(err, &pce) || !errors.Is(err, want) {
 			t.Errorf("write failure %v: got %v, want PostCoreSaveError wrapping %v", failure, err, want)
 		}
 	}
@@ -237,8 +237,8 @@ func TestWriteResumePublishReceiptsFailures(t *testing.T) {
 						t.Fatalf("WritePostCoreFilestoreMetadata succeeded despite %s failure on receipt %d", op, receiptNum)
 					}
 					var pce *PostCoreSaveError
-					if !errors.As(err, &pce) || pce.SidecarWritten {
-						t.Fatalf("err = %v, want *PostCoreSaveError{SidecarWritten:false}", err)
+					if !errors.As(err, &pce) {
+						t.Fatalf("err = %v, want *PostCoreSaveError", err)
 					}
 					if op == "sync" && !errors.Is(err, syscall.ENOSPC) {
 						t.Fatalf("err = %v, want ENOSPC", err)
@@ -319,8 +319,8 @@ func TestWriteResumePublishReceiptsFailures(t *testing.T) {
 		}
 		err = WritePostCoreFilestoreMetadata(f, nil, target)
 		var pce *PostCoreSaveError
-		if !errors.As(err, &pce) || pce.SidecarWritten || !errors.Is(err, syscall.ENOSPC) {
-			t.Fatalf("WritePostCoreFilestoreMetadata = %v, want *PostCoreSaveError{SidecarWritten:false, ENOSPC}", err)
+		if !errors.As(err, &pce) || !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("WritePostCoreFilestoreMetadata = %v, want *PostCoreSaveError wrapping ENOSPC", err)
 		}
 		fi, err := os.Stat(sidecarPath)
 		if err != nil {
@@ -331,9 +331,9 @@ func TestWriteResumePublishReceiptsFailures(t *testing.T) {
 		}
 	})
 
-	wrapped := &PostCoreSaveError{SidecarWritten: false, Err: syscall.ENOSPC}
+	wrapped := &PostCoreSaveError{Err: syscall.ENOSPC}
 	var got *PostCoreSaveError
-	if !errors.As(wrapped, &got) || got.SidecarWritten || !errors.Is(wrapped, syscall.ENOSPC) {
+	if !errors.As(wrapped, &got) || !errors.Is(wrapped, syscall.ENOSPC) {
 		t.Fatalf("PostCoreSaveError unwrap failed: %+v", got)
 	}
 }

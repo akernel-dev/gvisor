@@ -163,7 +163,7 @@ func TestCheckpointRenameNoReplaceFallback(t *testing.T) {
 // deterministically rejects publication (hitting the exact size mismatch on
 // EOF) across both delivered structured replies and dropped EOF replies, while
 // preserving core files + clones and keeping sb.Checkpointed == false. A true
-// core save failure (RemoteError, CoreSaved=false) still cleans up all partial
+// core save failure (RemoteError) still cleans up all partial
 // files, and a zero-mount post-core failure is also covered.
 func TestCheckpointStoppingPostCoreAuxiliaryFailurePreservesCore(t *testing.T) {
 	writeCoreAndBuildTarget := func(o *control.SaveOpts, firstReceiptReadOnlyPath string) ([]checkpoint.FilestoreSidecarEntry, *checkpoint.ResumePublishTarget, func(), error) {
@@ -344,8 +344,8 @@ func TestCheckpointStoppingPostCoreAuxiliaryFailurePreservesCore(t *testing.T) {
 					// Call the EXACT production function used by Kernel.saveToLocked.
 					metaErr := checkpoint.WritePostCoreFilestoreMetadata(o.Files[o.FilestoreSidecarFDIndex], entries, target)
 					var pce *checkpoint.PostCoreSaveError
-					if !errors.As(metaErr, &pce) || pce.SidecarWritten {
-						return nil, fmt.Errorf("WritePostCoreFilestoreMetadata = %v, want *PostCoreSaveError{SidecarWritten:false}", metaErr)
+					if !errors.As(metaErr, &pce) {
+						return nil, fmt.Errorf("WritePostCoreFilestoreMetadata = %v, want *PostCoreSaveError", metaErr)
 					}
 					return pce, nil
 				}
@@ -366,8 +366,6 @@ func TestCheckpointStoppingPostCoreAuxiliaryFailurePreservesCore(t *testing.T) {
 							if err != nil {
 								return err
 							}
-							res.CoreSaved = true
-							res.SidecarWritten = pce.SidecarWritten
 							res.PostSaveError = pce.Error()
 							return nil
 						},
@@ -405,7 +403,7 @@ func TestCheckpointStoppingPostCoreAuxiliaryFailurePreservesCore(t *testing.T) {
 				}
 				if !dropReply {
 					// Delivered structured error removes incomplete receipts and
-					// filestores.json.tmp (SidecarWritten=false).
+					// filestores.json.tmp.
 					for _, rp := range []string{
 						filepath.Join(imgDir, checkpoint.ImageResumePublishReceiptName),
 						filepath.Join(snapDir, checkpoint.SnapshotResumePublishReceiptName),
@@ -484,8 +482,8 @@ func TestCheckpointStoppingPostCoreAuxiliaryFailurePreservesCore(t *testing.T) {
 			defer restoreHooks()
 			metaErr := checkpoint.WritePostCoreFilestoreMetadata(o.Files[o.FilestoreSidecarFDIndex], entries, target)
 			var pce *checkpoint.PostCoreSaveError
-			if !errors.As(metaErr, &pce) || pce.SidecarWritten {
-				return fmt.Errorf("WritePostCoreFilestoreMetadata = %v, want *PostCoreSaveError{SidecarWritten:false}", metaErr)
+			if !errors.As(metaErr, &pce) {
+				return fmt.Errorf("WritePostCoreFilestoreMetadata = %v, want *PostCoreSaveError", metaErr)
 			}
 			return io.ErrUnexpectedEOF
 		}
@@ -523,7 +521,7 @@ func TestCheckpointStoppingPostCoreAuxiliaryFailurePreservesCore(t *testing.T) {
 		}
 	})
 
-	// Control case: a true core save failure (RemoteError, CoreSaved=false)
+	// Control case: a true core save failure (RemoteError)
 	// through real uRPC still cleans up all invalid/incomplete artifacts.
 	t.Run("true_core_save_failure_remote_error_cleans_up", func(t *testing.T) {
 		resetCheckpointTestHooks(t)

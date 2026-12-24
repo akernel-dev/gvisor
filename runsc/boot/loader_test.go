@@ -1317,8 +1317,7 @@ func TestEventAndSaveRejectedDuringRestoreKernelRelease(t *testing.T) {
 
 func TestCheckpointPostCoreSaveErrorStructuredResult(t *testing.T) {
 	postErr := &checkpoint.PostCoreSaveError{
-		SidecarWritten: true,
-		Err:            fmt.Errorf("writing snapshot completion receipt: ENOSPC"),
+		Err: fmt.Errorf("writing snapshot completion receipt: ENOSPC"),
 	}
 	// Stopping capture with non-nil SaveResult converts PostCoreSaveError into
 	// a structured result with nil RPC error so uRPC delivers the payload.
@@ -1326,20 +1325,19 @@ func TestCheckpointPostCoreSaveErrorStructuredResult(t *testing.T) {
 	if err := handleCheckpointSaveError(false, postErr, &res); err != nil {
 		t.Fatalf("handleCheckpointSaveError(stopping, postCore) = %v, want nil", err)
 	}
-	if !res.CoreSaved || !res.SidecarWritten || !strings.Contains(res.PostSaveError, "ENOSPC") {
+	if !strings.Contains(res.PostSaveError, "ENOSPC") {
 		t.Fatalf("unexpected SaveResult: %+v", res)
 	}
 
-	// Stopping capture with deferred sidecar write failure reports SidecarWritten=false.
+	// Sidecar errors have the same recovery boundary as receipt errors.
 	var resNoSidecar control.SaveResult
 	sidecarErr := &checkpoint.PostCoreSaveError{
-		SidecarWritten: false,
-		Err:            fmt.Errorf("failed to write filestores.json sidecar: ENOSPC"),
+		Err: fmt.Errorf("failed to write filestores.json sidecar: ENOSPC"),
 	}
 	if err := handleCheckpointSaveError(false, sidecarErr, &resNoSidecar); err != nil {
 		t.Fatalf("handleCheckpointSaveError(stopping, sidecarErr) = %v, want nil", err)
 	}
-	if !resNoSidecar.CoreSaved || resNoSidecar.SidecarWritten || !strings.Contains(resNoSidecar.PostSaveError, "sidecar") {
+	if !strings.Contains(resNoSidecar.PostSaveError, "sidecar") {
 		t.Fatalf("unexpected SaveResult: %+v", resNoSidecar)
 	}
 
@@ -1348,7 +1346,7 @@ func TestCheckpointPostCoreSaveErrorStructuredResult(t *testing.T) {
 	if err := handleCheckpointSaveError(true, postErr, &resLeave); err == nil {
 		t.Fatal("handleCheckpointSaveError(leave-running, postCore) = nil, want error")
 	}
-	if resLeave.CoreSaved || resLeave.PostSaveError != "" {
+	if resLeave.PostSaveError != "" {
 		t.Fatalf("leave-running SaveResult mutated: %+v", resLeave)
 	}
 
@@ -1357,7 +1355,7 @@ func TestCheckpointPostCoreSaveErrorStructuredResult(t *testing.T) {
 	if err := handleCheckpointSaveError(false, fmt.Errorf("core state save failed"), &resCoreFail); err == nil {
 		t.Fatal("handleCheckpointSaveError(stopping, coreFail) = nil, want error")
 	}
-	if resCoreFail.CoreSaved || resCoreFail.PostSaveError != "" {
+	if resCoreFail.PostSaveError != "" {
 		t.Fatalf("core-fail SaveResult mutated: %+v", resCoreFail)
 	}
 }

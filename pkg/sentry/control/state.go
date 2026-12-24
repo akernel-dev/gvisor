@@ -186,12 +186,10 @@ type ResumePublishOpts struct {
 // When a stopping capture's core checkpoint files all completed and closed
 // cleanly but writing auxiliary publication metadata (filestores.json.tmp or
 // completion receipts) failed, Checkpoint returns a nil RPC error with
-// CoreSaved=true and PostSaveError set so the host preserves the core capture
+// PostSaveError set so the host preserves the core capture
 // instead of treating it as an incomplete RemoteError.
 type SaveResult struct {
-	CoreSaved      bool   `json:"core_saved,omitempty"`
-	SidecarWritten bool   `json:"sidecar_written,omitempty"`
-	PostSaveError  string `json:"post_save_error,omitempty"`
+	PostSaveError string `json:"post_save_error,omitempty"`
 }
 
 // SaveRestoreExecOpts contains options for executing a binary

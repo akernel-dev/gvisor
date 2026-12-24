@@ -32,8 +32,7 @@ import (
 // writer (statefile, pages, split-FS, filestore copies, memory-delta) has
 // completed and closed cleanly.
 type PostCoreSaveError struct {
-	SidecarWritten bool
-	Err            error
+	Err error
 }
 
 // Error implements error.Error.
@@ -393,43 +392,35 @@ func WriteAndSyncFilestoreSidecar(w io.Writer, data []byte) error {
 //  3. Write the sidecar LAST. Only captures with completion receipts need a
 //     durable sidecar here so --resume-publish can recover a lost RPC reply.
 //
-// Any error is returned wrapped in *PostCoreSaveError{SidecarWritten: false}.
+// An error at this point must preserve the completed core files.
 func WritePostCoreFilestoreMetadata(sidecar io.Writer, entries []FilestoreSidecarEntry, resumePublish *ResumePublishTarget) error {
+	if err := writeFilestoreMetadata(sidecar, entries, resumePublish); err != nil {
+		return &PostCoreSaveError{Err: err}
+	}
+	return nil
+}
+
+func writeFilestoreMetadata(sidecar io.Writer, entries []FilestoreSidecarEntry, resumePublish *ResumePublishTarget) error {
 	sidecarBytes, err := MarshalFilestoreSidecar(entries)
 	if err != nil {
-		return &PostCoreSaveError{
-			SidecarWritten: false,
-			Err:            fmt.Errorf("failed to marshal filestores.json sidecar: %w", err),
-		}
+		return fmt.Errorf("failed to marshal filestores.json sidecar: %w", err)
 	}
 	if resumePublish != nil {
 		sidecarFile, ok := sidecar.(*os.File)
 		if !ok {
-			return &PostCoreSaveError{
-				SidecarWritten: false,
-				Err:            fmt.Errorf("filestores.json sidecar writer must be an *os.File when writing completion receipts"),
-			}
+			return fmt.Errorf("filestores.json sidecar writer must be an *os.File when writing completion receipts")
 		}
 		fi, statErr := sidecarFile.Stat()
 		if statErr != nil {
-			return &PostCoreSaveError{
-				SidecarWritten: false,
-				Err:            fmt.Errorf("stating filestores.json sidecar for completion receipt: %w", statErr),
-			}
+			return fmt.Errorf("stating filestores.json sidecar for completion receipt: %w", statErr)
 		}
 		st, ok := fi.Sys().(*syscall.Stat_t)
 		if !ok || st.Ino == 0 {
-			return &PostCoreSaveError{
-				SidecarWritten: false,
-				Err:            fmt.Errorf("missing syscall.Stat_t identity for filestores.json sidecar"),
-			}
+			return fmt.Errorf("missing syscall.Stat_t identity for filestores.json sidecar")
 		}
 		sidecarSum := sha256.Sum256(sidecarBytes)
 		if err := WriteResumePublishReceipts(resumePublish, int64(len(sidecarBytes)), hex.EncodeToString(sidecarSum[:]), st.Dev, st.Ino); err != nil {
-			return &PostCoreSaveError{
-				SidecarWritten: false,
-				Err:            fmt.Errorf("failed to write resume-publish completion receipts: %w", err),
-			}
+			return fmt.Errorf("failed to write resume-publish completion receipts: %w", err)
 		}
 		err = WriteAndSyncFilestoreSidecar(sidecar, sidecarBytes)
 	} else {
@@ -442,10 +433,7 @@ func WritePostCoreFilestoreMetadata(sidecar io.Writer, entries []FilestoreSideca
 		}
 	}
 	if err != nil {
-		return &PostCoreSaveError{
-			SidecarWritten: false,
-			Err:            fmt.Errorf("failed to write filestores.json sidecar: %w", err),
-		}
+		return fmt.Errorf("failed to write filestores.json sidecar: %w", err)
 	}
 	return nil
 }

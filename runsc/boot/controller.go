@@ -950,6 +950,7 @@ func (cm *containerManager) onRestoreFailed(err error) {
 	cm.l.mu.Lock()
 	cm.l.state = restoreFailed
 	cm.l.restoreErr = err
+	cm.l.dropCheckpointHeadLocked()
 	r := cm.restorer
 	cm.restorer = nil
 	cm.l.mu.Unlock()
@@ -957,7 +958,6 @@ func (cm *containerManager) onRestoreFailed(err error) {
 		r.abort()
 	}
 	cm.l.restoreDone.Broadcast()
-
 }
 
 func (cm *containerManager) onRestoreDone(s Savings) {

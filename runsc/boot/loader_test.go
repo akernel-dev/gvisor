@@ -1014,6 +1014,39 @@ func testCheckpointHeads(t *testing.T) func(string) *CheckpointHead {
 	}
 }
 
+func TestFailedRestoreDropsCheckpointHead(t *testing.T) {
+	l := &Loader{state: restoringStarted}
+	l.root.conf = &config.Config{CheckpointMode: "incremental"}
+	l.restoreDone = sync.NewCond(&l.mu)
+	cm := &containerManager{l: l}
+	src := testCheckpointHeads(t)("G0")
+	l.checkpointHead = *src
+	if err := l.checkpointHead.duplicate(); err != nil {
+		t.Fatal(err)
+	}
+	owned := l.checkpointHead.Files[0]
+	t.Cleanup(func() { owned.Close() })
+	var borrowed CheckpointHead
+	if err := cm.GetCheckpointHead(nil, &borrowed); err != nil {
+		t.Fatal(err)
+	}
+	defer borrowed.Close()
+	cm.onRestoreFailed(fmt.Errorf("background read failed"))
+	if _, err := owned.Stat(); err == nil || l.checkpointHead.Generation != "" {
+		t.Error("failed loader still retains the restore baseline")
+	}
+	var late CheckpointHead
+	defer late.Close()
+	if err := cm.GetCheckpointHead(nil, &late); err == nil {
+		t.Error("failed loader lent out a baseline")
+	}
+	for _, f := range []*os.File{src.Files[0], borrowed.Files[0]} {
+		if _, err := f.Stat(); err != nil {
+			t.Errorf("closed a separately owned descriptor: %v", err)
+		}
+	}
+}
+
 func TestContainerManagerMemoryDeltaRPCValidation(t *testing.T) {
 	mf := newTestDeltaMemoryFile(t)
 	defer mf.Destroy()

@@ -942,13 +942,11 @@ func (l *Loader) activeKernel() (*kernel.Kernel, error) {
 	return l.activeKernelLocked()
 }
 
-// activeMemoryFileForDelta returns the active kernel's MemoryFile while
+// activeMemoryFileForDeltaLocked returns the active kernel's MemoryFile while
 // rejecting unstarted, restoring, or failed-restore states.
 //
-// +checklocksexclude:l.mu
-func (l *Loader) activeMemoryFileForDelta() (*pgalloc.MemoryFile, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+// +checklocks:l.mu
+func (l *Loader) activeMemoryFileForDeltaLocked() (*pgalloc.MemoryFile, error) {
 	if l.state != started && l.state != restoringStarted && l.state != restored {
 		return nil, fmt.Errorf("cannot update memory delta while sandbox is in state=%s", l.state)
 	}
@@ -968,7 +966,9 @@ func (l *Loader) discardMemoryDelta(args *MemoryDeltaArgs) error {
 	}
 	l.saveMu.Lock()
 	defer l.saveMu.Unlock()
-	mf, err := l.activeMemoryFileForDelta()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	mf, err := l.activeMemoryFileForDeltaLocked()
 	if err != nil {
 		return err
 	}

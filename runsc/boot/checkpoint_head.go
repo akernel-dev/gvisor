@@ -90,6 +90,15 @@ func (h *CheckpointHead) duplicate() error {
 // ReleaseAfterSend drops the duplicates made for this reply.
 func (h *CheckpointHead) ReleaseAfterSend() { h.Close() }
 
+// dropCheckpointHeadLocked releases only the loader's own references.
+// Publishers already holding a duplicate remain independent.
+//
+// +checklocks:l.mu
+func (l *Loader) dropCheckpointHeadLocked() {
+	l.checkpointHead.Close()
+	l.checkpointHead = CheckpointHead{}
+}
+
 // GetCheckpointHead gives a short-lived publisher its own file references.
 func (cm *containerManager) GetCheckpointHead(_ *struct{}, out *CheckpointHead) error {
 	l := cm.l
@@ -97,6 +106,9 @@ func (cm *containerManager) GetCheckpointHead(_ *struct{}, out *CheckpointHead) 
 	defer l.mu.Unlock()
 	if !l.root.conf.IncrementalCheckpoints() {
 		return fmt.Errorf("automatic checkpoints disabled")
+	}
+	if l.state == restoreFailed {
+		return fmt.Errorf("checkpoint baseline unavailable after restore failure")
 	}
 	h := l.checkpointHead
 	if err := h.duplicate(); err != nil {
@@ -117,12 +129,14 @@ func (cm *containerManager) CommitCheckpointHead(in *CheckpointHead, _ *struct{}
 	l := cm.l
 	l.saveMu.Lock()
 	defer l.saveMu.Unlock()
-	mf, err := l.activeMemoryFileForDelta()
+	// A background failure must not clear the head between the active
+	// state check and installation of the new generation.
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	mf, err := l.activeMemoryFileForDeltaLocked()
 	if err != nil {
 		return err
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	if !l.root.conf.IncrementalCheckpoints() || h.Generation == "" || h.Origin || h.Root != h.Frozen {
 		return fmt.Errorf("invalid checkpoint baseline commit")
 	}

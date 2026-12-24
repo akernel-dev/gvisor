@@ -1196,8 +1196,7 @@ func (l *Loader) Destroy() {
 	// profiling operations.
 	l.ctrl.stop()
 	l.mu.Lock()
-	l.checkpointHead.Close()
-	l.checkpointHead = CheckpointHead{}
+	l.dropCheckpointHeadLocked()
 	l.mu.Unlock()
 
 	// Release all kernel resources. This is only safe after we can no longer

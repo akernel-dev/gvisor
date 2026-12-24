@@ -55,7 +55,7 @@ func ResumeCheckpointPublish(imagePath string, opts CheckpointOpts) (published b
 	imagePath = cleanImgPath
 	opts.FilestoreSnapshotDir = cleanSnapDir
 
-	nestedFilestores, imgDirFD, snapDirFD, err := validateCheckpointDirLayout(imagePath, opts.FilestoreSnapshotDir, opts.ExtentSnapshot, true)
+	nestedFilestores, imgDirFD, snapDirFD, err := validateCheckpointDirLayout(imagePath, opts.FilestoreSnapshotDir, opts.extentSnapshot, true)
 	if err != nil {
 		return false, err
 	}
@@ -115,7 +115,7 @@ func ResumeCheckpointPublish(imagePath string, opts CheckpointOpts) (published b
 	if id.dev != imgReceipt.SidecarDev || id.ino != imgReceipt.SidecarIno {
 		return false, fmt.Errorf("filestore sidecar %q identity does not match completion receipt", sidecarPath)
 	}
-	sidecar, err := validateFilestoreSidecarFromFile(snapDirFD, opts.FilestoreSnapshotDir, sidecarFile, sidecarPath, opts.ExtentSnapshot, imgReceipt)
+	sidecar, err := validateFilestoreSidecarFromFile(snapDirFD, opts.FilestoreSnapshotDir, sidecarFile, sidecarPath, opts.extentSnapshot, imgReceipt)
 	if err != nil {
 		return false, err
 	}
@@ -130,7 +130,7 @@ func ResumeCheckpointPublish(imagePath string, opts CheckpointOpts) (published b
 
 	capturePath := filepath.Join(opts.FilestoreSnapshotDir, "capture.json")
 	captureTmpPath := filepath.Join(opts.FilestoreSnapshotDir, "capture.json.tmp")
-	if !opts.ExtentSnapshot {
+	if !opts.extentSnapshot {
 		for _, name := range []string{"capture.json", "capture.json.tmp"} {
 			if err := rejectMarkerAt(snapDirFD, name); err != nil {
 				return false, fmt.Errorf("unexpected extent manifest in %q: %w", cleanSnapDir, err)

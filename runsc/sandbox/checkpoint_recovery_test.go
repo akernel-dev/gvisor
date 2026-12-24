@@ -99,7 +99,7 @@ func TestResumePublishHardExitSubprocess(t *testing.T) {
 			Compression:              "none",
 			Resume:                   false,
 			SkipFilestorePages:       true,
-			ExtentSnapshot:           extent,
+			extentSnapshot:           extent,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
 		}
@@ -148,7 +148,7 @@ func TestResumePublishHardExitSubprocess(t *testing.T) {
 
 			published, rerr := ResumeCheckpointPublish(imgDir, CheckpointOpts{
 				FilestoreSnapshotDir: snapDir,
-				ExtentSnapshot:       tc.extent,
+				extentSnapshot:       tc.extent,
 				automatic:            tc.private,
 				ExpectedSandboxID:    "sb-hard-exit",
 				ExpectedContainerID:  "c",
@@ -179,7 +179,7 @@ func TestResumePublishHardExitSubprocess(t *testing.T) {
 			if tc.private {
 				// The next publication may fail again. Revalidate the same
 				// completed private sidecar instead of trusting its existence.
-				opts := CheckpointOpts{automatic: true, FilestoreSnapshotDir: snapDir, ExtentSnapshot: tc.extent, ExpectedSandboxID: "sb-hard-exit", ExpectedContainerID: "c"}
+				opts := CheckpointOpts{automatic: true, FilestoreSnapshotDir: snapDir, extentSnapshot: tc.extent, ExpectedSandboxID: "sb-hard-exit", ExpectedContainerID: "c"}
 				if published, err := ResumeCheckpointPublish(imgDir, opts); err != nil || !published {
 					t.Fatalf("second private replay = %t, %v", published, err)
 				}
@@ -227,7 +227,7 @@ func TestResumePublishStateTableAndSecurity(t *testing.T) {
 			Compression:              "none",
 			Resume:                   false,
 			SkipFilestorePages:       true,
-			ExtentSnapshot:           extent,
+			extentSnapshot:           extent,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
 		})
@@ -331,7 +331,7 @@ func TestResumePublishStateTableAndSecurity(t *testing.T) {
 				}
 				published, rerr := ResumeCheckpointPublish(imgDir, CheckpointOpts{
 					FilestoreSnapshotDir: snapDir,
-					ExtentSnapshot:       extent,
+					extentSnapshot:       extent,
 					ExpectedSandboxID:    sb.ID,
 					ExpectedContainerID:  "c",
 				})
@@ -394,7 +394,7 @@ func TestResumePublishStateTableAndSecurity(t *testing.T) {
 		}
 		published, rerr := ResumeCheckpointPublish(imgDir, CheckpointOpts{
 			FilestoreSnapshotDir: snapDir,
-			ExtentSnapshot:       true,
+			extentSnapshot:       true,
 			ExpectedSandboxID:    sb.ID,
 			ExpectedContainerID:  "c",
 		})
@@ -422,7 +422,7 @@ func TestResumePublishStateTableAndSecurity(t *testing.T) {
 					Compression:              "none",
 					Resume:                   false,
 					SkipFilestorePages:       true,
-					ExtentSnapshot:           false,
+					extentSnapshot:           false,
 					FilestoreSnapshotDir:     snapDir,
 					FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
 				})
@@ -464,7 +464,7 @@ func TestResumePublishStateTableAndSecurity(t *testing.T) {
 					Compression:              "none",
 					Resume:                   leaveRunning,
 					SkipFilestorePages:       true,
-					ExtentSnapshot:           true,
+					extentSnapshot:           true,
 					FilestoreSnapshotDir:     snapDir,
 					FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
 				})
@@ -485,7 +485,7 @@ func TestResumePublishStateTableAndSecurity(t *testing.T) {
 						Compression:              "none",
 						Resume:                   true,
 						SkipFilestorePages:       true,
-						ExtentSnapshot:           true,
+						extentSnapshot:           true,
 						FilestoreSnapshotDir:     snapDir,
 						FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
 					}); err != nil {
@@ -498,7 +498,7 @@ func TestResumePublishStateTableAndSecurity(t *testing.T) {
 					}
 					published, rerr := ResumeCheckpointPublish(imgDir, CheckpointOpts{
 						FilestoreSnapshotDir: snapDir,
-						ExtentSnapshot:       true,
+						extentSnapshot:       true,
 						ExpectedSandboxID:    sb.ID,
 						ExpectedContainerID:  "c",
 					})
@@ -600,7 +600,7 @@ func TestLocalCaptureReservedMarker(t *testing.T) {
 			for _, opts := range []CheckpointOpts{
 				{Compression: "none"},
 				{Compression: "flate-best-speed", Resume: true},
-				{Compression: "none", MemoryGeneration: "G1", Resume: true},
+				{Compression: "none", generation: "G1", Resume: true},
 				{Compression: "none", SplitFSCheckpointPaths: []string{"fs/=/"}},
 			} {
 				if err := sb.Checkpoint(&config.Config{MemoryDirtyTracking: "write-protect"}, "c", dir, opts); !errors.Is(err, fs.ErrExist) || called {

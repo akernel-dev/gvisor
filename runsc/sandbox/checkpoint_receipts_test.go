@@ -553,7 +553,7 @@ func TestResumeCheckpointPublishValidation(t *testing.T) {
 			}
 			opts := CheckpointOpts{
 				FilestoreSnapshotDir:       snapDir,
-				ExtentSnapshot:             optExtent,
+				extentSnapshot:             optExtent,
 				ExpectedSandboxID:          "sb-valid",
 				ExpectedContainerID:        "c-valid",
 				ExpectedContainerCreatedAt: time.Unix(0, receipt.ContainerCreatedAtUnixNano),
@@ -712,7 +712,7 @@ func TestResumeCheckpointPublishValidation(t *testing.T) {
 		imgDir, snapDir, _ := setupValid(t, true, deltaJSON, []byte{})
 		published, err := ResumeCheckpointPublish(imgDir, CheckpointOpts{
 			FilestoreSnapshotDir: snapDir,
-			ExtentSnapshot:       true,
+			extentSnapshot:       true,
 			ExpectedSandboxID:    "sb-valid",
 			ExpectedContainerID:  "c-valid",
 		})

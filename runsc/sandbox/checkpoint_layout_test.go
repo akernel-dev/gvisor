@@ -658,7 +658,7 @@ func TestCheckpointNestedFilestoresSubdirCompat(t *testing.T) {
 			// Extent flag must reject D/filestores in ResumeCheckpointPublish!
 			if published, rerr := ResumeCheckpointPublish(imgDir, CheckpointOpts{
 				FilestoreSnapshotDir: snapDir,
-				ExtentSnapshot:       true,
+				extentSnapshot:       true,
 				ExpectedSandboxID:    sb.ID,
 				ExpectedContainerID:  "c",
 			}); published || rerr == nil || !strings.Contains(rerr.Error(), "disjoint") {
@@ -704,7 +704,7 @@ func TestCheckpointNestedFilestoresSubdirCompat(t *testing.T) {
 				Compression:              "none",
 				Resume:                   false,
 				SkipFilestorePages:       true,
-				ExtentSnapshot:           true,
+				extentSnapshot:           true,
 				FilestoreSnapshotDir:     snapDir,
 				FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
 			})

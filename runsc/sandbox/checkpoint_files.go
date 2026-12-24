@@ -87,7 +87,7 @@ func syncDirFD(dirFD int, displayDir string) error {
 }
 
 func validateExtentCapture(opts CheckpointOpts) error {
-	if opts.ExtentSnapshot && (opts.FilestoreSnapshotDir == "" || !opts.SkipFilestorePages || len(opts.FilestoreSnapshotTargets) != 1 || opts.FilestoreSnapshotTargets[0].Path != "/" || len(opts.SplitFSCheckpointPaths) != 0) {
+	if opts.extentSnapshot && (opts.FilestoreSnapshotDir == "" || !opts.SkipFilestorePages || len(opts.FilestoreSnapshotTargets) != 1 || opts.FilestoreSnapshotTargets[0].Path != "/" || len(opts.SplitFSCheckpointPaths) != 0) {
 		return fmt.Errorf("extent publication requires one root filestore snapshot and a local process image")
 	}
 	return nil

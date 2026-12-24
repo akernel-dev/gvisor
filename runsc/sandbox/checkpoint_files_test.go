@@ -129,7 +129,7 @@ func TestCheckpointRenameNoReplaceFallback(t *testing.T) {
 							Compression:              "none",
 							Resume:                   false,
 							SkipFilestorePages:       true,
-							ExtentSnapshot:           true,
+							extentSnapshot:           true,
 							FilestoreSnapshotDir:     snapDir,
 							FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
 						})

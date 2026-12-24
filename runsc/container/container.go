@@ -1031,22 +1031,12 @@ func (c *Container) Checkpoint(conf *config.Config, imagePath string, opts sandb
 		target = fresh
 	}
 
-	if target.Sandbox.CheckpointWork != "" {
-		if len(target.GoferMountConfs) == 0 {
-			return fmt.Errorf("automatic checkpoint requires root mount configuration")
-		}
-		targets, err := target.filestoreSnapshotTargets()
-		if err != nil {
-			return err
-		}
-		opts.ContainerCreatedAt = target.CreatedAt
-		return target.Sandbox.AutomaticCheckpoint(conf, target.ID, imagePath, opts, targets)
-	}
-	if opts.CopySources != "" {
+	automatic := target.Sandbox.CheckpointWork != ""
+	if !automatic && opts.CopySources != "" {
 		return fmt.Errorf("--copy-sources requires automatic checkpoints")
 	}
-	removeCreatedSnapDir := func(err error) error { return err }
-	if opts.FilestoreSnapshotDir != "" {
+	created := false
+	if !automatic && opts.FilestoreSnapshotDir != "" {
 		if err := sandbox.CheckLocalCapture(imagePath, opts.SplitFSCheckpointPaths); err != nil {
 			return err
 		}
@@ -1065,25 +1055,24 @@ func (c *Container) Checkpoint(conf *config.Config, imagePath string, opts sandb
 		if mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
 			return fmt.Errorf("failed to create filestore snapshot directory %q: %w", opts.FilestoreSnapshotDir, mkErr)
 		}
-		if mkErr == nil {
-			removeCreatedSnapDir = func(err error) error {
-				// A stopping capture or a visible publication may retain files.
-				if rmErr := os.Remove(opts.FilestoreSnapshotDir); rmErr != nil && !errors.Is(rmErr, unix.ENOTEMPTY) && !errors.Is(rmErr, os.ErrNotExist) {
-					return errors.Join(err, rmErr)
-				}
-				return err
-			}
-		}
-
-		opts.FilestoreSnapshotTargets, err = target.filestoreSnapshotTargets()
-		if err != nil {
-			return removeCreatedSnapDir(err)
+		created = mkErr == nil
+	}
+	if automatic || opts.FilestoreSnapshotDir != "" {
+		if len(target.GoferMountConfs) == 0 {
+			err = fmt.Errorf("checkpoint requires root mount configuration")
+		} else {
+			opts.FilestoreSnapshotTargets, err = target.filestoreSnapshotTargets()
 		}
 	}
-	opts.ContainerCreatedAt = target.CreatedAt
-	err = target.Sandbox.Checkpoint(conf, target.ID, imagePath, opts)
-	if err != nil {
-		err = removeCreatedSnapDir(err)
+	if err == nil {
+		opts.ContainerCreatedAt = target.CreatedAt
+		err = target.Sandbox.Checkpoint(conf, target.ID, imagePath, opts)
+	}
+	if err != nil && created {
+		// A stopping capture or a visible publication may retain files.
+		if rmErr := os.Remove(opts.FilestoreSnapshotDir); rmErr != nil && !errors.Is(rmErr, unix.ENOTEMPTY) && !errors.Is(rmErr, os.ErrNotExist) {
+			err = errors.Join(err, rmErr)
+		}
 	}
 	if c.Sandbox != nil && target.Sandbox != nil {
 		c.Sandbox.Checkpointed = target.Sandbox.Checkpointed

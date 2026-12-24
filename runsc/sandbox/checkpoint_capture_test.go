@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -47,7 +48,7 @@ func TestCheckpointCleansSnapshotBeforeRPC(t *testing.T) {
 				t.Fatal(err)
 			}
 			opts := CheckpointOpts{
-				Compression: "none", MemoryGeneration: "child", SkipFilestorePages: true,
+				Compression: "none", generation: "child", SkipFilestorePages: true,
 				FilestoreSnapshotDir: dir, FilestoreSnapshotTargets: make([]checkpoint.ResourceID, 1),
 			}
 			err := (&Sandbox{}).Checkpoint(&config.Config{MemoryDirtyTracking: "write-protect"}, "test", image, opts)
@@ -93,7 +94,7 @@ func TestExtentImageManifestWriteFailure(t *testing.T) {
 }
 
 func TestExtentCaptureLayout(t *testing.T) {
-	opts := CheckpointOpts{ExtentSnapshot: true, SkipFilestorePages: true, FilestoreSnapshotDir: t.TempDir(), FilestoreSnapshotTargets: []checkpoint.ResourceID{{Path: "/"}}}
+	opts := CheckpointOpts{extentSnapshot: true, SkipFilestorePages: true, FilestoreSnapshotDir: t.TempDir(), FilestoreSnapshotTargets: []checkpoint.ResourceID{{Path: "/"}}}
 	if err := validateExtentCapture(opts); err != nil {
 		t.Fatal(err)
 	}
@@ -265,13 +266,13 @@ func TestCheckpointLeaveRunningSameDirectoryRetryAfterPrePublishFailure(t *testi
 						Compression:              "none",
 						Resume:                   true,
 						SkipFilestorePages:       true,
-						ExtentSnapshot:           true,
+						extentSnapshot:           true,
 						FilestoreSnapshotDir:     snapDir,
 						FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
 					}
 					if tracked {
-						opts.MemoryGeneration = "G1"
-						opts.MemoryParent = "G0"
+						opts.generation = "G1"
+						opts.parent = "G0"
 					}
 					return opts
 				}
@@ -410,13 +411,13 @@ func TestCheckpointStoppingPrePublishFailurePreservesFilesAndResumesPublish(t *t
 						Compression:              "none",
 						Resume:                   false,
 						SkipFilestorePages:       true,
-						ExtentSnapshot:           extent,
+						extentSnapshot:           extent,
 						FilestoreSnapshotDir:     snapDir,
 						FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
 					}
 					if tracked {
-						opts.MemoryGeneration = "G1"
-						opts.MemoryParent = "G0"
+						opts.generation = "G1"
+						opts.parent = "G0"
 					}
 					conf := &config.Config{MemoryDirtyTracking: "write-protect"}
 
@@ -460,7 +461,7 @@ func TestCheckpointStoppingPrePublishFailurePreservesFilesAndResumesPublish(t *t
 					// Resume publication purely host-side (no Sentry contact).
 					published, err := ResumeCheckpointPublish(imgDir, CheckpointOpts{
 						FilestoreSnapshotDir: snapDir,
-						ExtentSnapshot:       extent,
+						extentSnapshot:       extent,
 						ExpectedSandboxID:    sb.ID,
 						ExpectedContainerID:  "c",
 					})
@@ -691,10 +692,10 @@ func TestCheckpointPostPublishFailurePreservesVisibleGeneration(t *testing.T) {
 		err := sb.Checkpoint(&config.Config{MemoryDirtyTracking: "write-protect"}, "c", imgDir, CheckpointOpts{
 			Compression:              "none",
 			Resume:                   true,
-			MemoryGeneration:         "G1",
-			MemoryParent:             "G0",
+			generation:         "G1",
+			parent:             "G0",
 			SkipFilestorePages:       true,
-			ExtentSnapshot:           true,
+			extentSnapshot:           true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
 		})
@@ -729,7 +730,7 @@ func TestCheckpointPostPublishFailurePreservesVisibleGeneration(t *testing.T) {
 			Compression:              "none",
 			Resume:                   false,
 			SkipFilestorePages:       true,
-			ExtentSnapshot:           true,
+			extentSnapshot:           true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
 		})
@@ -851,7 +852,7 @@ func TestCheckpointPostPublishFailurePreservesVisibleGeneration(t *testing.T) {
 
 				published, err := ResumeCheckpointPublish(imgDir, CheckpointOpts{
 					FilestoreSnapshotDir: snapDir,
-					ExtentSnapshot:       true,
+					extentSnapshot:       true,
 				})
 				if !published || err == nil {
 					t.Fatalf("ResumeCheckpointPublish = (published=%t, err=%v), want (true, non-nil)", published, err)
@@ -888,10 +889,10 @@ func TestCheckpointLeaveRunningCommitFailurePreservesDurableGeneration(t *testin
 	if err := sb.Checkpoint(&config.Config{MemoryDirtyTracking: "write-protect"}, "c", imgDir, CheckpointOpts{
 		Compression:              "none",
 		Resume:                   true,
-		MemoryGeneration:         "G1",
-		MemoryParent:             "G0",
+		generation:         "G1",
+		parent:             "G0",
 		SkipFilestorePages:       true,
-		ExtentSnapshot:           true,
+		extentSnapshot:           true,
 		FilestoreSnapshotDir:     snapDir,
 		FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
 	}); err != nil {
@@ -936,7 +937,7 @@ func TestCheckpointPreservesPreexistingManifestOnConflict(t *testing.T) {
 					Compression:              "none",
 					Resume:                   resume,
 					SkipFilestorePages:       true,
-					ExtentSnapshot:           true,
+					extentSnapshot:           true,
 					FilestoreSnapshotDir:     snapDir,
 					FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
 				})
@@ -984,14 +985,93 @@ func TestPrivateOnlineCaptureOnlyPublishesCompleteImage(t *testing.T) {
 	targets := []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}}
 	var head, next boot.CheckpointHead
 	defer next.Close()
-	if keep, err := sb.captureAutomatic(&config.Config{}, "c", work, &opts, targets, nil, &head); err != nil || keep || sb.Checkpointed {
-		t.Fatalf("private capture: keep=%t, checkpointed=%t, err=%v", keep, sb.Checkpointed, err)
+	opts.FilestoreSnapshotTargets = targets
+	var state captureState
+	if err := sb.captureAutomatic(&config.Config{}, "c", work, &opts, nil, &head, &state); err != nil || state.retainStop || sb.Checkpointed || state.pending != opts.generation {
+		t.Fatalf("private capture: state=%+v, checkpointed=%t, err=%v", state, sb.Checkpointed, err)
 	}
-	im := imageManifest{Version: 1, Generation: opts.MemoryGeneration}
+	im := imageManifest{Version: 1, Generation: opts.generation}
 	if err := assembleImage(out, filepath.Join(work, "capture"), filepath.Join(work, "frozen"), &head, &im, &next, 0, nil, 0, true); err != nil {
 		t.Fatal(err)
 	}
 	if !next.Root || im.Root == nil || im.Root.Delta != nil {
 		t.Fatal("missing or incomplete assembled root")
+	}
+}
+
+// An empty head is the first checkpoint of a fresh instance.
+func (*containerManager) GetCheckpointHead(_ *struct{}, _ *boot.CheckpointHead) error { return nil }
+
+func TestAutomaticCheckpointFailureOwnership(t *testing.T) {
+	for _, stopping := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stopping=%t", stopping), func(t *testing.T) {
+			resetCheckpointTestHooks(t)
+			work, out := t.TempDir(), t.TempDir()
+			var commits atomic.Int32
+			sb := startFakeCheckpointControlServer(t, &containerManager{
+				commitDeltaFn: func(*boot.MemoryDeltaArgs) error {
+					commits.Add(1)
+					return nil
+				},
+			})
+			sb.CheckpointWork = work
+			sb.CheckpointRecovery = filepath.Join(work, "recovery")
+			opts := CheckpointOpts{Compression: "none", Resume: !stopping}
+			var saves, discards int
+			var generation string
+			hidden := filepath.Join(work, "hidden")
+			image := filepath.Join(sb.CheckpointRecovery, "capture", "checkpoint.img")
+			checkpointCallFn = func(_ *Sandbox, method string, arg, _ any) error {
+				switch method {
+				case boot.ContMgrCheckpoint:
+					saves++
+					o := arg.(*control.SaveOpts)
+					generation = o.MemoryGeneration
+					if err := simulateSentrySaveFiles(o, 1, false); err != nil {
+						return err
+					}
+					if stopping {
+						// Losing both the reply and the name cannot prove
+						// that this Save was never sent.
+						if err := os.Rename(image, hidden); err != nil {
+							return err
+						}
+						return io.ErrUnexpectedEOF
+					}
+					// Fail composition after a successful online capture.
+					return o.Files[len(o.Files)-1].Truncate(0)
+				case boot.ContMgrDiscardMemoryDelta:
+					discards++
+					if arg.(*boot.MemoryDeltaArgs).MemoryGeneration != generation {
+						t.Fatal("discarding a different generation")
+					}
+				default:
+					t.Fatalf("unexpected method %q", method)
+				}
+				return nil
+			}
+			save := func() error { return sb.Checkpoint(&config.Config{}, sb.ID, out, opts) }
+			if err := save(); err == nil || generation == "" || sb.Checkpointed {
+				t.Fatalf("failed capture: generation=%q, published=%t, err=%v", generation, sb.Checkpointed, err)
+			}
+			if stopping {
+				if err := os.Rename(hidden, image); err != nil {
+					t.Fatal(err)
+				}
+				if err := save(); err != nil || !sb.Checkpointed {
+					t.Fatalf("stopping replay: published=%t, err=%v", sb.Checkpointed, err)
+				}
+			}
+			wantDiscard := 1
+			if stopping {
+				wantDiscard = 0
+			}
+			if saves != 1 || discards != wantDiscard || commits.Load() != 0 {
+				t.Fatalf("Save=%d Discard=%d Commit=%d", saves, discards, commits.Load())
+			}
+			if entries, err := os.ReadDir(work); err != nil || len(entries) != 0 {
+				t.Fatalf("workspace not cleaned: %v, %v", entries, err)
+			}
+		})
 	}
 }

@@ -99,7 +99,7 @@ func validateCompletionReceipt(r *checkpoint.ResumePublishReceipt, opts Checkpoi
 	if !opts.ExpectedSandboxStartTime.IsZero() && r.SandboxStartTimeUnixNano != opts.ExpectedSandboxStartTime.UnixNano() {
 		return fmt.Errorf("completion receipt sandbox start timestamp (%d) does not match sandbox %q (%d)", r.SandboxStartTimeUnixNano, opts.ExpectedSandboxID, opts.ExpectedSandboxStartTime.UnixNano())
 	}
-	if r.ExtentMode != opts.ExtentSnapshot {
+	if r.ExtentMode != opts.extentSnapshot {
 		if r.ExtentMode {
 			return fmt.Errorf("capture %q is an extent snapshot; extent recovery required", r.CaptureID)
 		}

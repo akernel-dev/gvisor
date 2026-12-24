@@ -25,7 +25,6 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/control"
@@ -44,8 +43,7 @@ type CheckpointOpts struct {
 	// automatic delays epoch commit until the complete image is installed.
 	automatic                      bool
 	stopDir                        string // private intent to arm immediately before a stopping RPC
-	MemoryGeneration, MemoryParent string
-	SkipColdPages                  bool
+	generation, parent string
 	Compression                    statefile.CompressionLevel
 	Resume                         bool
 	Direct                         bool
@@ -60,7 +58,7 @@ type CheckpointOpts struct {
 
 	// The caller identifies mounts. Only Checkpoint opens, owns and
 	// publishes their backing files and temporary manifest.
-	ExtentSnapshot           bool
+	extentSnapshot           bool
 	FilestoreSnapshotDir     string
 	FilestoreSnapshotTargets []checkpoint.ResourceID
 
@@ -102,9 +100,37 @@ func (d *captureDirs) rollback(imagePath, snapshotDir string) error {
 	return err
 }
 
-// Checkpoint transfers one capture to the caller or publishes a full image.
-// The caller owns both directories exclusively until all retries complete.
-func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, opts CheckpointOpts) (retErr error) {
+// captureState records what must survive an error at the RPC boundary.
+// A staged live generation is discarded until publication is durable.
+// A possibly stopped source requires the opposite action: keep the capture.
+type captureState struct {
+	pending string
+	retainStop bool
+}
+
+// Checkpoint owns the generation from the Save RPC to durable publication.
+// Both full and incremental saves use capture under the container lock.
+func (s *Sandbox) Checkpoint(conf *config.Config, cid, imagePath string, opts CheckpointOpts) (retErr error) {
+	path, err := ValidateConsistentDirPath(imagePath)
+	if err != nil {
+		return fmt.Errorf("checking image directory %q: %w", imagePath, err)
+	}
+	var state captureState
+	defer func() {
+		if retErr != nil && state.pending != "" {
+			args := &boot.MemoryDeltaArgs{MemoryGeneration: state.pending}
+			if err := checkpointCallFn(s, boot.ContMgrDiscardMemoryDelta, args, nil); err != nil {
+				log.Warningf("discarding memory generation %q: %v", state.pending, err)
+			}
+		}
+	}()
+	if s.CheckpointWork != "" {
+		return s.automaticCheckpoint(conf, cid, path, opts, &state)
+	}
+	return s.capture(conf, cid, path, opts, &state)
+}
+
+func (s *Sandbox) capture(conf *config.Config, cid, imagePath string, opts CheckpointOpts, state *captureState) (retErr error) {
 	log.Debugf("Checkpoint sandbox %q, imagePath %q, opts %+v", s.ID, imagePath, opts)
 
 	dirs := captureDirs{image: -1, snapshot: -1}
@@ -117,12 +143,6 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 	if err := validateExtentCapture(opts); err != nil {
 		return err
 	}
-
-	cleanImgPath, err := ValidateConsistentDirPath(imagePath)
-	if err != nil {
-		return fmt.Errorf("checking image directory %q: %w", imagePath, err)
-	}
-	imagePath = cleanImgPath
 
 	bundles, err := fscheckpoint.ParseBundles(opts.SplitFSCheckpointPaths)
 	if err != nil {
@@ -181,17 +201,17 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		}
 	}
 
-	if opts.MemoryGeneration != "" {
-		if conf.MemoryDirtyTracking != "write-protect" || opt.UseCheckpointGofer || !opt.HavePagesFile || opts.MemoryGeneration == opts.MemoryParent {
+	if opts.generation != "" {
+		if conf.MemoryDirtyTracking != "write-protect" || opt.UseCheckpointGofer || !opt.HavePagesFile || opts.generation == opts.parent {
 			return fmt.Errorf("tracked capture requires a new generation ID and local split pages")
 		}
 		side, err := localArtifacts.create("memory-delta.json", unix.O_WRONLY, 0600)
 		if err != nil {
 			return err
 		}
-		opt.MemoryGeneration = opts.MemoryGeneration
-		opt.MemoryParent = opts.MemoryParent
-		opt.SkipColdPages = opts.SkipColdPages
+		opt.MemoryGeneration = opts.generation
+		opt.MemoryParent = opts.parent
+		opt.SkipColdPages = opts.automatic
 		opt.DeferMemoryDeltaCommit = opts.FilestoreSnapshotDir != "" && opts.Resume
 		opt.FilePayload.Files = append(opt.FilePayload.Files, side)
 	}
@@ -208,7 +228,7 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 				remoteErr urpc.RemoteError
 			)
 			if !errors.As(err, &notSent) && !errors.As(err, &remoteErr) {
-				keep = true
+				keep, state.retainStop = true, true
 				if opts.automatic {
 					return fmt.Errorf("checkpointing container %q (outcome unknown, retry the stopping checkpoint after exit): %w", cid, err)
 				}
@@ -225,6 +245,10 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		}
 		return fmt.Errorf("checkpointing container %q: %w", cid, err)
 	}
+	state.retainStop = !opts.Resume
+	if opt.DeferMemoryDeltaCommit {
+		state.pending = opt.MemoryGeneration
+	}
 	if !opts.Resume && saveRes.CoreSaved && saveRes.PostSaveError != "" {
 		localArtifacts.release()
 		if saveRes.SidecarWritten && dirs.sidecar != nil && syncFilestoreSidecar(dirs.sidecar) == nil && dirs.sidecar.Close() == nil {
@@ -237,17 +261,6 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		return nil
 	}
 
-	var discardPending cleanup.Cleanup
-	if opt.DeferMemoryDeltaCommit {
-		gen := opt.MemoryGeneration
-		discardPending.Add(func() {
-			if err := checkpointCallFn(s, boot.ContMgrDiscardMemoryDelta, &boot.MemoryDeltaArgs{MemoryGeneration: gen}, nil); err != nil {
-				log.Warningf("failed to discard staged dirty memory generation %q after publish failure: %v", gen, err)
-			}
-		})
-	}
-	defer discardPending.Clean()
-
 	if !opts.Resume {
 		localArtifacts.release()
 		// Sentry has synced both receipts and the complete sidecar.
@@ -258,23 +271,14 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		return err
 	}
 	if opts.automatic && opts.Resume {
-		discardPending.Release()
 		return nil
 	}
 	published, pubErr := dirs.publishSidecar(imagePath, &opts, &opt)
 	keep = !opts.Resume || published
-	if !published {
-		return pubErr
-	}
-	if !opts.automatic {
+	if published && !opts.automatic {
 		s.Checkpointed = true
 	}
-
-	if pubErr != nil {
-		return pubErr
-	}
-	discardPending.Release()
-	return nil
+	return pubErr
 }
 
 // preflight rejects incompatible layouts and conflicts before creating the
@@ -300,7 +304,7 @@ func (dirs *captureDirs) preflight(imagePath string, opts *CheckpointOpts, split
 	opts.FilestoreSnapshotDir = dir
 	var nested bool
 	noFollow := opts.automatic || (!opts.Resume && !split)
-	nested, dirs.image, dirs.snapshot, err = validateCheckpointDirLayout(imagePath, dir, opts.ExtentSnapshot, noFollow)
+	nested, dirs.image, dirs.snapshot, err = validateCheckpointDirLayout(imagePath, dir, opts.extentSnapshot, noFollow)
 	if err != nil {
 		return err
 	}
@@ -336,7 +340,7 @@ func (d *captureDirs) addFilestores(files *localUncommittedArtifacts, opts *Chec
 			return fmt.Errorf("creating filestore snapshot artifact: %w", err)
 		}
 		var id string
-		if opts.ExtentSnapshot {
+		if opts.extentSnapshot {
 			id = rand.Text()
 		}
 		opt.FilestoreSnapshot = append(opt.FilestoreSnapshot, control.FilestoreSnapshotTarget{
@@ -384,7 +388,7 @@ func (dirs *captureDirs) addReceipts(s *Sandbox, cid, imagePath string, opts *Ch
 	}
 
 	var extentSnapshotID string
-	if opts.ExtentSnapshot {
+	if opts.extentSnapshot {
 		extentSnapshotID = opt.FilestoreSnapshot[0].SnapshotID
 	}
 	var createdAtNano, startTimeNano int64
@@ -400,7 +404,7 @@ func (dirs *captureDirs) addReceipts(s *Sandbox, cid, imagePath string, opts *Ch
 		ContainerID:                cid,
 		ContainerCreatedAtUnixNano: createdAtNano,
 		SandboxStartTimeUnixNano:   startTimeNano,
-		ExtentMode:                 opts.ExtentSnapshot,
+		ExtentMode:                 opts.extentSnapshot,
 		SnapshotID:                 extentSnapshotID,
 		ImageReceiptFDIndex:        imgReceiptIdx,
 		SnapshotReceiptFDIndex:     snapReceiptIdx,
@@ -456,7 +460,7 @@ func (o CheckpointOpts) sidecarError(op string, recoverable bool, err error) err
 // becomes visible. A post-link cleanup error must not undo publication.
 func (dirs *captureDirs) publishSidecar(imagePath string, opts *CheckpointOpts, opt *control.SaveOpts) (published bool, retErr error) {
 	// Bind persistent frozen layers to the captured process image.
-	if opts.ExtentSnapshot {
+	if opts.extentSnapshot {
 		capPublished, capID, err := writeExtentImageManifestAtFn(dirs.snapshot, dirs.image, opts.FilestoreSnapshotDir, imagePath, opt.FilestoreSnapshot[0].SnapshotID, opt.HavePagesFile, opt.MemoryGeneration != "")
 		if capPublished && opts.Resume {
 			defer func() {

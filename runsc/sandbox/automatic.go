@@ -15,7 +15,6 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/log"
-	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
 	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/runsc/boot"
@@ -86,13 +85,14 @@ func restoreImage(path, pins string, opt *boot.RestoreOpts) error {
 	return nil
 }
 
-// AutomaticCheckpoint runs under the existing root container state lock.
+// automaticCheckpoint runs under the existing root container state lock.
 // Each invocation borrows the committed baseline directly from the Sentry.
-func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opts CheckpointOpts, targets []checkpoint.ResourceID) error {
+func (s *Sandbox) automaticCheckpoint(conf *config.Config, cid, path string, opts CheckpointOpts, state *captureState) error {
+	targets := opts.FilestoreSnapshotTargets
 	if len(targets) > 1 || len(targets) == 1 && targets[0].Path != "/" {
 		return fmt.Errorf("automatic checkpoint supports at most one root filestore")
 	}
-	if opts.MemoryGeneration != "" || opts.MemoryParent != "" || opts.FilestoreSnapshotDir != "" || opts.ExtentSnapshot || opts.SkipFilestorePages || len(opts.SplitFSCheckpointPaths) > 0 || opts.Compression != statefile.CompressionLevelNone {
+	if opts.FilestoreSnapshotDir != "" || opts.SkipFilestorePages || len(opts.SplitFSCheckpointPaths) > 0 || opts.Compression != statefile.CompressionLevelNone {
 		return fmt.Errorf("automatic checkpoint requires an uncompressed image without external capture options")
 	}
 	if err := os.MkdirAll(path, 0700); err != nil {
@@ -134,7 +134,6 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 	if err != nil {
 		return err
 	}
-	durable := false
 	defer func() {
 		if out != "" {
 			os.RemoveAll(out)
@@ -166,9 +165,9 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 			return err
 		}
 	}
-	keep := intent != nil
+	state.retainStop = intent != nil
 	defer func() {
-		if !keep {
+		if !state.retainStop {
 			if err := os.RemoveAll(work); err != nil {
 				log.Warningf("cleanup checkpoint workspace %s: %v", work, err)
 			}
@@ -184,10 +183,10 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 		}
 		originalInode = intent.OriginInode
 		opts.automatic = true
-		opts.MemoryGeneration = intent.Generation
-		opts.MemoryParent = intent.Parent
+		opts.generation = intent.Generation
+		opts.parent = intent.Parent
 		opts.FilestoreSnapshotDir = frozen
-		opts.ExtentSnapshot = originalInode != 0
+		opts.extentSnapshot = originalInode != 0
 		opts.ExpectedSandboxID = s.ID
 		opts.ExpectedContainerID = cid
 		opts.ExpectedContainerCreatedAt = opts.ContainerCreatedAt
@@ -195,23 +194,10 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 		if _, err := ResumeCheckpointPublish(raw, opts); err != nil {
 			return fmt.Errorf("verify stopping checkpoint at %s: %w", work, err)
 		}
-	} else {
-		keep, err = s.captureAutomatic(conf, cid, work, &opts, targets, receipts, &head)
-		if err != nil {
-			return err
-		}
+	} else if err := s.captureAutomatic(conf, cid, work, &opts, receipts, &head, state); err != nil {
+		return err
 	}
-	// Failure up to publication retains the complete previous dirty set.
-	if opts.Resume {
-		defer func() {
-			if !durable {
-				if err := s.call(boot.ContMgrDiscardMemoryDelta, &boot.MemoryDeltaArgs{MemoryGeneration: opts.MemoryGeneration}, nil); err != nil {
-					log.Warningf("discard checkpoint candidate: %v", err)
-				}
-			}
-		}()
-	}
-	im := imageManifest{Version: 1, Generation: opts.MemoryGeneration}
+	im := imageManifest{Version: 1, Generation: opts.generation}
 	var next boot.CheckpointHead
 	defer next.Close()
 	if err := assembleImage(out, raw, frozen, &head, &im, &next, originalInode, aliases, provider.VerifyDirFD, opts.Resume); err != nil {
@@ -230,7 +216,7 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 			return err
 		}
 		defer func() {
-			if !durable {
+			if state.pending != "" {
 				os.RemoveAll(pin)
 			}
 		}()
@@ -239,7 +225,7 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 		return err
 	}
 	out = ""
-	durable, keep = true, false
+	*state = captureState{} // A lost commit reply must not discard this generation.
 	s.Checkpointed = true
 	if opts.Resume {
 		if err := s.commitHead(&next, head.Generation, opts.CopySources != ""); err != nil {
@@ -250,43 +236,30 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 	return nil
 }
 
-// captureAutomatic owns setup through the single shared capture RPC. The bool
-// tells the caller whether the Sentry may have stopped. An uncertain result
-// with capture material must survive even when the RPC itself failed.
-func (s *Sandbox) captureAutomatic(conf *config.Config, cid, work string, opts *CheckpointOpts, targets []checkpoint.ResourceID, receipts []sourceBinding, head *boot.CheckpointHead) (bool, error) {
+// captureAutomatic prepares a private workspace for the shared Save RPC.
+func (s *Sandbox) captureAutomatic(conf *config.Config, cid, work string, opts *CheckpointOpts, receipts []sourceBinding, head *boot.CheckpointHead, state *captureState) error {
 	raw, frozen := filepath.Join(work, "capture"), filepath.Join(work, "frozen")
 	for _, d := range []string{raw, frozen} {
 		if err := os.Mkdir(d, 0700); err != nil {
-			return false, err
+			return err
 		}
 	}
 	opts.automatic = true
-	opts.MemoryGeneration = rand.Text()
-	opts.MemoryParent = head.Generation
-	opts.SkipColdPages = true
+	opts.generation = rand.Text()
+	opts.parent = head.Generation
 	opts.SkipFilestorePages = true
 	opts.FilestoreSnapshotDir = frozen
-	opts.ExtentSnapshot = head.Origin
-	opts.FilestoreSnapshotTargets = targets
+	opts.extentSnapshot = head.Origin
 	if !opts.Resume {
 		opts.stopDir = work
-		if err := prepareStop(work, head, opts.MemoryGeneration, receipts); err != nil {
-			return false, err
+		if err := prepareStop(work, head, opts.generation, receipts); err != nil {
+			return err
 		}
 	}
 	cfg := *conf
 	cfg.MemoryDirtyTracking = "write-protect"
 
-	err := s.Checkpoint(&cfg, cid, raw, *opts)
-	if opts.Resume {
-		return false, err
-	}
-	if err != nil {
-		if _, statErr := os.Stat(filepath.Join(raw, "checkpoint.img")); errors.Is(statErr, os.ErrNotExist) {
-			return false, err
-		}
-	}
-	return true, err
+	return s.capture(&cfg, cid, raw, *opts, state)
 }
 
 // publishImage is shared by fresh captures and stopping retries. Visibility

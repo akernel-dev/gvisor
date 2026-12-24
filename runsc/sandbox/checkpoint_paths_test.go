@@ -878,7 +878,7 @@ func TestCheckpointPrivateExtentStrictImageDir(t *testing.T) {
 					Compression:              "none",
 					Resume:                   false,
 					SkipFilestorePages:       true,
-					ExtentSnapshot:           true,
+					extentSnapshot:           true,
 					automatic:                true,
 					FilestoreSnapshotDir:     snapDir,
 					FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
@@ -912,7 +912,7 @@ func TestCheckpointPrivateExtentStrictImageDir(t *testing.T) {
 			Compression:              "none",
 			Resume:                   true,
 			SkipFilestorePages:       true,
-			ExtentSnapshot:           true,
+			extentSnapshot:           true,
 			automatic:                true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
@@ -947,7 +947,7 @@ func TestCheckpointPrivateExtentStrictImageDir(t *testing.T) {
 			Compression:              "none",
 			Resume:                   false,
 			SkipFilestorePages:       true,
-			ExtentSnapshot:           true,
+			extentSnapshot:           true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
 		}); err != nil {
@@ -976,7 +976,7 @@ func TestCheckpointPrivateExtentStrictImageDir(t *testing.T) {
 			Compression:              "none",
 			Resume:                   false,
 			SkipFilestorePages:       true,
-			ExtentSnapshot:           true,
+			extentSnapshot:           true,
 			automatic:                true,
 			FilestoreSnapshotDir:     snapDir,
 			FilestoreSnapshotTargets: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
@@ -1007,7 +1007,7 @@ func TestCheckpointPrivateExtentStrictImageDir(t *testing.T) {
 		}
 		published, rerr := ResumeCheckpointPublish(imgDir, CheckpointOpts{automatic: true,
 			FilestoreSnapshotDir: snapDir,
-			ExtentSnapshot:       true,
+			extentSnapshot:       true,
 			ExpectedSandboxID:    sb.ID,
 			ExpectedContainerID:  "c",
 		})
@@ -1035,7 +1035,7 @@ func TestCheckpointPrivateExtentStrictImageDir(t *testing.T) {
 		}
 		published, rerr = ResumeCheckpointPublish(imgDir, CheckpointOpts{automatic: true,
 			FilestoreSnapshotDir: snapDir,
-			ExtentSnapshot:       true,
+			extentSnapshot:       true,
 			ExpectedSandboxID:    sb.ID,
 			ExpectedContainerID:  "c",
 		})
@@ -1050,7 +1050,7 @@ func TestCheckpointPrivateExtentStrictImageDir(t *testing.T) {
 		}
 		published, rerr = ResumeCheckpointPublish(imgDir, CheckpointOpts{automatic: true,
 			FilestoreSnapshotDir: snapDir,
-			ExtentSnapshot:       true,
+			extentSnapshot:       true,
 			ExpectedSandboxID:    sb.ID,
 			ExpectedContainerID:  "c",
 		})

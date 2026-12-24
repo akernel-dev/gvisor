@@ -60,10 +60,6 @@ const (
 	// ContMgrCheckpoint checkpoints a container.
 	ContMgrCheckpoint = "containerManager.Checkpoint"
 
-	// ContMgrCommitMemoryDelta commits a staged dirty-tracking generation
-	// after host-side filestore manifest publication succeeds.
-	ContMgrCommitMemoryDelta = "containerManager.CommitMemoryDelta"
-
 	// ContMgrDiscardMemoryDelta discards a staged dirty-tracking generation
 	// after host-side filestore manifest publication fails.
 	ContMgrDiscardMemoryDelta = "containerManager.DiscardMemoryDelta"
@@ -567,17 +563,9 @@ func (cm *containerManager) Checkpoint(o *control.SaveOpts, res *control.SaveRes
 	return handleCheckpointSaveError(o.Resume, cm.l.save(o), res)
 }
 
-// MemoryDeltaArgs identifies a staged dirty-tracking generation to commit or
-// discard after a leave-running checkpoint with --filestore-snapshot-dir.
+// MemoryDeltaArgs identifies an uncommitted capture to discard.
 type MemoryDeltaArgs struct {
 	MemoryGeneration string `json:"memory_generation"`
-}
-
-// CommitMemoryDelta promotes the staged dirty-tracking generation once the
-// host has durably published filestores.json.
-func (cm *containerManager) CommitMemoryDelta(args *MemoryDeltaArgs, _ *struct{}) error {
-	log.Debugf("containerManager.CommitMemoryDelta, args: %+v", args)
-	return cm.l.commitMemoryDelta(args)
 }
 
 // DiscardMemoryDelta discards the staged dirty-tracking generation when host

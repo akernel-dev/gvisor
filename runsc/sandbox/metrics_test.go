@@ -56,9 +56,9 @@ func (cm *containerManager) Checkpoint(o *control.SaveOpts, res *control.SaveRes
 	return nil
 }
 
-func (cm *containerManager) CommitMemoryDelta(args *boot.MemoryDeltaArgs, _ *struct{}) error {
+func (cm *containerManager) CommitCheckpointHead(args *boot.CheckpointHead, _ *struct{}) error {
 	if cm.commitDeltaFn != nil {
-		return cm.commitDeltaFn(args)
+		return cm.commitDeltaFn(&boot.MemoryDeltaArgs{MemoryGeneration: args.Generation})
 	}
 	return nil
 }

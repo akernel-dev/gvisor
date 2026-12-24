@@ -995,20 +995,42 @@ func newTestDeltaMemoryFile(t *testing.T) *pgalloc.MemoryFile {
 	return mf
 }
 
+func testCheckpointHeads(t *testing.T) func(string) *CheckpointHead {
+	t.Helper()
+	file, err := os.CreateTemp(t.TempDir(), "pages")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file.Close()
+	reader, err := os.Open(file.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reader.Close() })
+	return func(generation string) *CheckpointHead {
+		h := &CheckpointHead{Generation: generation, Digest: "image"}
+		h.Files = []*os.File{reader}
+		return h
+	}
+}
+
 func TestContainerManagerMemoryDeltaRPCValidation(t *testing.T) {
 	mf := newTestDeltaMemoryFile(t)
 	defer mf.Destroy()
 	k := &kernel.Kernel{}
 	k.SetMemoryFile(mf)
 	l := &Loader{k: k, state: started}
+	l.root.conf = &config.Config{CheckpointMode: "auto"}
+	defer l.checkpointHead.Close()
 	cm := &containerManager{l: l}
+	head := testCheckpointHeads(t)
 
 	// Empty or nil args rejected.
-	if err := cm.CommitMemoryDelta(nil, nil); err == nil {
-		t.Fatal("CommitMemoryDelta(nil) succeeded")
+	if err := cm.CommitCheckpointHead(nil, nil); err == nil {
+		t.Fatal("CommitCheckpointHead(nil) succeeded")
 	}
-	if err := cm.CommitMemoryDelta(&MemoryDeltaArgs{}, nil); err == nil {
-		t.Fatal("CommitMemoryDelta(empty) succeeded")
+	if err := cm.CommitCheckpointHead(&CheckpointHead{}, nil); err == nil {
+		t.Fatal("CommitCheckpointHead(empty) succeeded")
 	}
 	if err := cm.DiscardMemoryDelta(nil, nil); err == nil {
 		t.Fatal("DiscardMemoryDelta(nil) succeeded")
@@ -1019,8 +1041,8 @@ func TestContainerManagerMemoryDeltaRPCValidation(t *testing.T) {
 
 	// Commit and discard require exact pending generation.
 	mf.StageMemoryDelta(&pgalloc.MemoryDelta{Generation: "G1"})
-	if err := cm.CommitMemoryDelta(&MemoryDeltaArgs{MemoryGeneration: "wrong"}, nil); err == nil {
-		t.Fatal("CommitMemoryDelta(wrong) succeeded")
+	if err := cm.CommitCheckpointHead(head("wrong"), nil); err == nil {
+		t.Fatal("CommitCheckpointHead(wrong) succeeded")
 	}
 	if err := cm.DiscardMemoryDelta(&MemoryDeltaArgs{MemoryGeneration: "wrong"}, nil); err == nil {
 		t.Fatal("DiscardMemoryDelta(wrong) succeeded")
@@ -1034,20 +1056,25 @@ func TestContainerManagerMemoryDeltaRPCValidation(t *testing.T) {
 
 	// Stage G2, commit, verify idempotent replay, then verify non-active states reject.
 	mf.StageMemoryDelta(&pgalloc.MemoryDelta{Generation: "G2"})
-	if err := cm.CommitMemoryDelta(&MemoryDeltaArgs{MemoryGeneration: "G2"}, nil); err != nil {
-		t.Fatalf("CommitMemoryDelta(G2): %v", err)
+	if err := cm.CommitCheckpointHead(head("G2"), nil); err != nil {
+		t.Fatalf("CommitCheckpointHead(G2): %v", err)
 	}
-	if err := cm.CommitMemoryDelta(&MemoryDeltaArgs{MemoryGeneration: "G2"}, nil); err != nil {
-		t.Fatalf("idempotent CommitMemoryDelta(G2): %v", err)
+	if err := cm.CommitCheckpointHead(head("G2"), nil); err != nil {
+		t.Fatalf("idempotent CommitCheckpointHead(G2): %v", err)
 	}
 
+	changed := head("G2")
+	changed.Digest = "different"
+	if err := cm.CommitCheckpointHead(changed, nil); err == nil {
+		t.Fatal("conflicting replay accepted")
+	}
 	for _, st := range []loaderState{created, restoringUnstarted, restoreFailed} {
 		mf.StageMemoryDelta(&pgalloc.MemoryDelta{Generation: "G3"})
 		l.mu.Lock()
 		l.state = st
 		l.mu.Unlock()
-		if err := cm.CommitMemoryDelta(&MemoryDeltaArgs{MemoryGeneration: "G3"}, nil); err == nil {
-			t.Fatalf("CommitMemoryDelta succeeded in state %s", st)
+		if err := cm.CommitCheckpointHead(head("G3"), nil); err == nil {
+			t.Fatalf("CommitCheckpointHead succeeded in state %s", st)
 		}
 		if err := cm.DiscardMemoryDelta(&MemoryDeltaArgs{MemoryGeneration: "G3"}, nil); err == nil {
 			t.Fatalf("DiscardMemoryDelta succeeded in state %s", st)
@@ -1060,8 +1087,8 @@ func TestContainerManagerMemoryDeltaRPCValidation(t *testing.T) {
 		l.state = st
 		l.mu.Unlock()
 		mf.StageMemoryDelta(&pgalloc.MemoryDelta{Generation: "G-" + st.String()})
-		if err := cm.CommitMemoryDelta(&MemoryDeltaArgs{MemoryGeneration: "G-" + st.String()}, nil); err != nil {
-			t.Fatalf("CommitMemoryDelta in state %s: %v", st, err)
+		if err := cm.CommitCheckpointHead(head("G-"+st.String()), nil); err != nil {
+			t.Fatalf("CommitCheckpointHead in state %s: %v", st, err)
 		}
 	}
 }
@@ -1083,6 +1110,9 @@ func TestConcurrentRestoreAndMemoryDeltaRPCNoRace(t *testing.T) {
 	defer newMF.Destroy()
 
 	l := &Loader{k: oldK, state: created}
+	l.root.conf = &config.Config{CheckpointMode: "auto"}
+	defer l.checkpointHead.Close()
+	head := testCheckpointHeads(t)
 	cm := &containerManager{l: l}
 	r := &restorer{}
 
@@ -1106,7 +1136,7 @@ func TestConcurrentRestoreAndMemoryDeltaRPCNoRace(t *testing.T) {
 			<-start
 			for j := 0; j < 50; j++ {
 				if idx%2 == 0 {
-					_ = cm.CommitMemoryDelta(&MemoryDeltaArgs{MemoryGeneration: "G0"}, nil)
+					_ = cm.CommitCheckpointHead(head("G0"), nil)
 				} else {
 					_ = cm.DiscardMemoryDelta(&MemoryDeltaArgs{MemoryGeneration: "G0"}, nil)
 				}
@@ -1123,8 +1153,8 @@ func TestConcurrentRestoreAndMemoryDeltaRPCNoRace(t *testing.T) {
 		t.Fatalf("restored kernel = %v, want MemoryFile %v", gotK, newMF)
 	}
 	newMF.StageMemoryDelta(&pgalloc.MemoryDelta{Generation: "G1"})
-	if err := cm.CommitMemoryDelta(&MemoryDeltaArgs{MemoryGeneration: "G1"}, nil); err != nil {
-		t.Fatalf("CommitMemoryDelta(G1) after restore: %v", err)
+	if err := cm.CommitCheckpointHead(head("G1"), nil); err != nil {
+		t.Fatalf("CommitCheckpointHead(G1) after restore: %v", err)
 	}
 }
 

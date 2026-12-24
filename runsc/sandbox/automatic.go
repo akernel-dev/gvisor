@@ -270,20 +270,29 @@ func (s *Sandbox) AutomaticCheckpoint(conf *config.Config, cid, path string, opt
 	}
 	keep = false
 	if opts.Resume {
-		if err := s.call(boot.ContMgrCommitCheckpointHead, &next, nil); err != nil {
-			if opts.CopySources != "" {
-				return fmt.Errorf("published with unconfirmed baseline: %w", err)
-			}
-			// Already published. A lost reply is harmless. The next capture
-			// asks the live Sentry which generation it actually committed.
-			log.Warningf("checkpoint published, baseline commit unconfirmed: %v", err)
-		} else if s.CheckpointPins != "" && head.Generation != "" && filepath.Base(head.Generation) == head.Generation {
-			if err := os.RemoveAll(filepath.Join(s.CheckpointPins, "head-"+head.Generation)); err != nil {
-				log.Warningf("release previous head: %v", err)
-			}
+		if err := s.commitHead(&next, head.Generation, opts.CopySources != ""); err != nil {
+			return err
 		}
 	}
 	log.Infof("published checkpoint %s: %+v", im.Generation, im.Stats)
+	return nil
+}
+
+// commitHead is the only host-side promotion path. On a lost reply an
+// external retention manager must protect both possible heads.
+func (s *Sandbox) commitHead(next *boot.CheckpointHead, previous string, retained bool) error {
+	if err := s.call(boot.ContMgrCommitCheckpointHead, next, nil); err != nil {
+		if retained {
+			return fmt.Errorf("published with unconfirmed baseline: %w", err)
+		}
+		// Already published. A lost reply is harmless. The next capture
+		// asks the live Sentry which generation it actually committed.
+		log.Warningf("checkpoint published, baseline commit unconfirmed: %v", err)
+	} else if s.CheckpointPins != "" && previous != "" && filepath.Base(previous) == previous {
+		if err := os.RemoveAll(filepath.Join(s.CheckpointPins, "head-"+previous)); err != nil {
+			log.Warningf("release previous head: %v", err)
+		}
+	}
 	return nil
 }
 

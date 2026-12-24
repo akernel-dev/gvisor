@@ -962,19 +962,6 @@ func (l *Loader) activeMemoryFileForDelta() (*pgalloc.MemoryFile, error) {
 	return mf, nil
 }
 
-func (l *Loader) commitMemoryDelta(args *MemoryDeltaArgs) error {
-	if args == nil || args.MemoryGeneration == "" {
-		return fmt.Errorf("memory generation must be non-empty")
-	}
-	l.saveMu.Lock()
-	defer l.saveMu.Unlock()
-	mf, err := l.activeMemoryFileForDelta()
-	if err != nil {
-		return err
-	}
-	return mf.CommitPendingMemoryDelta(args.MemoryGeneration)
-}
-
 func (l *Loader) discardMemoryDelta(args *MemoryDeltaArgs) error {
 	if args == nil || args.MemoryGeneration == "" {
 		return fmt.Errorf("memory generation must be non-empty")

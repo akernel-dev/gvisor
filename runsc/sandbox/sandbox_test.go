@@ -901,6 +901,15 @@ func TestCheckpointLeaveRunningSameDirectoryRetryAfterPrePublishFailure(t *testi
 				}
 				if tracked {
 					mu.Lock()
+					if len(committed) != 0 || currentBase != "G0" || stagedGen != "G1" {
+						mu.Unlock()
+						t.Fatal("private snapshot promoted the tracking epoch")
+					}
+					mu.Unlock()
+					if err := sb.commitHead(&boot.CheckpointHead{Generation: "G1"}, "G0", false); err != nil {
+						t.Fatal(err)
+					}
+					mu.Lock()
 					if len(committed) != 1 || committed[0] != "G1" || currentBase != "G1" || len(parentSeen) != 2 || parentSeen[1] != "G0" {
 						mu.Unlock()
 						t.Fatalf("after retry: committed=%v base=%q parents=%v", committed, currentBase, parentSeen)
@@ -1529,6 +1538,12 @@ func TestCheckpointLeaveRunningCommitFailurePreservesDurableGeneration(t *testin
 	}
 	if !sb.Checkpointed {
 		t.Fatal("Checkpointed not set")
+	}
+	if err := sb.commitHead(&boot.CheckpointHead{Generation: "G1"}, "G0", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := sb.commitHead(&boot.CheckpointHead{Generation: "G1"}, "G0", true); err == nil {
+		t.Fatal("lost reply must keep both retained candidates")
 	}
 	assertCaptureJSONMatchesDisk(t, snapDir, imgDir, true)
 }

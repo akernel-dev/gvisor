@@ -2520,20 +2520,9 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 			return err
 		}
 	}
-	if opt.DeferMemoryDeltaCommit {
-		discardPending.Release()
-		if opts.automatic {
-			// The sidecar is only a private capture, not a published image.
-			return nil
-		}
-		if err := checkpointCallFn(s, boot.ContMgrCommitMemoryDelta, &boot.MemoryDeltaArgs{MemoryGeneration: opt.MemoryGeneration}, nil); err != nil {
-			// The published manifest and snapshot dir are already durable and
-			// visible (e.g. a short-lived container may have exited right after
-			// resuming). Preserve the published generation; Sentry retains its
-			// previous valid baseline until the next capture.
-			log.Warningf("failed to commit dirty memory generation %q after manifest publish: %v", opt.MemoryGeneration, err)
-		}
-	}
+	// This only completes the private capture. A durable complete image is
+	// required before CommitCheckpointHead can advance the tracking epoch.
+	discardPending.Release()
 	return nil
 }
 

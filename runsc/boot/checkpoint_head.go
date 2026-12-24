@@ -108,7 +108,12 @@ func (cm *containerManager) GetCheckpointHead(_ *struct{}, out *CheckpointHead) 
 
 // CommitCheckpointHead switches the epoch and file references together.
 // All fallible descriptor work precedes promotion of the pending dirty set.
-func (cm *containerManager) CommitCheckpointHead(h *CheckpointHead, _ *struct{}) error {
+func (cm *containerManager) CommitCheckpointHead(in *CheckpointHead, _ *struct{}) error {
+	if in == nil {
+		return fmt.Errorf("missing checkpoint head")
+	}
+	// The caller owns the received payload. Only install our duplicates.
+	h := *in
 	l := cm.l
 	l.saveMu.Lock()
 	defer l.saveMu.Unlock()
@@ -126,6 +131,9 @@ func (cm *containerManager) CommitCheckpointHead(h *CheckpointHead, _ *struct{})
 	}
 	old := l.checkpointHead
 	if old.Generation == h.Generation {
+		if old.Digest != h.Digest || old.MainBytes != h.MainBytes || old.Root != h.Root {
+			return fmt.Errorf("conflicting checkpoint replay")
+		}
 		return nil
 	}
 	if old.Origin {
@@ -144,7 +152,7 @@ func (cm *containerManager) CommitCheckpointHead(h *CheckpointHead, _ *struct{})
 		h.Close()
 		return err
 	}
-	l.checkpointHead = *h
+	l.checkpointHead = h
 	old.Close()
 	return nil
 }

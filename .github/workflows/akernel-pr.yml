@@ -63,12 +63,14 @@ jobs:
         sudo mount -o loop "${scratch}/disk" "${scratch}/mnt"
         trap 'sudo umount "${scratch}/mnt"' EXIT
         sudo install -d -o "$(id -u)" -g "$(id -g)" "${scratch}/mnt/tests"
-        TMPDIR="${scratch}/mnt/tests" python3 tools/filestore-poc/test_extent_publish.py -v
         tar -xjf "${RUNNER_TEMP}/gvisor-pr/gvisor-amd64.tar.bz2" -C "${scratch}"
         sudo timeout -k 10s 180s unshare --mount --pid --fork --mount-proc \
           bash tools/filestore-poc/test_shared_mmap.sh "${scratch}/runsc" "${scratch}/mnt/tests"
         sudo timeout -k 10s 180s unshare --mount --pid --fork --mount-proc \
           python3 -B tools/incremental-memory-test/test.py "${scratch}/runsc"
+        sudo timeout -k 10s 180s unshare --mount --pid --fork --mount-proc \
+          python3 -B tools/incremental-memory-test/automatic.py "${scratch}/runsc" \
+            --work "${scratch}/mnt/tests" --other "${scratch}" --parent-pages immutable
 
     - name: Test runtime compatibility
       shell: bash

@@ -35,6 +35,20 @@ import (
 	"gvisor.dev/gvisor/runsc/sandbox"
 )
 
+func TestCheckpointOwnsGeneration(t *testing.T) {
+	save := flag.NewFlagSet("checkpoint", flag.ContinueOnError)
+	(&Checkpoint{}).SetFlags(save)
+	restore := flag.NewFlagSet("restore", flag.ContinueOnError)
+	(&Restore{}).SetFlags(restore)
+	for _, fs := range []*flag.FlagSet{save, restore} {
+		for _, name := range []string{"memory-generation", "memory-parent", "skip-cold-pages", "filestore-extent-publisher", "filestore-extent-snapshot"} {
+			if fs.Lookup(name) != nil {
+				t.Errorf("unexpected caller-managed option --%s", name)
+			}
+		}
+	}
+}
+
 func TestCheckpointResumePublishFlagValidation(t *testing.T) {
 	parse := func(t *testing.T, args []string) (*Checkpoint, *flag.FlagSet) {
 		t.Helper()
@@ -54,14 +68,6 @@ func TestCheckpointResumePublishFlagValidation(t *testing.T) {
 		{
 			name: "ordinary",
 			args: []string{"--resume-publish", "--image-path=/tmp/img", "--filestore-snapshot-dir=/tmp/snap"},
-		},
-		{
-			name: "extent-snapshot",
-			args: []string{"--resume-publish", "--image-path=/tmp/img", "--filestore-snapshot-dir=/tmp/snap", "--filestore-extent-snapshot"},
-		},
-		{
-			name: "extent-with-skip-filestore-pages",
-			args: []string{"--resume-publish", "--image-path=/tmp/img", "--filestore-snapshot-dir=/tmp/snap", "--filestore-extent-snapshot", "--skip-filestore-pages"},
 		},
 	}
 	for _, tc := range validCases {
@@ -104,22 +110,6 @@ func TestCheckpointResumePublishFlagValidation(t *testing.T) {
 		{
 			name: "with-exclude-committed-zero-pages",
 			args: []string{"--resume-publish", "--image-path=/tmp/img", "--filestore-snapshot-dir=/tmp/snap", "--exclude-committed-zero-pages"},
-		},
-		{
-			name: "with-memory-generation",
-			args: []string{"--resume-publish", "--image-path=/tmp/img", "--filestore-snapshot-dir=/tmp/snap", "--memory-generation=G1"},
-		},
-		{
-			name: "with-memory-parent",
-			args: []string{"--resume-publish", "--image-path=/tmp/img", "--filestore-snapshot-dir=/tmp/snap", "--memory-parent=G0"},
-		},
-		{
-			name: "with-skip-cold-pages",
-			args: []string{"--resume-publish", "--image-path=/tmp/img", "--filestore-snapshot-dir=/tmp/snap", "--skip-cold-pages=false"},
-		},
-		{
-			name: "with-extent-publisher",
-			args: []string{"--resume-publish", "--image-path=/tmp/img", "--filestore-snapshot-dir=/tmp/snap", "--filestore-extent-publisher=standalone"},
 		},
 		{
 			name: "with-cuda-checkpoint-path",

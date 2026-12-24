@@ -5,6 +5,7 @@ package sandbox
 
 import (
 	"bytes"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"testing"
@@ -229,6 +230,66 @@ func TestFullStreamPublication(t *testing.T) {
 		}
 		if _, err := moveCapture(other, info, dest); err == nil {
 			t.Fatal("destination replaced")
+		}
+	}
+}
+
+// Compare against an independent dense byte model. Unowned bytes in the
+// upper are deliberately poisoned. An owned hole must hide nonzero base data.
+func TestComposeMixedOwnership(t *testing.T) {
+	const page = 4096
+	const size = 64 * page
+	rng := rand.New(rand.NewSource(24))
+	for trial := 0; trial < 24; trial++ {
+		base := make([]byte, size)
+		rng.Read(base)
+		origin := testImageFile(t, base)
+		info, err := checkpoint.FingerprintFile(origin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var st unix.Stat_t
+		if err := unix.Fstat(int(origin.Fd()), &st); err != nil {
+			t.Fatal(err)
+		}
+		expected := bytes.Clone(base)
+		local := testImageFile(t, nil)
+		if err := local.Truncate(size); err != nil {
+			t.Fatal(err)
+		}
+		layer := &checkpoint.FrozenLayer{BaseSize: size, BaseInode: st.Ino, BaseFingerprint: info, SnapshotID: "current"}
+		for off := 0; off < size; off += page {
+			chunk := expected[off : off+page]
+			switch rng.Intn(3) {
+			case 0:
+				if _, err := local.WriteAt([]byte{base[off] ^ 0xff}, int64(off)); err != nil {
+					t.Fatal(err)
+				}
+				continue
+			case 1:
+				clear(chunk)
+			case 2:
+				rng.Read(chunk)
+				if _, err := local.WriteAt(chunk, int64(off)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			layer.LocalRanges = append(layer.LocalRanges, checkpoint.FilestoreExtent{Offset: int64(off), Length: page})
+		}
+		head := boot.CheckpointHead{Origin: true, OriginData: []checkpoint.FilestoreExtent{{Length: size}}}
+		head.Files = []*os.File{origin}
+		fp, err := checkpoint.FingerprintFile(testImageFile(t, expected))
+		if err != nil {
+			t.Fatal(err)
+		}
+		root := checkpoint.FilestoreSidecarEntry{SizeBytes: size, Fingerprint: fp, Delta: &checkpoint.FilestoreDelta{Frozen: layer}}
+		dst := testImageFile(t, nil)
+		c := imageCopier{stats: &copyStats{}}
+		if err := c.root(dst, local, &root, &head); err != nil {
+			t.Fatalf("trial %d: %v", trial, err)
+		}
+		if got, err := os.ReadFile(dst.Name()); err != nil || !bytes.Equal(got, expected) {
+			t.Fatalf("trial %d: composed file differs from model (err=%v)", trial, err)
 		}
 	}
 }

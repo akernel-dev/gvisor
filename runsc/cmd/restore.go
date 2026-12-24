@@ -84,7 +84,6 @@ func (r *Restore) SetFlags(f *flag.FlagSet) {
 	f.BoolVar(&r.direct, "direct", false, "use O_DIRECT for reading checkpoint pages file")
 	f.BoolVar(&r.background, "background", false, "allow image loading to continue after restore exits (requires uncompressed checkpoint)")
 
-	f.StringVar(&r.files.MemoryGeneration, "memory-generation", "", "immutable generation ID of the published split pages")
 	f.StringVar(&r.files.FilestoreBaseline, "filestore-baseline-file", "", "complete immutable baseline for the root filestore")
 
 	// Unimplemented flags necessary for compatibility with docker.

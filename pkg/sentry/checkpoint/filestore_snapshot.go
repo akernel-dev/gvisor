@@ -493,6 +493,24 @@ func FingerprintReaderAt(file io.ReaderAt, size int64) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// ValidateFilestoreExtents checks ordered, non-overlapping byte ranges.
+// The caller defines whether a range records data or local ownership.
+func ValidateFilestoreExtents(extents []FilestoreExtent, sizeBytes uint64) error {
+	var prevEnd uint64
+	for _, r := range extents {
+		if r.Offset < 0 || r.Length <= 0 || r.Zero {
+			return fmt.Errorf("invalid filestore extent [%d, +%d)", r.Offset, r.Length)
+		}
+		off := uint64(r.Offset)
+		length := uint64(r.Length)
+		if off < prevEnd || off > sizeBytes || length > sizeBytes-off {
+			return fmt.Errorf("out-of-bounds or overlapping filestore extent [%d, +%d) for size %d", r.Offset, r.Length, sizeBytes)
+		}
+		prevEnd = off + length
+	}
+	return nil
+}
+
 // ForEachData walks [start,end) of a stable sparse inode, skipping only known
 // holes. Callers use positioned I/O and a zero-initialized destination. When
 // seek is unsupported the remaining interval is ordinary data.

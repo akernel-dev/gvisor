@@ -255,15 +255,11 @@ func (o *RestoreOpts) unpackImage() error {
 		if im.RootData == nil {
 			return fmt.Errorf("missing root data map")
 		}
-		var pos int64
-		for _, r := range im.RootData {
-			if r.Offset < pos || r.Length <= 0 || r.Zero || r.Length > sizes[3]-r.Offset {
-				return fmt.Errorf("invalid root data range")
-			}
-			pos = r.Offset + r.Length
+		if err := checkpoint.ValidateFilestoreExtents(im.RootData, im.Root.SizeBytes); err != nil {
+			return fmt.Errorf("invalid root data range: %w", err)
 		}
 		o.originData = im.RootData
-		fp, err := checkpoint.FingerprintFile(o.Files[4])
+		fp, err := checkpoint.FingerprintReaderAt(o.Files[4], sizes[3])
 		if err != nil {
 			return err
 		}

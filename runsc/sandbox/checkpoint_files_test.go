@@ -729,3 +729,23 @@ func TestCheckpointFirstFstatSnapshotRollback(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenFilestoreRequiresCompleteNamedArtifact(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "filestore-0"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("filestore-0", filepath.Join(dir, "filestore-1")); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range []checkpoint.FilestoreSidecarEntry{
+		{File: "filestore-0", Delta: new(checkpoint.FilestoreDelta)},
+		{File: "filestore-1"},
+		{File: "./filestore-0"},
+	} {
+		if f, err := OpenFilestore(dir, &e); err == nil {
+			f.Close()
+			t.Errorf("accepted incomplete or indirect artifact %+v", e)
+		}
+	}
+}

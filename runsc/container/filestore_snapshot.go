@@ -22,6 +22,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/sandbox"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
@@ -90,38 +91,7 @@ func (a *filestoreAdopter) adopt(c *Container, dest string) (*os.File, error) {
 	if e == nil {
 		return nil, fmt.Errorf("filestore sidecar in %q has no artifact for mount %q (resource %+v)", a.dir, dest, rid)
 	}
-	name := path.Join(a.dir, e.File)
-	f, err := os.Open(name)
-	if err != nil {
-		return nil, err
-	}
-	ok := false
-	defer func() {
-		if !ok {
-			f.Close()
-		}
-	}()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("filestore artifact %q is not a regular file", name)
-	}
-	if uint64(info.Size()) != e.SizeBytes {
-		return nil, fmt.Errorf("filestore artifact %q has size %d, sidecar records %d", name, info.Size(), e.SizeBytes)
-	}
-	if e.Fingerprint != "" {
-		fp, err := checkpoint.FingerprintFile(f)
-		if err != nil {
-			return nil, err
-		}
-		if fp != e.Fingerprint {
-			return nil, fmt.Errorf("filestore artifact %q fingerprint mismatch", name)
-		}
-	}
-	ok = true
-	return f, nil
+	return sandbox.OpenFilestore(a.dir, e)
 }
 
 // filestoreSnapshotTargets returns the private backing files in FD order.

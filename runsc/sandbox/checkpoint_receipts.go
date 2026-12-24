@@ -243,20 +243,42 @@ func checkNoUnexpectedFilestoreArtifacts(snapDirFD int, snapshotDir string, decl
 	return nil
 }
 
-func validateFilestoreExtents(extents []checkpoint.FilestoreExtent, sizeBytes uint64) error {
-	var prevEnd uint64
-	for _, r := range extents {
-		if r.Offset < 0 || r.Length <= 0 || r.Zero {
-			return fmt.Errorf("invalid filestore extent [%d, +%d)", r.Offset, r.Length)
-		}
-		off := uint64(r.Offset)
-		length := uint64(r.Length)
-		if off < prevEnd || off > sizeBytes || length > sizeBytes-off {
-			return fmt.Errorf("out-of-bounds or overlapping filestore extent [%d, +%d) for size %d", r.Offset, r.Length, sizeBytes)
-		}
-		prevEnd = off + length
+// OpenFilestore opens a complete artifact for full restore. A partial
+// frozen layer may only be opened during checkpoint assembly or replay.
+func OpenFilestore(dir string, e *checkpoint.FilestoreSidecarEntry) (*os.File, error) {
+	if e.Delta != nil {
+		return nil, fmt.Errorf("incomplete filestore %q", e.File)
 	}
-	return nil
+	return openFilestoreAt(unix.AT_FDCWD, dir, e)
+}
+
+func openFilestoreAt(fd int, dir string, e *checkpoint.FilestoreSidecarEntry) (*os.File, error) {
+	if !checkpoint.IsValidFilestoreArtifactName(e.File) {
+		return nil, fmt.Errorf("invalid filestore artifact name %q", e.File)
+	}
+	path := filepath.Join(dir, e.File)
+	name := e.File
+	if fd == unix.AT_FDCWD {
+		name = path
+	}
+	f, st, err := openRegularAtNoFollow(fd, name, path)
+	if err != nil {
+		return nil, err
+	}
+	if uint64(st.Size()) != e.SizeBytes {
+		err = fmt.Errorf("filestore %q size %d does not match sidecar %d", path, st.Size(), e.SizeBytes)
+	} else if e.Delta == nil && e.Fingerprint != "" {
+		var fp string
+		fp, err = checkpoint.FingerprintReaderAt(f, st.Size())
+		if err == nil && fp != e.Fingerprint {
+			err = fmt.Errorf("filestore %q fingerprint mismatch", path)
+		}
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 func validateFilestoreSidecarFromFile(snapDirFD int, snapshotDir string, tmpFile *os.File, tmpPath string, extentSnapshot bool, receipt *checkpoint.ResumePublishReceipt) (*checkpoint.FilestoreSidecar, error) {
@@ -286,12 +308,11 @@ func validateFilestoreSidecarFromFile(snapDirFD int, snapshotDir string, tmpFile
 
 	seenFiles := make(map[string]struct{}, len(sc.Filestores))
 	seenResources := make(map[checkpoint.ResourceID]struct{}, len(sc.Filestores))
-	hasFrozenExtent := false
+	if extentSnapshot && (len(sc.Filestores) != 1 || sc.Filestores[0].ResourcePath != "/" || sc.Filestores[0].File != "filestore-0") {
+		return nil, fmt.Errorf("extent snapshot requires one root filestore in %q", tmpPath)
+	}
 	for i := range sc.Filestores {
 		e := &sc.Filestores[i]
-		if !checkpoint.IsValidFilestoreArtifactName(e.File) {
-			return nil, fmt.Errorf("invalid filestore artifact name %q in %q", e.File, tmpPath)
-		}
 		if _, dup := seenFiles[e.File]; dup {
 			return nil, fmt.Errorf("duplicate filestore artifact %q in %q", e.File, tmpPath)
 		}
@@ -302,70 +323,28 @@ func validateFilestoreSidecarFromFile(snapDirFD int, snapshotDir string, tmpFile
 		}
 		seenResources[rid] = struct{}{}
 
-		wantReceiptSize, ok := receipt.SnapshotFiles[e.File]
-		if !ok {
-			return nil, fmt.Errorf("filestore artifact %q in %q is not listed in completion receipt", e.File, tmpPath)
+		if size, ok := receipt.SnapshotFiles[e.File]; !ok || size < 0 || uint64(size) != e.SizeBytes {
+			return nil, fmt.Errorf("filestore %q missing or wrong size in completion receipt", e.File)
 		}
-		artPath := filepath.Join(snapshotDir, e.File)
-		artFile, afi, err := openRegularAtNoFollow(snapDirFD, e.File, artPath)
+		if extentSnapshot {
+			if e.Delta == nil || e.Delta.Frozen == nil {
+				return nil, fmt.Errorf("missing frozen ownership in %q", tmpPath)
+			}
+			frozen := e.Delta.Frozen
+			if frozen.SnapshotID != receipt.SnapshotID || frozen.BaseSize < 0 || frozen.BaseFingerprint == "" {
+				return nil, fmt.Errorf("invalid frozen layer identity in %q", tmpPath)
+			}
+			if err := checkpoint.ValidateFilestoreExtents(frozen.LocalRanges, e.SizeBytes); err != nil {
+				return nil, err
+			}
+		} else if e.Delta != nil {
+			return nil, fmt.Errorf("unexpected frozen layer in %q", tmpPath)
+		}
+		f, err := openFilestoreAt(snapDirFD, snapshotDir, e)
 		if err != nil {
-			return nil, fmt.Errorf("invalid filestore artifact %q referenced by %q: %w", artPath, tmpPath, err)
+			return nil, err
 		}
-		if afi.Size() != wantReceiptSize {
-			_ = artFile.Close()
-			return nil, fmt.Errorf("filestore artifact %q size %d does not match completion receipt %d", artPath, afi.Size(), wantReceiptSize)
-		}
-		if uint64(afi.Size()) != e.SizeBytes {
-			_ = artFile.Close()
-			return nil, fmt.Errorf("filestore artifact %q size %d does not match sidecar %d", artPath, afi.Size(), e.SizeBytes)
-		}
-		switch {
-		case e.Delta == nil:
-			if e.Fingerprint != "" {
-				fp, fpErr := checkpoint.FingerprintFile(artFile)
-				_ = artFile.Close()
-				if fpErr != nil {
-					return nil, fmt.Errorf("fingerprinting filestore artifact %q: %w", artPath, fpErr)
-				}
-				if fp != e.Fingerprint {
-					return nil, fmt.Errorf("filestore artifact %q fingerprint %.16s does not match sidecar %.16s", artPath, fp, e.Fingerprint)
-				}
-			} else {
-				_ = artFile.Close()
-			}
-		case e.Delta.Frozen != nil:
-			_ = artFile.Close()
-			hasFrozenExtent = true
-			if e.File != "filestore-0" {
-				return nil, fmt.Errorf("frozen extent entry %q in %q must use filestore-0", e.File, tmpPath)
-			}
-			if e.Delta.Frozen.SnapshotID == "" {
-				return nil, fmt.Errorf("frozen extent entry %q in %q is missing snapshot_id", e.File, tmpPath)
-			}
-			if e.Delta.Frozen.BaseSize < 0 || e.Delta.Frozen.BaseFingerprint == "" {
-				return nil, fmt.Errorf("frozen extent entry %q in %q is missing valid base identity", e.File, tmpPath)
-			}
-			if err := validateFilestoreExtents(e.Delta.Frozen.LocalRanges, e.SizeBytes); err != nil {
-				return nil, fmt.Errorf("frozen extent entry %q in %q: %w", e.File, tmpPath, err)
-			}
-		default:
-			_ = artFile.Close()
-			return nil, fmt.Errorf("filestore %q is missing frozen ownership", e.File)
-		}
-	}
-
-	if extentSnapshot {
-		if len(sc.Filestores) != 1 || sc.Filestores[0].ResourcePath != "/" {
-			return nil, fmt.Errorf("extent snapshot resume-publish requires exactly one root filestore entry in %q", tmpPath)
-		}
-		if sc.Filestores[0].Delta == nil || sc.Filestores[0].Delta.Frozen == nil || sc.Filestores[0].Delta.Frozen.SnapshotID == "" {
-			return nil, fmt.Errorf("filestore sidecar %q does not contain a frozen extent snapshot_id", tmpPath)
-		}
-		if sc.Filestores[0].Delta.Frozen.SnapshotID != receipt.SnapshotID {
-			return nil, fmt.Errorf("filestore sidecar snapshot_id %q does not match completion receipt %q", sc.Filestores[0].Delta.Frozen.SnapshotID, receipt.SnapshotID)
-		}
-	} else if hasFrozenExtent {
-		return nil, fmt.Errorf("filestore sidecar %q describes an extent snapshot; extent recovery required", tmpPath)
+		_ = f.Close()
 	}
 	return &sc, nil
 }

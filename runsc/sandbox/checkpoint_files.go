@@ -23,7 +23,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"syscall"
 
 	"golang.org/x/sys/unix"
 
@@ -171,17 +170,24 @@ type localUncommittedArtifacts struct {
 	files              []trackedUncommittedFile
 	splitSubdirFD      int
 	splitSubdirName    string
-	createdSplitSubdir bool
 	splitSubdirDev     uint64
 	splitSubdirIno     uint64
 }
 
-func (u *localUncommittedArtifacts) create(name string, flags int, mode uint32, inSubdir bool) (*os.File, error) {
-	dirFD, rel := u.dirFD, name
-	if inSubdir {
-		dirFD, rel = u.splitSubdirFD, filepath.Join(u.splitSubdirName, name)
+func localFiles(path string, pinned int) (*localUncommittedArtifacts, error) {
+	u := &localUncommittedArtifacts{dirFD: pinned, displayDir: path, splitSubdirFD: -1}
+	if pinned < 0 {
+		fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return nil, fmt.Errorf("opening checkpoint image directory %q: %w", path, err)
+		}
+		u.dirFD, u.ownsDirFD = fd, true
 	}
-	return u.createAt(dirFD, name, filepath.Join(u.displayDir, rel), flags, mode)
+	return u, nil
+}
+
+func (u *localUncommittedArtifacts) create(name string, flags int, mode uint32) (*os.File, error) {
+	return u.createAt(u.dirFD, name, filepath.Join(u.displayDir, name), flags, mode)
 }
 
 // createAt records ownership before returning a file for donation to the
@@ -201,7 +207,6 @@ func (u *localUncommittedArtifacts) release() {
 	}
 	u.files = nil
 	u.splitSubdirName = ""
-	u.createdSplitSubdir = false
 	u.splitSubdirDev = 0
 	u.splitSubdirIno = 0
 }
@@ -233,7 +238,7 @@ func (u *localUncommittedArtifacts) cleanup() error {
 			retErr = errors.Join(retErr, err)
 		}
 	}
-	if u.createdSplitSubdir && u.splitSubdirName != "" {
+	if u.splitSubdirName != "" {
 		subDisplay := filepath.Join(u.displayDir, u.splitSubdirName)
 		var st unix.Stat_t
 		if err := unix.Fstatat(u.dirFD, u.splitSubdirName, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
@@ -250,26 +255,22 @@ func (u *localUncommittedArtifacts) cleanup() error {
 	return retErr
 }
 
-func (s *Sandbox) setCheckpointOptsFiles(conf *config.Config, imagePath string, pinnedImgDirFD int, opts CheckpointOpts, bundles []fscheckpoint.Bundle, opt *control.SaveOpts) (*localUncommittedArtifacts, error) {
-	if pinnedImgDirFD >= 0 {
-		if exists, err := existsAtNoFollow(pinnedImgDirFD, checkpointGCSOptsFileName); err != nil {
-			return nil, fmt.Errorf("checking %q: %w", checkpointGCSOptsFileName, err)
-		} else if !exists {
-			return setCheckpointOptsFilesForLocalCheckpoint(conf, imagePath, pinnedImgDirFD, opts, bundles, opt)
+// prepareImage chooses the destination before any files are created.
+// A pinned directory already passed the local-only checks in preflight.
+func (s *Sandbox) prepareImage(conf *config.Config, path string, pinned int, opt *control.SaveOpts) (*localUncommittedArtifacts, error) {
+	if pinned < 0 && len(opt.SplitFSCheckpointPaths) == 0 {
+		sock, err := s.maybeStartCheckpointGoferAndGetSocket(conf, s.CgroupJSON.Cgroup, path, "-allow-checkpoint-writes")
+		if err != nil {
+			return nil, err
+		}
+		if sock != nil {
+			log.Infof("Saving to GCS via checkpoint gofer")
+			opt.Files = append(opt.Files, sock)
+			opt.UseCheckpointGofer = true
+			return nil, nil
 		}
 	}
-	clientSockFile, err := s.maybeStartCheckpointGoferAndGetSocket(conf, s.CgroupJSON.Cgroup, imagePath, "-allow-checkpoint-writes")
-	if err != nil {
-		return nil, err
-	}
-	if clientSockFile == nil {
-		return setCheckpointOptsFilesForLocalCheckpoint(conf, imagePath, pinnedImgDirFD, opts, bundles, opt)
-	}
-	log.Infof("Saving to GCS via checkpoint gofer")
-	opt.FilePayload.Files = append(opt.FilePayload.Files, clientSockFile)
-	opt.UseCheckpointGofer = true
-	opt.HavePagesFile = opts.Compression == statefile.CompressionLevelNone
-	return nil, nil
+	return localFiles(path, pinned)
 }
 
 // CheckLocalCapture checks the reserved marker before the container prepares
@@ -310,123 +311,56 @@ func rejectMarkerAt(dirFD int, name string) error {
 	return &os.PathError{Op: "check reserved marker", Path: name, Err: err}
 }
 
-func setCheckpointOptsFilesForLocalCheckpoint(conf *config.Config, imagePath string, pinnedImgDirFD int, opts CheckpointOpts, bundles []fscheckpoint.Bundle, opt *control.SaveOpts) (_ *localUncommittedArtifacts, retErr error) {
-	dirFD := pinnedImgDirFD
-	ownsDirFD := false
-	if dirFD < 0 {
-		cleanImgPath, err := ValidateConsistentDirPath(imagePath)
-		if err != nil {
-			return nil, fmt.Errorf("checking checkpoint image directory %q: %w", imagePath, err)
-		}
-		imagePath = cleanImgPath
-		dirFD, err = unix.Open(imagePath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-		if err != nil {
-			return nil, fmt.Errorf("opening checkpoint image directory %q: %w", imagePath, err)
-		}
-		ownsDirFD = true
-	}
-	artifacts := &localUncommittedArtifacts{
-		dirFD:         dirFD,
-		ownsDirFD:     ownsDirFD,
-		displayDir:    imagePath,
-		splitSubdirFD: -1,
-	}
-	closeOnErr := cleanup.Make(func() {
-		for _, f := range opt.FilePayload.Files {
-			retErr = errors.Join(retErr, f.Close())
-		}
-		opt.FilePayload.Files = nil
-		retErr = errors.Join(retErr, artifacts.cleanup())
-		artifacts.close()
-	})
-	defer closeOnErr.Clean()
-
-	files, err := createSaveFilesAt(artifacts, opts.Direct, opts.Compression, bundles)
-	if err != nil {
-		return nil, err
-	}
-	opt.FilePayload.Files = files
-	opt.HavePagesFile = len(files) > 1
-
-	if len(bundles) > 0 {
-		fsFiles, err := openFSCheckpointLocalFilesAt(artifacts, bundles[0].Prefix, os.O_CREATE|os.O_EXCL|os.O_RDWR, opts.Direct)
-		if err != nil {
-			return nil, fmt.Errorf("creating fs checkpoint files: %w", err)
-		}
-		opt.FilePayload.Files = append(opt.FilePayload.Files, fsFiles...)
-	}
-
-	closeOnErr.Release()
-	return artifacts, nil
-}
-
-// createSaveFiles creates the files used by checkpoint to save the state. They are returned in
-// the following order: sentry state, page metadata, page file. This is the same order expected by
-// RPCs and argument passing to the sandbox.
+// createSaveFiles also serves autosave and restore-time snapshots.
 func createSaveFiles(path string, direct bool, compression statefile.CompressionLevel) ([]*os.File, error) {
-	cleanPath, err := ValidateConsistentDirPath(path)
+	path, err := ValidateConsistentDirPath(path)
 	if err != nil {
-		return nil, fmt.Errorf("checking checkpoint image directory %q: %w", path, err)
-	}
-	dirFD, err := unix.Open(cleanPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, fmt.Errorf("opening checkpoint image directory %q: %w", cleanPath, err)
-	}
-	artifacts := &localUncommittedArtifacts{
-		dirFD:         dirFD,
-		ownsDirFD:     true,
-		displayDir:    cleanPath,
-		splitSubdirFD: -1,
-	}
-	defer artifacts.close()
-	files, err := createSaveFilesAt(artifacts, direct, compression, nil)
-	if err != nil {
-		return nil, errors.Join(err, artifacts.cleanup())
-	}
-	artifacts.release()
-	return files, nil
-}
-
-func createSaveFilesAt(artifacts *localUncommittedArtifacts, direct bool, compression statefile.CompressionLevel, bundles []fscheckpoint.Bundle) (_ []*os.File, retErr error) {
-	if err := checkLocalCaptureAt(artifacts.dirFD, "", bundles); err != nil {
 		return nil, err
 	}
-	var files []*os.File
-	clean := cleanup.Make(func() {
-		for _, f := range files {
-			retErr = errors.Join(retErr, f.Close())
-		}
-	})
-	defer clean.Clean()
-
-	openAt := func(name string, flags int) (*os.File, error) {
-		return artifacts.create(name, flags, 0644, false)
-	}
-
-	f, err := openAt(checkpointfiles.StateFileName, os.O_CREATE|os.O_EXCL|os.O_RDWR)
+	files, err := localFiles(path, -1)
 	if err != nil {
-		return nil, fmt.Errorf("creating checkpoint state file %q: %w", filepath.Join(artifacts.displayDir, checkpointfiles.StateFileName), err)
+		return nil, err
 	}
-	files = append(files, f)
-
-	if compression == statefile.CompressionLevelNone {
-		f, err = openAt(checkpointfiles.PagesMetadataFileName, os.O_CREATE|os.O_EXCL|os.O_RDWR)
-		if err != nil {
-			return nil, fmt.Errorf("creating checkpoint pages metadata file %q: %w", filepath.Join(artifacts.displayDir, checkpointfiles.PagesMetadataFileName), err)
-		}
-		files = append(files, f)
-
-		pagesWriteFlags := os.O_CREATE | os.O_EXCL | os.O_RDWR
-		if direct {
-			pagesWriteFlags |= syscall.O_DIRECT
-		}
-		f, err = openAt(checkpointfiles.PagesFileName, pagesWriteFlags)
-		if err != nil {
-			return nil, fmt.Errorf("creating checkpoint pages file %q: %w", filepath.Join(artifacts.displayDir, checkpointfiles.PagesFileName), err)
-		}
-		files = append(files, f)
+	defer files.close()
+	opt := control.SaveOpts{HavePagesFile: compression == statefile.CompressionLevelNone}
+	if err := files.addImage(&opt, direct); err != nil {
+		opt.FilePayload.Close()
+		return nil, errors.Join(err, files.cleanup())
 	}
+	return opt.Files, nil
+}
 
-	clean.Release()
-	return files, nil
+// addImage appends in RPC order. The caller owns every appended FD, even
+// on error, and rolls back the corresponding names with the whole capture.
+func (u *localUncommittedArtifacts) addImage(opt *control.SaveOpts, direct bool) error {
+	if opt.UseCheckpointGofer {
+		return nil
+	}
+	bundles := opt.SplitFSCheckpointPaths
+	if err := checkLocalCaptureAt(u.dirFD, "", bundles); err != nil {
+		return err
+	}
+	names := []string{checkpointfiles.StateFileName}
+	if opt.HavePagesFile {
+		names = append(names, checkpointfiles.PagesMetadataFileName, checkpointfiles.PagesFileName)
+	}
+	for _, name := range names {
+		flags := unix.O_RDWR
+		if direct && name == checkpointfiles.PagesFileName {
+			flags |= unix.O_DIRECT
+		}
+		f, err := u.create(name, flags, 0644)
+		if err != nil {
+			return fmt.Errorf("creating checkpoint file %q: %w", name, err)
+		}
+		opt.Files = append(opt.Files, f)
+	}
+	if len(bundles) != 0 {
+		files, err := openFSCheckpointLocalFilesAt(u, bundles[0].Prefix, os.O_CREATE|os.O_EXCL|os.O_RDWR, direct)
+		if err != nil {
+			return fmt.Errorf("creating fs checkpoint files: %w", err)
+		}
+		opt.Files = append(opt.Files, files...)
+	}
+	return nil
 }

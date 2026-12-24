@@ -2107,19 +2107,13 @@ func openFSCheckpointLocalFiles(imagePath, prefix string, openFlags int, direct 
 		}
 		imagePath = cleanPath
 	}
-	dirFD, err := unix.Open(imagePath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	artifacts, err := localFiles(imagePath, -1)
 	if err != nil {
-		return nil, fmt.Errorf("opening fs checkpoint image directory %q: %w", imagePath, err)
-	}
-	artifacts := &localUncommittedArtifacts{
-		dirFD:         dirFD,
-		ownsDirFD:     true,
-		displayDir:    imagePath,
-		splitSubdirFD: -1,
+		return nil, err
 	}
 	defer artifacts.close()
 	if openFlags&os.O_CREATE != 0 {
-		if err := checkLocalCaptureAt(dirFD, "", []fscheckpoint.Bundle{{Prefix: prefix}}); err != nil {
+		if err := checkLocalCaptureAt(artifacts.dirFD, "", []fscheckpoint.Bundle{{Prefix: prefix}}); err != nil {
 			return nil, err
 		}
 	}
@@ -2135,103 +2129,76 @@ func openFSCheckpointLocalFiles(imagePath, prefix string, openFlags int, direct 
 }
 
 func openFSCheckpointLocalFilesAt(artifacts *localUncommittedArtifacts, prefix string, openFlags int, direct bool) (_ []*os.File, retErr error) {
-	var files [4]*os.File
-	creating := openFlags&os.O_CREATE != 0
+	var files []*os.File
 	closeCleanup := cleanup.Make(func() {
 		for _, f := range files {
-			if f != nil {
-				retErr = errors.Join(retErr, f.Close())
-			}
+			retErr = errors.Join(retErr, f.Close())
 		}
 	})
 	defer closeCleanup.Clean()
 
-	maybeODirect := 0
-	if direct {
-		maybeODirect = unix.O_DIRECT
-	}
-
+	creating := openFlags&os.O_CREATE != 0
 	parentFD := artifacts.dirFD
-	inSubdir := false
-	nameFor := func(base string) (string, string) {
-		rel := checkpointfiles.PrefixFileName(prefix, base)
-		if inSubdir {
-			return base, rel
-		}
-		return rel, rel
-	}
-	if strings.HasSuffix(prefix, "/") {
-		subDirName := strings.TrimSuffix(prefix, "/")
-		subDisplay := filepath.Join(artifacts.displayDir, subDirName)
+	inSubdir := strings.HasSuffix(prefix, "/")
+	if inSubdir {
+		sub := strings.TrimSuffix(prefix, "/")
+		display := filepath.Join(artifacts.displayDir, sub)
+		flags := unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC
+		created := false
 		if creating {
-			mkErr := unix.Mkdirat(artifacts.dirFD, subDirName, 0755)
-			if mkErr != nil && !errors.Is(mkErr, unix.EEXIST) {
-				return nil, fmt.Errorf("creating fs checkpoint directory %q: %w", subDisplay, mkErr)
+			err := unix.Mkdirat(parentFD, sub, 0755)
+			if err != nil && !errors.Is(err, unix.EEXIST) {
+				return nil, fmt.Errorf("creating fs checkpoint directory %q: %w", display, err)
 			}
-			subFD, err := unix.Openat(artifacts.dirFD, subDirName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-			if err != nil {
-				return nil, fmt.Errorf("opening fs checkpoint directory %q: %w", subDisplay, err)
-			}
-			artifacts.splitSubdirFD = subFD
-			artifacts.splitSubdirName = subDirName
-			if mkErr == nil {
-				var st unix.Stat_t
-				statErr := unix.Fstat(subFD, &st)
-				if statErr != nil {
-					if retryErr := unix.Fstat(subFD, &st); retryErr != nil {
-						return nil, fmt.Errorf("leaving directory %q in place: unable to verify ownership: %w", subDisplay, errors.Join(statErr, retryErr))
-					}
-				}
-				artifacts.createdSplitSubdir = true
-				artifacts.splitSubdirDev = st.Dev
-				artifacts.splitSubdirIno = st.Ino
-				if statErr != nil {
-					return nil, fmt.Errorf("stating fs checkpoint directory %q: %w", subDisplay, statErr)
-				}
-			}
-			parentFD = subFD
-			inSubdir = true
-		} else {
-			subFD, err := unix.Openat(artifacts.dirFD, subDirName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-			if err != nil {
-				return nil, fmt.Errorf("opening fs checkpoint directory %q: %w", subDisplay, err)
-			}
-			artifacts.splitSubdirFD = subFD
-			parentFD = subFD
-			inSubdir = true
+			created = err == nil
+			flags |= unix.O_NOFOLLOW
 		}
-	}
-
-	openAt := func(base string, extraFlags int, label string) (*os.File, error) {
-		openName, rel := nameFor(base)
-		displayPath := filepath.Join(artifacts.displayDir, rel)
-		flags := openFlags | extraFlags | unix.O_CLOEXEC
-		if creating {
-			return artifacts.create(openName, flags, 0644, inSubdir)
-		}
-		fd, err := unix.Openat(parentFD, openName, flags, 0644)
+		fd, err := unix.Openat(parentFD, sub, flags, 0)
 		if err != nil {
-			return nil, fmt.Errorf("opening %s %q: %w", label, displayPath, &os.PathError{Op: "open", Path: displayPath, Err: err})
+			return nil, fmt.Errorf("opening fs checkpoint directory %q: %w", display, err)
 		}
-		return os.NewFile(uintptr(fd), displayPath), nil
+		artifacts.splitSubdirFD, parentFD = fd, fd
+		if created {
+			var st unix.Stat_t
+			statErr := unix.Fstat(fd, &st)
+			if statErr != nil {
+				if retryErr := unix.Fstat(fd, &st); retryErr != nil {
+					return nil, fmt.Errorf("leaving directory %q in place: unable to verify ownership: %w", display, errors.Join(statErr, retryErr))
+				}
+			}
+			artifacts.splitSubdirName = sub
+			artifacts.splitSubdirDev, artifacts.splitSubdirIno = st.Dev, st.Ino
+			if statErr != nil {
+				return nil, fmt.Errorf("stating fs checkpoint directory %q: %w", display, statErr)
+			}
+		}
 	}
-
-	var err error
-	if files[0], err = openAt(checkpointfiles.FSCheckpointManifestFileName, 0, "manifest file"); err != nil {
-		return nil, err
+	for _, base := range []string{checkpointfiles.FSCheckpointManifestFileName, checkpointfiles.FSCheckpointMultiTarFileName, checkpointfiles.PagesMetadataFileName, checkpointfiles.PagesFileName} {
+		name := checkpointfiles.PrefixFileName(prefix, base)
+		path := filepath.Join(artifacts.displayDir, name)
+		if inSubdir {
+			name = base
+		}
+		flags := openFlags|unix.O_CLOEXEC
+		if direct && base == checkpointfiles.PagesFileName {
+			flags |= unix.O_DIRECT
+		}
+		if creating {
+			f, err := artifacts.createAt(parentFD, name, path, flags, 0644)
+			if err != nil {
+				return nil, err
+			}
+			files = append(files, f)
+		} else {
+			fd, err := unix.Openat(parentFD, name, flags, 0644)
+			if err != nil {
+				return nil, &os.PathError{Op: "open", Path: path, Err: err}
+			}
+			files = append(files, os.NewFile(uintptr(fd), path))
+		}
 	}
-	if files[1], err = openAt(checkpointfiles.FSCheckpointMultiTarFileName, 0, "multi-tar file"); err != nil {
-		return nil, err
-	}
-	if files[2], err = openAt(checkpointfiles.PagesMetadataFileName, 0, "pages metadata file"); err != nil {
-		return nil, err
-	}
-	if files[3], err = openAt(checkpointfiles.PagesFileName, maybeODirect, "pages file"); err != nil {
-		return nil, err
-	}
-
 	closeCleanup.Release()
-	return files[:], nil
+	return files, nil
 }
 
 // getGCSURIFromImagePath returns the GCS URI (e.g. "gs://bucket" or "gs://bucket/prefix")

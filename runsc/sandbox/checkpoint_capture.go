@@ -139,6 +139,7 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 	}
 	opt := control.SaveOpts{
 		Metadata:                       opts.Compression.ToMetadata(),
+		HavePagesFile: opts.Compression == statefile.CompressionLevelNone,
 		AppMFExcludeCommittedZeroPages: opts.ExcludeCommittedZeroPages,
 		PrivateMFExternalContent:       opts.SkipFilestorePages,
 		Resume:                         opts.Resume,
@@ -152,7 +153,7 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		},
 	}
 	defer opt.FilePayload.Close()
-	localArtifacts, err := s.setCheckpointOptsFiles(conf, imagePath, dirs.image, opts, bundles, &opt)
+	localArtifacts, err := s.prepareImage(conf, imagePath, dirs.image, &opt)
 	if err != nil {
 		return err
 	}
@@ -166,6 +167,9 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		}
 	}()
 
+	if err := localArtifacts.addImage(&opt, opts.Direct); err != nil {
+		return err
+	}
 	if opts.FilestoreSnapshotDir != "" {
 		if err := dirs.addFilestores(localArtifacts, &opts, &opt); err != nil {
 			return err
@@ -181,7 +185,7 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		if conf.MemoryDirtyTracking != "write-protect" || opt.UseCheckpointGofer || !opt.HavePagesFile || opts.MemoryGeneration == opts.MemoryParent {
 			return fmt.Errorf("tracked capture requires a new generation ID and local split pages")
 		}
-		side, err := localArtifacts.create("memory-delta.json", unix.O_WRONLY, 0600, false)
+		side, err := localArtifacts.create("memory-delta.json", unix.O_WRONLY, 0600)
 		if err != nil {
 			return err
 		}
@@ -276,67 +280,55 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 // preflight rejects incompatible layouts and conflicts before creating the
 // process image or contacting the Sentry.
 func (dirs *captureDirs) preflight(imagePath string, opts *CheckpointOpts, split bool) error {
-	if opts.FilestoreSnapshotDir != "" {
-		cleanSnapDir, err := ValidateConsistentDirPath(opts.FilestoreSnapshotDir)
-		if err != nil {
-			return fmt.Errorf("checking filestore snapshot directory %q: %w", opts.FilestoreSnapshotDir, err)
-		}
-		opts.FilestoreSnapshotDir = cleanSnapDir
-
-		var nestedFilestores bool
-		requireNoFollow := opts.automatic || (!opts.Resume && !split)
-		nestedFilestores, dirs.image, dirs.snapshot, err = validateCheckpointDirLayout(imagePath, cleanSnapDir, opts.ExtentSnapshot, requireNoFollow)
-		if err != nil {
-			return err
-		}
-
-		for _, name := range []string{"filestores.json", "capture.json", "capture.json.tmp"} {
-			if err := rejectMarkerAt(dirs.snapshot, name); err != nil {
-				return fmt.Errorf("checking filestore snapshot %q: %w", opts.FilestoreSnapshotDir, err)
-			}
-		}
-		if !opts.Resume && !split {
-			if err := checkNoUnexpectedFilestoreArtifacts(dirs.snapshot, cleanSnapDir, nil); err != nil {
-				return err
-			}
-			if err := rejectMarkerAt(dirs.snapshot, checkpoint.SnapshotResumePublishReceiptName); err != nil {
+	if opts.FilestoreSnapshotDir == "" {
+		if split {
+			if _, err := os.Stat(filepath.Join(imagePath, checkpointGCSOptsFileName)); err == nil {
+				return fmt.Errorf("split filesystem checkpoint is not supported with GCS/gofer")
+			} else if !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
 		}
-		if !opts.Resume || opts.automatic {
-			if exists, err := existsAtNoFollow(dirs.image, checkpointGCSOptsFileName); err != nil {
-				return fmt.Errorf("checking %q: %w", checkpointGCSOptsFileName, err)
-			} else if exists {
-				return fmt.Errorf("--filestore-snapshot-dir is not supported with the checkpoint gofer")
-			}
-			if err := checkImageDirectory(dirs.image, imagePath, dirs.snapshot, nestedFilestores, opts.automatic, nil); err != nil {
-				return err
-			}
+		return nil
+	}
+	if !opts.SkipFilestorePages {
+		return fmt.Errorf("--filestore-snapshot-dir requires --skip-filestore-pages")
+	}
+	dir, err := ValidateConsistentDirPath(opts.FilestoreSnapshotDir)
+	if err != nil {
+		return fmt.Errorf("checking filestore snapshot directory %q: %w", opts.FilestoreSnapshotDir, err)
+	}
+	opts.FilestoreSnapshotDir = dir
+	var nested bool
+	noFollow := opts.automatic || (!opts.Resume && !split)
+	nested, dirs.image, dirs.snapshot, err = validateCheckpointDirLayout(imagePath, dir, opts.ExtentSnapshot, noFollow)
+	if err != nil {
+		return err
+	}
+	if exists, err := existsAtNoFollow(dirs.image, checkpointGCSOptsFileName); err != nil {
+		return err
+	} else if exists {
+		return fmt.Errorf("--filestore-snapshot-dir is not supported with the checkpoint gofer")
+	}
+	for _, name := range []string{"filestores.json", "capture.json", "capture.json.tmp"} {
+		if err := rejectMarkerAt(dirs.snapshot, name); err != nil {
+			return fmt.Errorf("checking filestore snapshot %q: %w", dir, err)
 		}
 	}
-
-	if split {
-		// Verify we are not using GCS/gofer.
-		if dirs.image >= 0 {
-			if exists, err := existsAtNoFollow(dirs.image, checkpointGCSOptsFileName); err != nil {
-				return fmt.Errorf("checking %q: %w", checkpointGCSOptsFileName, err)
-			} else if exists {
-				return fmt.Errorf("split filesystem checkpoint is not supported with GCS/gofer")
-			}
-		} else if _, err := os.Stat(filepath.Join(imagePath, checkpointGCSOptsFileName)); err == nil {
-			return fmt.Errorf("split filesystem checkpoint is not supported with GCS/gofer")
+	if !opts.Resume && !split {
+		if err := checkNoUnexpectedFilestoreArtifacts(dirs.snapshot, dir, nil); err != nil {
+			return err
 		}
+		if err := rejectMarkerAt(dirs.snapshot, checkpoint.SnapshotResumePublishReceiptName); err != nil {
+			return err
+		}
+	}
+	if !opts.Resume || opts.automatic {
+		return checkImageDirectory(dirs.image, imagePath, dirs.snapshot, nested, opts.automatic, nil)
 	}
 	return nil
 }
 
 func (d *captureDirs) addFilestores(files *localUncommittedArtifacts, opts *CheckpointOpts, opt *control.SaveOpts) error {
-	if !opts.SkipFilestorePages {
-		return fmt.Errorf("--filestore-snapshot-dir requires --skip-filestore-pages")
-	}
-	if opt.UseCheckpointGofer {
-		return fmt.Errorf("--filestore-snapshot-dir is not supported with the checkpoint gofer")
-	}
 	for i, target := range opts.FilestoreSnapshotTargets {
 		name := "filestore-" + strconv.Itoa(i)
 		f, err := files.createAt(d.snapshot, name, filepath.Join(opts.FilestoreSnapshotDir, name), unix.O_RDWR, 0600)

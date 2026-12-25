@@ -20,4 +20,5 @@ go_test(
     size = "small",
     srcs = ["checkpoint_test.go"],
     embed = [":checkpoint"],
+    deps = ["@org_golang_x_sys//unix:go_default_library"],
 )

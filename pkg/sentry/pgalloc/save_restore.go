@@ -270,10 +270,11 @@ func (f *MemoryFile) FreezeToFD(dst *os.File, snapshotID string, transient bool)
 	}
 	started := time.Now()
 	var ranges, buffered int64
+	var cloned bool
 	if f.lazy != nil && snapshotID == "" {
 		ranges, buffered, err = f.lazy.freezeFull(dst, f.file)
 	} else {
-		ranges, buffered, err = checkpoint.CopySparse(dst, f.file)
+		cloned, ranges, buffered, err = checkpoint.FreezePrivate(dst, f.file)
 	}
 	if err != nil {
 		return 0, "", nil, fmt.Errorf("freeze filestore: %w", err)
@@ -298,7 +299,7 @@ func (f *MemoryFile) FreezeToFD(dst *os.File, snapshotID string, transient bool)
 	if err != nil {
 		return 0, "", nil, fmt.Errorf("failed to fingerprint filestore snapshot: %w", err)
 	}
-	log.Infof("Filestore snapshot timing: copy_us=%d range_bytes=%d buffered_bytes=%d sync_us=%d scan_and_fingerprint_us=%d", copied.Sub(started).Microseconds(), ranges, buffered, synced.Sub(copied).Microseconds(), time.Since(synced).Microseconds())
+	log.Infof("Filestore snapshot timing: copy_us=%d range_bytes=%d buffered_bytes=%d sync_us=%d scan_and_fingerprint_us=%d cloned=%t", copied.Sub(started).Microseconds(), ranges, buffered, synced.Sub(copied).Microseconds(), time.Since(synced).Microseconds(), cloned)
 	f.externalSavedSize = uint64(fi.Size())
 	f.externalSavedFingerprint = fp
 	return f.externalSavedSize, f.externalSavedFingerprint, delta, nil

@@ -539,6 +539,37 @@ func ForEachData(f *os.File, start, end int64, visit func(int64, int64) error) e
 	return nil
 }
 
+// FreezePrivate freezes one quiescent, private backing file. A newly opened
+// empty destination can take the entire sparse inode in one operation. Never
+// clone only the upper when a full save must also materialize a lazy base.
+// Range and buffered byte counts exclude whole-file clones.
+func FreezePrivate(dst, src *os.File) (cloned bool, ranges, buffered int64, err error) {
+	out, err := dst.Stat()
+	if err != nil {
+		return false, 0, 0, err
+	}
+	if out.Size() == 0 && out.Mode().IsRegular() {
+		in, err := src.Stat()
+		if err != nil {
+			return false, 0, 0, err
+		}
+		if !in.Mode().IsRegular() || os.SameFile(in, out) {
+			return false, 0, 0, fmt.Errorf("expected distinct regular files")
+		}
+		switch err := unix.IoctlFileClone(int(dst.Fd()), int(src.Fd())); err {
+		case nil:
+			return true, 0, 0, nil
+		case unix.EXDEV, unix.ENOSYS, unix.EOPNOTSUPP, unix.EINVAL, unix.ENOTTY:
+			// Reset the destination before the sparse fallback, including
+			// any extents a failed clone may have installed.
+		default:
+			return false, 0, 0, err
+		}
+	}
+	ranges, buffered, err = CopySparse(dst, src)
+	return false, ranges, buffered, err
+}
+
 // CopySparse copies a stable source into a private file. The caller excludes
 // writers until this returns. Holes in the source remain zero in the result.
 // Counts cover data ranges only, irrespective of physical block allocation.

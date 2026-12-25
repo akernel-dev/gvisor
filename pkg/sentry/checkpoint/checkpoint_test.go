@@ -25,6 +25,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestResourceID(t *testing.T) {
@@ -347,7 +349,7 @@ func TestCopySparsePrivateView(t *testing.T) {
 		t.Cleanup(func() { f.Close() })
 		return f
 	}
-	src, dst := file(), file()
+	src, dst, fresh := file(), file(), file()
 	want := make([]byte, (2<<20)+13)
 	copy(want[4097:], "before")
 	if err := src.Truncate(int64(len(want))); err != nil {
@@ -359,18 +361,35 @@ func TestCopySparsePrivateView(t *testing.T) {
 	if _, err := dst.WriteAt([]byte("stale"), 1<<20); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := CopySparse(src, src); err == nil {
+	if _, _, _, err := FreezePrivate(src, src); err == nil {
 		t.Fatal("accepted aliased files")
 	}
-	n, fallback, err := CopySparse(dst, src)
-	if err != nil || n+fallback < 6 || n+fallback > int64(len(want)) {
-		t.Fatalf("range=%d buffered=%d err=%v", n, fallback, err)
+	probe := file()
+	canClone := unix.IoctlFileClone(int(probe.Fd()), int(src.Fd())) == nil
+	for _, out := range []*os.File{fresh, dst} {
+		cloned, n, fallback, err := FreezePrivate(out, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wantClone := out == fresh && canClone; cloned != wantClone {
+			t.Fatalf("fresh=%t cloned=%t, want %t", out == fresh, cloned, wantClone)
+		}
+		if cloned {
+			if n+fallback != 0 {
+				t.Fatalf("invalid whole-file clone into %s: range=%d buffered=%d", out.Name(), n, fallback)
+			}
+		} else if n+fallback < 6 || n+fallback > int64(len(want)) {
+			t.Fatalf("range=%d buffered=%d", n, fallback)
+		}
+		t.Logf("fresh=%t cloned=%t range=%d buffered=%d", out == fresh, cloned, n, fallback)
 	}
 	if _, err := src.WriteAt([]byte("after!"), 4097); err != nil {
 		t.Fatal(err)
 	}
-	got, err := os.ReadFile(dst.Name())
-	if err != nil || !bytes.Equal(got, want) {
-		t.Fatalf("private view differs after resume: size=%d err=%v", len(got), err)
+	for _, out := range []*os.File{fresh, dst} {
+		got, err := os.ReadFile(out.Name())
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("private view differs after resume: size=%d err=%v", len(got), err)
+		}
 	}
 }

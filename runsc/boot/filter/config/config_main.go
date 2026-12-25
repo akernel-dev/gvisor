@@ -125,6 +125,12 @@ var allowedSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 		seccomp.AnyValue{}, seccomp.EqualTo(0),
 	},
 	unix.SYS_IOCTL: seccomp.Or{
+		// Clone a private filestore into its empty checkpoint file.
+		seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+			seccomp.EqualTo(linux.FICLONE),
+			seccomp.NonNegativeFD{},
+		},
 		// These commands are needed for host FD.
 		seccomp.PerArg{
 			seccomp.NonNegativeFD{}, /* fd */

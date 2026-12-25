@@ -404,8 +404,11 @@ func (c *imageCopier) composeRoot(dst, local *os.File, e *checkpoint.FilestoreSi
 	// Start with a sparse file. Emit only known data, leaving owned holes
 	// empty even if the previous root had data there.
 	c.data = []checkpoint.FilestoreExtent{}
-	// Bound the pending plan even for a highly fragmented file.
-	var runs []rootRun
+	// Keep up to four alternating inherited/local pairs together. Copying
+	// an entire fragmented file before its first overwrite can make a
+	// backing store compact the whole file for a few scattered writes.
+	var batch [8]rootRun
+	runs := batch[:0]
 	emit := func(src *os.File, start, end int64) error {
 		c.recordData(start, end)
 		if src == local {
@@ -417,7 +420,7 @@ func (c *imageCopier) composeRoot(dst, local *os.File, e *checkpoint.FilestoreSi
 			runs[n-1].end = end
 			return nil
 		}
-		if len(runs) == 1024 {
+		if len(runs) == cap(runs) {
 			if err := c.copyRootRuns(dst, local, runs); err != nil {
 				return err
 			}

@@ -1,0 +1,30 @@
+runsc/config/config.go
+  s_3d0f0e0632d967::t_553a004e56127d 1035-1036,1046-1047,1049,1064-1065
+runsc/boot/loader.go
+  s_3d0f0e0632d967::t_553a004e56127d 939
+runsc/boot/BUILD
+  s_3d0f0e0632d967::t_553a004e56127d 24,179,192
+runsc/boot/oom_policy_test.go
+  s_3d0f0e0632d967::t_b4523ad9c3f3ae 32,34
+  s_3d0f0e0632d967::t_8b663f81a5f728 1-31,33,35-49
+runsc/boot/restore.go
+  s_3d0f0e0632d967::t_553a004e56127d 543
+runsc/boot/oom_policy.go
+  s_3d0f0e0632d967::t_f10dab66ccbb8a 1-55
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.2",
+  "base_commit_sha": "3dc3b417e270cb234298b1ed1711742f1a36bae9",
+  "prompts": {},
+  "sessions": {
+    "s_3d0f0e0632d967": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a0e6-8e71-7492-9e7f-c2d595865df8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "wanghongtao.wangho <wanghongtao.wangho@antgroup.com>"
+    }
+  }
+}

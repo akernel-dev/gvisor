@@ -1,0 +1,38 @@
+runsc/config/flags.go
+  s_3d0f0e0632d967::t_4c6ac625327585 160
+runsc/boot/vfs.go
+  s_3d0f0e0632d967::t_16d59b83277366 1408-1409,1411-1413
+runsc/boot/vfs_test.go
+  s_3d0f0e0632d967::t_5271d264e5ef44 19,23-24,26,30-76
+  s_3d0f0e0632d967::t_ce27e40e3ce8c0 77
+runsc/specutils/specutils.go
+  s_3d0f0e0632d967::t_16d59b83277366 40,140-158
+  s_3d0f0e0632d967::t_f928f776b62f00 159-160
+runsc/boot/BUILD
+  s_3d0f0e0632d967::t_5271d264e5ef44 185,189
+runsc/specutils/BUILD
+  s_3d0f0e0632d967::t_16d59b83277366 27
+runsc/container/container.go
+  s_3d0f0e0632d967::t_16d59b83277366 235-242
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.2",
+  "base_commit_sha": "e6bbad3da0df39a9d4ce9fcd388eb01268d8a48f",
+  "prompts": {},
+  "sessions": {
+    "s_3d0f0e0632d967": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a0e6-8e71-7492-9e7f-c2d595865df8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "wanghongtao.wangho <wanghongtao.wangho@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_16d59b83277366": 24,
+    "t_4c6ac625327585": 24,
+    "t_5271d264e5ef44": 24
+  }
+}

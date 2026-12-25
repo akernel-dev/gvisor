@@ -27,15 +27,29 @@ type stopIntent struct {
 	MainBytes   int64
 	OriginInode uint64
 	Data        []checkpoint.FilestoreExtent
+	ParentLink  *sourceID
+	OriginLink  *sourceID
+}
+
+// armStop syncs these directory entries before Save. An unlinked or
+// cross-device input still needs a private synchronized replay copy.
+func stageStopInput(work, name string, src *os.File, copyInput func(*os.File) error) (*sourceID, error) {
+	id, err := linkInput(src, filepath.Join(work, name))
+	if err != nil || id != nil {
+		return id, err
+	}
+	return nil, writeImageFile(work, name, copyInput)
 }
 
 func prepareStop(work string, head *boot.CheckpointHead, gen string, sources []sourceBinding) error {
 	intent := stopIntent{Sources: sources, Generation: gen, Parent: head.Generation, MainBytes: head.MainBytes, Data: head.OriginData}
 	c := imageCopier{stats: &copyStats{}}
 	if sources == nil && head.Generation != "" {
-		if err := writeImageFile(work, "parent", func(dst *os.File) error {
+		var err error
+		intent.ParentLink, err = stageStopInput(work, "parent", head.Files[0], func(dst *os.File) error {
 			return c.copyAt(dst, head.Files[0], 0, 0, head.MainBytes)
-		}); err != nil {
+		})
+		if err != nil {
 			return err
 		}
 	}
@@ -57,7 +71,7 @@ func prepareStop(work string, head *boot.CheckpointHead, gen string, sources []s
 			return fmt.Errorf("invalid filestore inode")
 		}
 		intent.OriginInode = st.Ino
-		if err := writeImageFile(work, "origin", func(dst *os.File) error {
+		intent.OriginLink, err = stageStopInput(work, "origin", base.origin, func(dst *os.File) error {
 			if err := dst.Truncate(st.Size); err != nil {
 				return err
 			}
@@ -70,7 +84,8 @@ func prepareStop(work string, head *boot.CheckpointHead, gen string, sources []s
 				}
 			}
 			return nil
-		}); err != nil {
+		})
+		if err != nil {
 			return err
 		}
 	}
@@ -138,6 +153,20 @@ func pendingStop(work string) (*stopIntent, error) {
 	return &intent, nil
 }
 
+func openStopInput(path string, linked *sourceID) (*os.File, error) {
+	f, _, err := openRegularAtNoFollow(unix.AT_FDCWD, path, path)
+	if err != nil {
+		return nil, err
+	}
+	if linked != nil {
+		if id, err := sourceIdentity(f); err != nil || id != *linked {
+			f.Close()
+			return nil, fmt.Errorf("stopping input changed: %s", path)
+		}
+	}
+	return f, nil
+}
+
 // bind restores the exact sources selected before stopping. It never
 // contacts the Sentry and is not needed once the output is committed.
 func (intent *stopIntent) bind(work, path string, provider sourceSpec, head *boot.CheckpointHead) error {
@@ -172,7 +201,7 @@ func (intent *stopIntent) bind(work, path string, provider sourceSpec, head *boo
 		return nil
 	}
 	if intent.Parent != "" {
-		f, err := os.Open(filepath.Join(work, "parent"))
+		f, err := openStopInput(filepath.Join(work, "parent"), intent.ParentLink)
 		if err != nil {
 			return err
 		}
@@ -181,12 +210,14 @@ func (intent *stopIntent) bind(work, path string, provider sourceSpec, head *boo
 		if err != nil {
 			return err
 		}
-		if st.Size() != head.MainBytes {
+		// A linked pages.img can include trailing private MemoryFiles.
+		// Only the main stream is eligible for inheritance.
+		if st.Size() < head.MainBytes || (intent.ParentLink == nil && st.Size() != head.MainBytes) {
 			return fmt.Errorf("stopping parent size changed")
 		}
 	}
 	if intent.OriginInode != 0 {
-		f, err := os.Open(filepath.Join(work, "origin"))
+		f, err := openStopInput(filepath.Join(work, "origin"), intent.OriginLink)
 		if err != nil {
 			return err
 		}

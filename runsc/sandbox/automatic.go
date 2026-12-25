@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/log"
@@ -392,6 +393,36 @@ func assembleImage(out, raw, frozen string, head *boot.CheckpointHead, im *image
 	return next.Validate()
 }
 
+// linkInput retains the open immutable inode, never a possibly reused public
+// path. A descriptor borrowed from the Sentry need not even have a path.
+// A nil identity means the caller must materialize its own copy.
+func linkInput(src *os.File, dst string) (*sourceID, error) {
+	var st unix.Stat_t
+	if err := unix.Fstat(int(src.Fd()), &st); err != nil {
+		return nil, err
+	}
+	if st.Nlink == 0 {
+		return nil, nil
+	}
+	path := fmt.Sprintf("/proc/self/fd/%d", src.Fd())
+	err := unix.Linkat(unix.AT_FDCWD, path, unix.AT_FDCWD, dst, unix.AT_SYMLINK_FOLLOW)
+	runtime.KeepAlive(src)
+	if err != nil {
+		if unavailable(err) || err == unix.ENOENT || err == unix.EPERM || err == unix.EACCES || err == unix.EMLINK {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var linked unix.Stat_t
+	if err := unix.Lstat(dst, &linked); err != nil {
+		return nil, err
+	}
+	if linked.Mode&unix.S_IFMT != unix.S_IFREG || linked.Dev != st.Dev || linked.Ino != st.Ino || linked.Size != st.Size {
+		return nil, fmt.Errorf("retained file changed: %s", dst)
+	}
+	return &sourceID{uint64(st.Dev), st.Ino, st.Size}, nil
+}
+
 // retainFiles keeps private names for lazy pages and the complete root. A
 // provider that invalidates open descriptors on unlink requires names even
 // after a successful restore. Retain the same inodes where possible.
@@ -406,22 +437,15 @@ func retainFiles(pin string, files []*os.File) (retErr error) {
 	}()
 	c := imageCopier{stats: &copyStats{}}
 	for i, src := range files {
-		info, err := src.Stat()
-		if err != nil {
-			return err
-		}
 		name := filepath.Base(src.Name())
 		dst := filepath.Join(pin, name)
-		if err := os.Link(src.Name(), dst); err == nil {
-			fi, err := os.Lstat(dst)
-			if err != nil {
-				return err
-			}
-			if !os.SameFile(info, fi) {
-				return fmt.Errorf("retained file changed: %s", name)
-			}
+		if id, err := linkInput(src, dst); err != nil {
+			return err
+		} else if id != nil {
 			continue
-		} else if !unavailable(err) && !errors.Is(err, unix.EPERM) && !errors.Is(err, unix.EMLINK) {
+		}
+		info, err := src.Stat()
+		if err != nil {
 			return err
 		}
 		if err := writeImageFile(pin, name, func(f *os.File) error { return c.copyAt(f, src, 0, 0, info.Size()) }); err != nil {

@@ -217,6 +217,67 @@ func TestAutomaticPrivateNames(t *testing.T) {
 	}
 }
 
+func TestStandaloneStopInputs(t *testing.T) {
+	for _, unlinked := range []bool{false, true} {
+		work := t.TempDir()
+		parent := testImageFile(t, bytes.Repeat([]byte{1}, 8192))
+		origin := testImageFile(t, bytes.Repeat([]byte{2}, 4096))
+		head := boot.CheckpointHead{Generation: "G1", MainBytes: 4096, Root: true, Origin: true,
+			OriginData: []checkpoint.FilestoreExtent{{Length: 4096}}}
+		head.Files = []*os.File{parent, origin, origin}
+		replace := func() {
+			t.Helper()
+			for _, f := range []*os.File{parent, origin} {
+				if err := os.Remove(f.Name()); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(f.Name(), []byte("reused"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if unlinked {
+			replace()
+		}
+		if err := prepareStop(work, &head, "G2", nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := armStop(work); err != nil {
+			t.Fatal(err)
+		}
+		if !unlinked {
+			replace()
+		}
+		intent, err := pendingStop(work)
+		if err != nil || intent == nil || (intent.ParentLink == nil) != unlinked || (intent.OriginLink == nil) != unlinked {
+			t.Fatalf("unlinked=%t: intent=%+v err=%v", unlinked, intent, err)
+		}
+		var replay boot.CheckpointHead
+		defer replay.Close()
+		if err := intent.bind(work, "", sourceSpec{}, &replay); err != nil {
+			t.Fatal(err)
+		}
+		for i, f := range replay.Files {
+			b := make([]byte, 4096)
+			if _, err := f.ReadAt(b, 0); err != nil || !bytes.Equal(b, bytes.Repeat([]byte{byte(i + 1)}, len(b))) {
+				t.Fatalf("wrong input %d after replay: %v", i, err)
+			}
+		}
+		if !unlinked {
+			path := filepath.Join(work, "parent")
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, make([]byte, 8192), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := intent.bind(work, "", sourceSpec{}, &boot.CheckpointHead{}); err == nil {
+				t.Fatal("accepted replacement link with same size")
+			}
+		}
+	}
+}
+
 func TestOneChangedPageInDenseUpper(t *testing.T) {
 	data := bytes.Repeat([]byte{5}, 1024*1024)
 	prior := testImageFile(t, data)

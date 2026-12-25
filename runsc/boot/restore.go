@@ -378,7 +378,30 @@ func (r *restorer) restore(l *Loader) error {
 	}
 
 	// Start the old watchdog before replacing it with a new one below.
+	// Detach any pre-opened host /proc/meminfo and cgroup memory.stat FDs
+	// before installing seccomp filters (which unmount /proc and forbid
+	// openat) so the restored kernel's OOMKiller can reuse them.
 	l.watchdog.Start()
+	var (
+		hostMeminfoFD   *fd.FD
+		cgroupMemstatFD *fd.FD
+	)
+	l.mu.Lock()
+	oldOOM := l.oomKiller
+	l.oomKiller = nil
+	l.mu.Unlock()
+	if oldOOM != nil {
+		hostMeminfoFD = oldOOM.ReleaseHostMeminfoFD()
+		cgroupMemstatFD = oldOOM.ReleaseCgroupMemstatFD()
+	}
+	defer func() {
+		if hostMeminfoFD != nil {
+			_ = hostMeminfoFD.Close()
+		}
+		if cgroupMemstatFD != nil {
+			_ = cgroupMemstatFD.Close()
+		}
+	}()
 
 	// Release the kernel and replace it with a new one that will be restored into.
 	var oldNvidiaDriverVersion nvconf.DriverVersion
@@ -560,6 +583,9 @@ func (r *restorer) restore(l *Loader) error {
 	// Change the loader fields to reflect the changes made when restoring.
 	l.watchdog.Stop()
 	l.watchdog = dog
+	l.oomKiller = newOOMKiller(l.k, l.root.conf, l.sandboxMemLimit, hostMeminfoFD, cgroupMemstatFD)
+	hostMeminfoFD = nil
+	cgroupMemstatFD = nil
 	l.root.procArgs = kernel.CreateProcessArgs{}
 	l.sandboxID = l.root.cid
 
@@ -775,11 +801,33 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *control.SaveRe
 		return err
 	}
 
+	l.mu.Lock()
+	l.saving = true
+	oom := l.oomKiller
+	l.mu.Unlock()
+	if oom != nil {
+		oom.Stop()
+	}
+	defer func() {
+		exiting := l.k.TaskSet().IsExiting()
+		l.mu.Lock()
+		l.saving = false
+		// Restart OOM monitoring if the sandbox is kept running
+		// (Resume=true) or if checkpointing failed before reaching
+		// Kernel.Kill (e.g. a failing pre-save exec hook), leaving the
+		// kernel live.
+		if oom != nil && l.oomKiller == oom && (saveOpts.Resume || (err != nil && !exiting)) {
+			oom.Start()
+		}
+		l.mu.Unlock()
+	}()
+
 	state := control.State{
 		Kernel:   l.k,
 		Watchdog: l.watchdog,
 	}
-	return state.SaveWithOpts(saveOpts, execOpts)
+	err = state.SaveWithOpts(saveOpts, execOpts)
+	return err
 }
 
 func procFiles(conf *config.Config) []string {

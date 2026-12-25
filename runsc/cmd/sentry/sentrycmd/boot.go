@@ -148,6 +148,10 @@ type Boot struct {
 	// container.
 	totalMem uint64
 
+	// sandboxMemLimit is the explicit finite cgroup memory limit in bytes for
+	// the sandbox, or 0 if the sandbox has no finite memory limit.
+	sandboxMemLimit uint64
+
 	// totalHostMem is the total memory reported by host /proc/meminfo.
 	totalHostMem uint64
 
@@ -206,6 +210,16 @@ type Boot struct {
 	// open to prevent host CPUs from entering deep idle states for the
 	// lifetime of the sandbox. See MaybeCapCPUIdleStates.
 	cpuDMALatencyFD int
+
+	// hostMeminfoFD is a pre-opened read-only file descriptor for host
+	// /proc/meminfo used by the guest OOM killer when host memory pressure
+	// protection is enabled (--guest-oom-host-threshold-pct > 0).
+	hostMeminfoFD int
+
+	// cgroupMemstatFD is a pre-opened read-only file descriptor for the
+	// sandbox's host cgroup memory.stat file used by the guest OOM killer to
+	// verify actual host-resident mapped memory.
+	cgroupMemstatFD int
 
 	// procMountSyncFD is a file descriptor that has to be closed when the
 	// procfs mount isn't needed anymore.
@@ -273,9 +287,12 @@ func (b *Boot) SetFlags(f *flag.FlagSet) {
 	// passed through as-is.
 	f.Int64Var(&b.cpuPeriod, "cpu-period", 0, "raw CFS cpu period in usecs to expose via sandbox cgroupfs (0 means use default 100ms)")
 	f.IntVar(&b.cpuDMALatencyFD, "cpu-dma-latency-fd", -1, "file descriptor holding /dev/cpu_dma_latency open")
+	f.IntVar(&b.hostMeminfoFD, "host-meminfo-fd", -1, "file descriptor holding host /proc/meminfo open for guest OOM host-pressure monitoring")
+	f.IntVar(&b.cgroupMemstatFD, "cgroup-memstat-fd", -1, "file descriptor holding the sandbox cgroup memory.stat file open for guest OOM usage verification")
 	f.IntVar(&b.procMountSyncFD, "proc-mount-sync-fd", -1, "file descriptor that has to be written to when /proc isn't needed anymore and can be unmounted")
 	f.IntVar(&b.syncUsernsFD, "sync-userns-fd", -1, "file descriptor used to synchronize rootless user namespace initialization.")
 	f.Uint64Var(&b.totalMem, "total-memory", 0, "sets the initial amount of total memory to report back to the container")
+	f.Uint64Var(&b.sandboxMemLimit, "sandbox-memory-limit", 0, "explicit finite cgroup memory limit in bytes for the sandbox (0 means unlimited)")
 	f.Uint64Var(&b.totalHostMem, "total-host-memory", 0, "total memory reported by host /proc/meminfo")
 	f.BoolVar(&b.attached, "attached", false, "if attached is true, kills the sandbox process when the parent process terminates")
 	f.StringVar(&b.productName, "product-name", "", "value to show in /sys/devices/virtual/dmi/id/product_name")
@@ -463,6 +480,24 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		timer.Reached("set nvproxy flags")
 	}
 
+	// Open host /proc/meminfo before chroot and seccomp take effect, ONLY when
+	// host-pressure guest OOM protection is opted in. Keep O_CLOEXEC set while
+	// spawning helper subprocesses (e.g. ExecProcUmounter) and temporarily clear
+	// it only right before self re-exec if this process re-executes itself.
+	if conf.GuestOOMHostThresholdPct > 0 && b.hostMeminfoFD < 0 {
+		memFD, err := unix.Open("/proc/meminfo", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			log.Warningf("Failed to open /proc/meminfo for host OOM monitoring (--guest-oom-host-threshold-pct=%d): %v", conf.GuestOOMHostThresholdPct, err)
+		} else {
+			b.hostMeminfoFD = memFD
+			argOverride["host-meminfo-fd"] = strconv.Itoa(memFD)
+		}
+	}
+	// Ensure any donated cgroup memory.stat FD has O_CLOEXEC set while helper
+	// subprocesses (e.g. ExecProcUmounter) are spawned; it is cleared only
+	// right before self re-exec if this process re-executes itself.
+	setFDCloexec(b.cgroupMemstatFD, "cgroup-memstat-fd")
+
 	if b.setUpRoot {
 		if err := setUpChroot(spec, conf, timer); err != nil {
 			util.Fatalf("error setting up chroot: %v", err)
@@ -497,6 +532,8 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 			if !b.applyCaps {
 				// Remove the args that have already been done before calling self.
 				args := sandboxsetup.PrepareArgs(b.Name(), f, argOverride)
+				clearFDCloexec(b.hostMeminfoFD, "host-meminfo-fd")
+				clearFDCloexec(b.cgroupMemstatFD, "cgroup-memstat-fd")
 
 				// Note that we've already read the spec from the spec FD, and
 				// we will read it again after the exec call. This works
@@ -568,6 +605,8 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 
 			// Remove the args that have already been done before calling self.
 			args := sandboxsetup.PrepareArgs(b.Name(), f, argOverride)
+			clearFDCloexec(b.hostMeminfoFD, "host-meminfo-fd")
+			clearFDCloexec(b.cgroupMemstatFD, "cgroup-memstat-fd")
 
 			// Note that we've already read the spec from the spec FD, and
 			// we will read it again after the exec call. This works
@@ -612,6 +651,8 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 	// At this point we won't re-execute, so it's safe to limit via rlimits. Any
 	// limit >= 0 works. If the limit is lower than the current number of open
 	// files, then Setrlimit will succeed, and the next open will fail.
+	setFDCloexec(b.hostMeminfoFD, "host-meminfo-fd")
+	setFDCloexec(b.cgroupMemstatFD, "cgroup-memstat-fd")
 	if conf.FDLimit > -1 {
 		rlimit := unix.Rlimit{
 			Cur: uint64(conf.FDLimit),
@@ -694,6 +735,15 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		timer.Reached("RDMA snapshot loaded")
 	}
 
+	var hostMeminfoFD *fd.FD
+	if b.hostMeminfoFD >= 0 {
+		hostMeminfoFD = fd.New(b.hostMeminfoFD)
+	}
+	var cgroupMemstatFD *fd.FD
+	if b.cgroupMemstatFD >= 0 {
+		cgroupMemstatFD = fd.New(b.cgroupMemstatFD)
+	}
+
 	// Create the loader.
 	bootArgs := boot.Args{
 		ID:                  f.Arg(0),
@@ -703,6 +753,8 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		Device:              fd.New(b.deviceFD),
 		PinRingFD:           b.pinRingFD,
 		CPUDMALatencyFD:     b.cpuDMALatencyFD,
+		HostMeminfoFD:       hostMeminfoFD,
+		CgroupMemstatFD:     cgroupMemstatFD,
 		GoferFDs:            b.ioFDs.GetArray(),
 		DevGoferFD:          b.devIoFD,
 		StdioFDs:            b.stdioFDs.GetArray(),
@@ -714,6 +766,7 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		CPUQuota:            b.cpuQuota,
 		CPUPeriod:           b.cpuPeriod,
 		TotalMem:            b.totalMem,
+		SandboxMemLimit:     b.sandboxMemLimit,
 		TotalHostMem:        b.totalHostMem,
 		UserLogFD:           b.userLogFD,
 		RDMASysfs:           rdmaSnap,
@@ -892,4 +945,22 @@ func exportFinalMetrics(f *os.File) error {
 		return fmt.Errorf("closing metrics snapshot file: %w", err)
 	}
 	return nil
+}
+
+func clearFDCloexec(fdNum int, name string) {
+	if fdNum < 0 {
+		return
+	}
+	if _, _, errno := unix.RawSyscall(unix.SYS_FCNTL, uintptr(fdNum), unix.F_SETFD, 0); errno != 0 {
+		util.Fatalf("error clearing CLOEXEC on %s (fd=%d): %v", name, fdNum, errno)
+	}
+}
+
+func setFDCloexec(fdNum int, name string) {
+	if fdNum < 0 {
+		return
+	}
+	if _, _, errno := unix.RawSyscall(unix.SYS_FCNTL, uintptr(fdNum), unix.F_SETFD, unix.FD_CLOEXEC); errno != 0 {
+		util.Fatalf("error setting CLOEXEC on %s (fd=%d): %v", name, fdNum, errno)
+	}
 }

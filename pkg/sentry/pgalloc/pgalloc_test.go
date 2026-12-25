@@ -585,3 +585,114 @@ func TestFindAllocatable(t *testing.T) {
 		})
 	}
 }
+
+func TestAllocatedBytesAndPressureCallback(t *testing.T) {
+	f := &MemoryFile{
+		opts: MemoryFileOpts{
+			DisableMemoryAccounting: true,
+		},
+	}
+	f.initFields()
+
+	var pressureCalls int
+	f.SetPressureCallback(3*page, func() {
+		pressureCalls++
+	})
+
+	// Allocate 2 pages: below threshold (3 pages).
+	fr1, err := f.Allocate(2*page, AllocOpts{Mode: AllocateUncommitted})
+	if err != nil {
+		t.Fatalf("Allocate(2 pages) failed: %v", err)
+	}
+	if got := f.AllocatedBytes(); got != 2*page {
+		t.Fatalf("AllocatedBytes() = %d, want %d", got, 2*page)
+	}
+	if pressureCalls != 0 {
+		t.Fatalf("pressureCalls = %d below threshold, want 0", pressureCalls)
+	}
+
+	// Allocate 1 more page: reaches threshold (3 pages) and triggers callback.
+	fr2, err := f.Allocate(page, AllocOpts{Mode: AllocateUncommitted})
+	if err != nil {
+		t.Fatalf("Allocate(1 page) failed: %v", err)
+	}
+	if got := f.AllocatedBytes(); got != 3*page {
+		t.Fatalf("AllocatedBytes() = %d, want %d", got, 3*page)
+	}
+	if pressureCalls != 1 {
+		t.Fatalf("pressureCalls = %d at threshold, want 1", pressureCalls)
+	}
+
+	// Clearing callback stops further notifications.
+	f.SetPressureCallback(0, nil)
+	if _, err := f.Allocate(page, AllocOpts{Mode: AllocateUncommitted}); err != nil {
+		t.Fatalf("Allocate(1 page) after clear failed: %v", err)
+	}
+	if got := f.AllocatedBytes(); got != 4*page {
+		t.Fatalf("AllocatedBytes() = %d, want %d", got, 4*page)
+	}
+	if pressureCalls != 1 {
+		t.Fatalf("pressureCalls = %d after clearing callback, want 1", pressureCalls)
+	}
+
+	// Keep fr1 and fr2 referenced to verify non-empty allocations.
+	if fr1.Length() != 2*page || fr2.Length() != page {
+		t.Fatalf("unexpected ranges: fr1=%v fr2=%v", fr1, fr2)
+	}
+}
+
+func TestGrowthPressureCallback(t *testing.T) {
+	f := &MemoryFile{
+		opts: MemoryFileOpts{
+			DisableMemoryAccounting: true,
+		},
+	}
+	f.initFields()
+
+	var pressureCalls int
+	// Host-only mode: no sandbox threshold (0), floor = 3 pages, step = 2 pages.
+	f.SetPressureCallbacks(0, 3*page, 2*page, func() {
+		pressureCalls++
+	})
+
+	// 2 pages: below floor (3 pages) -> no notification.
+	if _, err := f.Allocate(2*page, AllocOpts{Mode: AllocateUncommitted}); err != nil {
+		t.Fatalf("Allocate(2 pages) failed: %v", err)
+	}
+	if pressureCalls != 0 {
+		t.Fatalf("pressureCalls = %d below floor, want 0", pressureCalls)
+	}
+
+	// +1 page = 3 pages: crosses floor -> fires once, next watermark = 5 pages.
+	if _, err := f.Allocate(page, AllocOpts{Mode: AllocateUncommitted}); err != nil {
+		t.Fatalf("Allocate(1 page) failed: %v", err)
+	}
+	if pressureCalls != 1 {
+		t.Fatalf("pressureCalls = %d at floor, want 1", pressureCalls)
+	}
+
+	// +1 page = 4 pages: below next watermark (5 pages) -> no notification.
+	if _, err := f.Allocate(page, AllocOpts{Mode: AllocateUncommitted}); err != nil {
+		t.Fatalf("Allocate(1 page) failed: %v", err)
+	}
+	if pressureCalls != 1 {
+		t.Fatalf("pressureCalls = %d between steps, want 1", pressureCalls)
+	}
+
+	// +1 page = 5 pages: crosses next watermark -> fires again, next = 7 pages.
+	if _, err := f.Allocate(page, AllocOpts{Mode: AllocateUncommitted}); err != nil {
+		t.Fatalf("Allocate(1 page) failed: %v", err)
+	}
+	if pressureCalls != 2 {
+		t.Fatalf("pressureCalls = %d at next step, want 2", pressureCalls)
+	}
+
+	// Clearing callbacks stops all notifications.
+	f.SetPressureCallbacks(0, 0, 0, nil)
+	if _, err := f.Allocate(4*page, AllocOpts{Mode: AllocateUncommitted}); err != nil {
+		t.Fatalf("Allocate(4 pages) after clear failed: %v", err)
+	}
+	if pressureCalls != 2 {
+		t.Fatalf("pressureCalls = %d after clear, want 2", pressureCalls)
+	}
+}

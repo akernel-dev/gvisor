@@ -169,11 +169,27 @@ type MemoryFile struct {
 	//
 	// All of these fields are protected by mu.
 	memAcct             memAcctSet
+	allocatedBytes      uint64
 	knownCommittedBytes uint64
 	commitSeq           uint64
 	nextCommitScan      time.Time
 	ongoingCommitScan   atomic.Bool
 	isSaving            bool
+
+	// pressureThreshold and onPressure configure an optional non-blocking
+	// callback invoked outside mu during Allocate whenever allocatedBytes
+	// reaches or exceeds pressureThreshold. Protected by mu.
+	pressureThreshold uint64
+	onPressure        func()
+
+	// growthNotifyFloor, growthNotifyStep, and growthNotifyNext configure an
+	// optional periodic allocation-growth wakeup (invoking onPressure) whenever
+	// allocatedBytes >= growthNotifyFloor and reaches or exceeds
+	// growthNotifyNext. After firing, growthNotifyNext advances by
+	// growthNotifyStep. Protected by mu.
+	growthNotifyFloor uint64
+	growthNotifyStep  uint64
+	growthNotifyNext  uint64
 
 	// evictable maps EvictableMemoryUsers to eviction state.
 	//
@@ -630,6 +646,7 @@ type allocState struct {
 	willCommit bool // either us or our caller
 	recycled   bool
 	huge       bool
+	onPressure func()
 }
 
 // Allocate returns a range of initially-zeroed pages of the given length, with
@@ -656,6 +673,9 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange, 
 	fr, err := f.findAllocatableAndMarkUsed(&alloc)
 	if err != nil {
 		return fr, err
+	}
+	if alloc.onPressure != nil {
+		alloc.onPressure()
 	}
 
 	var dsts safemem.BlockSeq
@@ -829,6 +849,9 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
 				ma.wasteOrReleasing = false
 				return true
 			})
+			if f.onPressure != nil && f.pressureThreshold > 0 && f.allocatedBytes >= f.pressureThreshold {
+				alloc.onPressure = f.onPressure
+			}
 			return
 		}
 	}
@@ -877,6 +900,16 @@ retryFree:
 		knownCommitted: false,
 		commitSeq:      f.commitSeq,
 	})
+	f.allocatedBytes += fr.Length()
+	if f.onPressure != nil {
+		if (f.pressureThreshold > 0 && f.allocatedBytes >= f.pressureThreshold) ||
+			(f.growthNotifyStep > 0 && f.allocatedBytes >= f.growthNotifyFloor && f.allocatedBytes >= f.growthNotifyNext) {
+			alloc.onPressure = f.onPressure
+			if f.growthNotifyStep > 0 && f.allocatedBytes >= f.growthNotifyNext {
+				f.growthNotifyNext = saturatingAdd(f.allocatedBytes, f.growthNotifyStep)
+			}
+		}
+	}
 	return
 }
 
@@ -1349,14 +1382,28 @@ func (f *MemoryFile) releaseLocked(fr memmap.FileRange, huge bool) {
 			if ma.kind != usage.System {
 				panic(fmt.Sprintf("waste pages %v have unexpected kind %v\n%s", maseg.Range(), ma.kind, f.stringLocked()))
 			}
+			malen := maseg.Range().Length()
+			if f.allocatedBytes >= malen {
+				f.allocatedBytes -= malen
+			} else {
+				f.allocatedBytes = 0
+			}
 			if ma.knownCommitted {
-				malen := maseg.Range().Length()
 				f.knownCommittedBytes -= malen
 				if !f.opts.DisableMemoryAccounting {
 					usage.MemoryAccounting.Dec(malen, ma.kind, ma.memCgID)
 				}
 			}
 			maseg = f.memAcct.Remove(maseg).NextSegment()
+		}
+		if f.growthNotifyStep > 0 {
+			next := f.growthNotifyFloor
+			if f.allocatedBytes >= f.growthNotifyFloor {
+				next = saturatingAdd(f.allocatedBytes, f.growthNotifyStep)
+			}
+			if next < f.growthNotifyNext {
+				f.growthNotifyNext = next
+			}
 		}
 	}()
 
@@ -1887,12 +1934,80 @@ func (f *MemoryFile) stringLocked() string {
 	return b.String()
 }
 
+// SetPressureCallback configures or clears the optional allocation pressure
+// notification callback. When threshold > 0 and onPressure != nil, onPressure
+// is invoked outside MemoryFile locks during Allocate whenever allocatedBytes
+// reaches or exceeds threshold. Passing threshold == 0 or onPressure == nil
+// disables notifications.
+func (f *MemoryFile) SetPressureCallback(threshold uint64, onPressure func()) {
+	f.SetPressureCallbacks(threshold, 0, 0, onPressure)
+}
+
+// SetPressureCallbacks configures optional allocation pressure notifications.
+// When onPressure != nil, it is invoked outside MemoryFile locks during
+// Allocate if either:
+//  1. threshold > 0 and allocatedBytes >= threshold, or
+//  2. growthStep > 0, allocatedBytes >= growthFloor, and allocatedBytes reaches
+//     or exceeds the next growthStep watermark.
+//
+// Passing onPressure == nil (or both threshold == 0 and growthStep == 0)
+// disables all pressure notifications.
+func (f *MemoryFile) SetPressureCallbacks(threshold, growthFloor, growthStep uint64, onPressure func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if onPressure == nil || (threshold == 0 && growthStep == 0) {
+		f.pressureThreshold = 0
+		f.growthNotifyFloor = 0
+		f.growthNotifyStep = 0
+		f.growthNotifyNext = 0
+		f.onPressure = nil
+		return
+	}
+	f.pressureThreshold = threshold
+	f.growthNotifyFloor = growthFloor
+	f.growthNotifyStep = growthStep
+	if growthStep > 0 {
+		if f.allocatedBytes < growthFloor {
+			f.growthNotifyNext = growthFloor
+		} else {
+			f.growthNotifyNext = saturatingAdd(f.allocatedBytes, growthStep)
+		}
+	} else {
+		f.growthNotifyNext = 0
+	}
+	f.onPressure = onPressure
+}
+
+func saturatingAdd(a, b uint64) uint64 {
+	if a > math.MaxUint64-b {
+		return math.MaxUint64
+	}
+	return a + b
+}
+
+// AllocatedBytes returns the total number of non-free bytes currently tracked
+// by f (used, waste, and releasing pages).
+func (f *MemoryFile) AllocatedBytes() uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.allocatedBytes
+}
+
 // StartEvictions requests that f evict all evictable allocations. It does not
 // wait for eviction to complete; for this, see MemoryFile.WaitForEvictions.
 func (f *MemoryFile) StartEvictions() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.startEvictionsLocked()
+}
+
+// TryStartEvictions requests that f evict all evictable allocations and
+// reports whether any new eviction goroutines were started. It does not wait
+// for eviction to complete.
+func (f *MemoryFile) TryStartEvictions() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.startEvictionsLocked()
 }
 
 // Preconditions: f.mu must be locked.

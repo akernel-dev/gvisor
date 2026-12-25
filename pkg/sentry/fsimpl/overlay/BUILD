@@ -1,5 +1,5 @@
 load("//pkg/sync/locking:locking.bzl", "declare_mutex", "declare_rwmutex")
-load("//tools:defs.bzl", "go_library")
+load("//tools:defs.bzl", "go_library", "go_test")
 load("//tools/go_generics:defs.bzl", "go_template_instance")
 
 package(default_applicable_licenses = ["//:license"])
@@ -139,5 +139,49 @@ go_library(
         "//pkg/sync/locking",
         "//pkg/usermem",
         "//pkg/waiter",
+    ],
+)
+
+go_test(
+    name = "overlay_test",
+    srcs = [
+        "lookup_fixture_test.go",
+        "lookup_test.go",
+    ],
+    embed = [":overlay"],
+    deps = [
+        "//pkg/abi/linux",
+        "//pkg/context",
+        "//pkg/errors/linuxerr",
+        "//pkg/fspath",
+        "//pkg/sentry/contexttest",
+        "//pkg/sentry/fsimpl/tmpfs",
+        "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/vfs",
+    ],
+)
+
+go_test(
+    name = "overlay_gofer_test",
+    srcs = [
+        "overlay_gofer_nested_test.go",
+        "overlay_gofer_test.go",
+    ],
+    deps = [
+        ":overlay",
+        "//pkg/abi/linux",
+        "//pkg/atomicbitops",
+        "//pkg/context",
+        "//pkg/errors/linuxerr",
+        "//pkg/fspath",
+        "//pkg/lisafs",
+        "//pkg/sentry/contexttest",
+        "//pkg/sentry/fsimpl/gofer",
+        "//pkg/sentry/fsimpl/tmpfs",
+        "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/vfs",
+        "//pkg/sync",
+        "//pkg/unet",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )

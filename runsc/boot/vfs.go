@@ -35,7 +35,6 @@ import (
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/fsutil"
-	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/rdma"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
@@ -1406,21 +1405,12 @@ func specHasCgroupMount(spec *specs.Spec) bool {
 	return false
 }
 
-// setGuestMemoryLimit leaves approximately 10% of the container's OCI limit
-// for the Sentry and memory outside the guest controller. This is a heuristic:
-// host memory pressure can still cause a host OOM before the guest limit is hit.
+// setGuestMemoryLimit initializes the container's memory.max if the OCI
+// spec supplies a positive memory limit.
 func setGuestMemoryLimit(ctx context.Context, cg kernel.Cgroup2, spec *specs.Spec) error {
-	if spec.Linux == nil || spec.Linux.Resources == nil {
-		return nil
-	}
-	mem := spec.Linux.Resources.Memory
-	if mem == nil || mem.Limit == nil || *mem.Limit <= 0 {
-		return nil
-	}
-	limit := *mem.Limit
-	budget := (limit - limit/10) &^ int64(hostarch.PageSize-1)
-	if budget == 0 {
-		return fmt.Errorf("OCI memory limit %d leaves less than one page for the guest", limit)
+	budget, err := specutils.GuestMemoryLimit(spec)
+	if err != nil || budget == 0 {
+		return err
 	}
 	return cg.WriteControl(ctx, "memory.max", strconv.FormatInt(budget, 10))
 }

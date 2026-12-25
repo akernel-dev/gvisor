@@ -37,6 +37,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/runsc/config"
@@ -134,6 +135,27 @@ func LogSpecCustomLogger(orig *specs.Spec, logSeccomp bool, logf func(format str
 		return
 	}
 	logf("Spec:\n%s", out)
+}
+
+// GuestMemoryLimit returns the initial in-sandbox memory.max in bytes, or
+// zero if the OCI spec has no positive limit. Reserve 10% for memory outside
+// the guest controller, with a minimum for fixed Sentry and platform costs
+// on small containers. Host memory pressure can still cause a host OOM.
+func GuestMemoryLimit(spec *specs.Spec) (int64, error) {
+	if spec.Linux == nil || spec.Linux.Resources == nil {
+		return 0, nil
+	}
+	mem := spec.Linux.Resources.Memory
+	if mem == nil || mem.Limit == nil || *mem.Limit <= 0 {
+		return 0, nil
+	}
+	const minReserve = 64 << 20 // 64 MiB
+	limit := *mem.Limit
+	reserve := max(limit/10, minReserve)
+	if limit-reserve < hostarch.PageSize {
+		return 0, fmt.Errorf("OCI memory limit %d must allow at least one guest page after reserving %d bytes for the sandbox", limit, reserve)
+	}
+	return (limit - reserve) &^ int64(hostarch.PageSize-1), nil
 }
 
 // ValidateSpec validates that the spec is compatible with runsc.

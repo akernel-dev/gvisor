@@ -24,6 +24,7 @@ go_library(
     deps = [
         "//pkg/abi/linux",
         "//pkg/abi/nvgpu",
+        "//pkg/hostarch",
         "//pkg/log",
         "//pkg/rdma",
         "//pkg/sentry/devices/nvproxy/nvconf",

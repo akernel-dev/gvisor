@@ -232,6 +232,14 @@ func New(conf *config.Config, args Args) (*Container, error) {
 		return nil, err
 	}
 
+	// Reject an unusable guest limit before starting the Sentry. A failure
+	// during root process setup can otherwise surface as an RPC disconnect.
+	if conf.InSandboxOOMKiller != config.OOMKillerOff && !args.NoRootContainer && args.CheckpointDirPath == "" {
+		if _, err := specutils.GuestMemoryLimit(args.Spec); err != nil {
+			return nil, err
+		}
+	}
+
 	if len(args.PassFiles) != 0 && !specutils.IsRootContainer(args.Spec) {
 		return nil, fmt.Errorf("passed files are supported only when creating a new sandbox")
 	}

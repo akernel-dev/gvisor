@@ -182,9 +182,11 @@ go_test(
     embed = [":boot"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/context",
         "//pkg/control/server",
         "//pkg/cpuid",
         "//pkg/fspath",
+        "//pkg/hostarch",
         "//pkg/lisafs",
         "//pkg/log",
         "//pkg/sentry/checkpoint",

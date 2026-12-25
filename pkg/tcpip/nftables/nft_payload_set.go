@@ -29,6 +29,8 @@ import (
 // payloadSet is an operation that sets data in the packet payload to the value
 // in a register.
 // Note: payload operations are not supported for the verdict register.
+//
+// +stateify savable
 type payloadSet struct {
 	base       payloadBase // Payload base to access data from.
 	offset     uint8       // Number of bytes to skip after the base for data.

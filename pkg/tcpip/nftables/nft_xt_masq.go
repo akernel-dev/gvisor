@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// This file implements the "MASQUERADE" XTables compatibility target operation.
+// This file implements the MASQUERADE and REDIRECT XTables targets.
 // Ref: net/netfilter/xt_masquerade.c
 
 package nftables
@@ -30,9 +30,11 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
-// masqTargetInfo stores precomputed port range parameters for masq target.
+// portTargetInfo holds the shared IPv4/IPv6 range format for both targets.
 // Ref: net/netfilter/xt_masquerade.c
-type masqTargetInfo struct {
+//
+// +stateify savable
+type portTargetInfo struct {
 	// netProto is the expected network protocol number (IPv4 or IPv6).
 	netProto tcpip.NetworkProtocolNumber
 	// hasPortRange indicates if a custom port range was specified.
@@ -41,21 +43,27 @@ type masqTargetInfo struct {
 	portsOrIdents stack.PortOrIdentRange
 }
 
-// compatMASQTarget implements the xtables MASQUERADE target extension.
-type compatMASQTarget struct {
-	// revision is the XTables MASQUERADE target extension revision.
+// compatPortTarget implements the xtables MASQUERADE and REDIRECT targets.
+//
+// +stateify savable
+type compatPortTarget struct {
+	name     string
 	revision uint32
 	// infoData is the raw netlink attribute payload; saved for dump.
 	infoData []byte
 	// info contains the port range parameters.
-	info masqTargetInfo
+	info portTargetInfo
 }
 
 // evaluate implements operation.evaluate.
 // Ref: net/netfilter/xt_masquerade.c:masquerade_tg()
-func (op *compatMASQTarget) evaluate(regs *registerSet, evalCtx opEvalCtx) {
+func (op *compatPortTarget) evaluate(regs *registerSet, evalCtx opEvalCtx) {
 	opInfo := &op.info
 	if evalCtx.pkt.NetworkProtocolNumber != opInfo.netProto {
+		return
+	}
+	if op.name == TargetREDIRECT {
+		redirect(regs, evalCtx, opInfo.portsOrIdents, opInfo.hasPortRange)
 		return
 	}
 	pkt := evalCtx.pkt
@@ -90,7 +98,10 @@ func (op *compatMASQTarget) evaluate(regs *registerSet, evalCtx opEvalCtx) {
 
 // checkCompatibility implements operation.checkCompatibility.
 // Ref: net/netfilter/x_tables.c:xt_check_target
-func (op *compatMASQTarget) checkCompatibility(cCtx *opCompatCtx) *syserr.AnnotatedError {
+func (op *compatPortTarget) checkCompatibility(cCtx *opCompatCtx) *syserr.AnnotatedError {
+	if op.name == TargetREDIRECT {
+		return checkRedirect(cCtx)
+	}
 	chain := cCtx.chain
 	if !chain.IsBaseChain() {
 		return nil
@@ -105,28 +116,28 @@ func (op *compatMASQTarget) checkCompatibility(cCtx *opCompatCtx) *syserr.Annota
 }
 
 // deepCopy implements operation.deepCopy.
-func (op *compatMASQTarget) deepCopy() operation {
+func (op *compatPortTarget) deepCopy() operation {
 	opCopy := *op
 	opCopy.infoData = append([]byte(nil), op.infoData...)
 	return &opCopy
 }
 
 // updateReferences implements operation.updateReferences.
-func (op *compatMASQTarget) updateReferences(table *Table, sourceTable *Table, sourceOp operation) {}
+func (op *compatPortTarget) updateReferences(table *Table, sourceTable *Table, sourceOp operation) {}
 
 // destroy implements operation.destroy.
-func (op *compatMASQTarget) destroy() {}
+func (op *compatPortTarget) destroy() {}
 
 // GetExprName implements operation.GetExprName.
-func (op *compatMASQTarget) GetExprName() string {
+func (op *compatPortTarget) GetExprName() string {
 	return OpTypeTarget.String()
 }
 
 // Dump implements operation.Dump.
 // Ref: net/netfilter/nft_compat.c:nft_target_dump()
-func (op *compatMASQTarget) Dump() ([]byte, *syserr.AnnotatedError) {
+func (op *compatPortTarget) Dump() ([]byte, *syserr.AnnotatedError) {
 	m := &nlmsg.Message{}
-	m.PutAttrString(linux.NFTA_TARGET_NAME, TargetMASQUERADE)
+	m.PutAttrString(linux.NFTA_TARGET_NAME, op.name)
 	m.PutAttr(linux.NFTA_TARGET_REV, nlmsg.PutU32(op.revision))
 	if len(op.infoData) > 0 {
 		m.PutAttr(linux.NFTA_TARGET_INFO, primitive.AsByteSlice(op.infoData))
@@ -134,9 +145,9 @@ func (op *compatMASQTarget) Dump() ([]byte, *syserr.AnnotatedError) {
 	return m.Buffer(), nil
 }
 
-func (info *masqTargetInfo) init(netProto tcpip.NetworkProtocolNumber, flags uint32, minProto, maxProto uint16) *syserr.AnnotatedError {
+func (info *portTargetInfo) init(netProto tcpip.NetworkProtocolNumber, flags uint32, minProto, maxProto uint16) *syserr.AnnotatedError {
 	if flags&linux.NF_NAT_RANGE_MAP_IPS != 0 {
-		return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "masquerade does not support MAP_IPS")
+		return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "port target does not support MAP_IPS")
 	}
 
 	info.netProto = netProto
@@ -156,56 +167,56 @@ func (info *masqTargetInfo) init(netProto tcpip.NetworkProtocolNumber, flags uin
 	return nil
 }
 
-// unmarshalIPv4 parses nf_nat_ipv4_multi_range_compat and fills masqTargetInfo.
-func (info *masqTargetInfo) unmarshalIPv4(infoData []byte) *syserr.AnnotatedError {
+// unmarshalIPv4 parses nf_nat_ipv4_multi_range_compat and fills portTargetInfo.
+func (info *portTargetInfo) unmarshalIPv4(infoData []byte) *syserr.AnnotatedError {
 	var mr linux.NfNATIPV4MultiRangeCompat
 	if len(infoData) < mr.SizeBytes() {
-		return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "masquerade info too small for IPv4")
+		return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "port target info too small for IPv4")
 	}
 	mr.UnmarshalBytes(infoData[:mr.SizeBytes()])
 
 	if mr.RangeSize != 1 {
-		return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "masquerade requires rangesize to be 1")
+		return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "port target requires rangesize to be 1")
 	}
 	return info.init(header.IPv4ProtocolNumber, mr.RangeIPV4.Flags, mr.RangeIPV4.MinPort, mr.RangeIPV4.MaxPort)
 }
 
-// unmarshalIPv6 parses nf_nat_range and fills masqTargetInfo.
-func (info *masqTargetInfo) unmarshalIPv6(infoData []byte) *syserr.AnnotatedError {
+// unmarshalIPv6 parses nf_nat_range and fills portTargetInfo.
+func (info *portTargetInfo) unmarshalIPv6(infoData []byte) *syserr.AnnotatedError {
 	var r linux.NFNATRange
 	if len(infoData) < r.SizeBytes() {
-		return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "masquerade info too small for IPv6")
+		return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "port target info too small for IPv6")
 	}
 	r.UnmarshalBytes(infoData[:r.SizeBytes()])
 	return info.init(header.IPv6ProtocolNumber, r.Flags, r.MinProto, r.MaxProto)
 }
 
 const (
-	masqSupportedRevision = 0
+	portTargetRevision = 0
 )
 
-// lookupMasqRevision validates if a masquerade target revision is supported
+// lookupPortTargetRevision validates if a port target revision is supported
 // and returns the best revision.
-func lookupMasqRevision(rev uint32, family stack.AddressFamily) (uint32, *syserr.AnnotatedError) {
+func lookupPortTargetRevision(rev uint32, family stack.AddressFamily) (uint32, *syserr.AnnotatedError) {
 	if family != stack.IP && family != stack.IP6 {
-		return 0, syserr.NewAnnotatedError(syserr.ErrNoSuchFile, fmt.Sprintf("masquerade target not supported for family %v", family))
+		return 0, syserr.NewAnnotatedError(syserr.ErrNoSuchFile, fmt.Sprintf("port target not supported for family %v", family))
 	}
-	if rev != masqSupportedRevision {
-		return 0, syserr.NewAnnotatedError(syserr.ErrNotSupported, fmt.Sprintf("masquerade revision %d not supported", rev))
+	if rev != portTargetRevision {
+		return 0, syserr.NewAnnotatedError(syserr.ErrNotSupported, fmt.Sprintf("port target revision %d not supported", rev))
 	}
-	return masqSupportedRevision, nil
+	return portTargetRevision, nil
 }
 
-// parseMasqTarget converts MASQUERADE target data into info data.
+// parsePortTarget decodes the port range of a MASQUERADE or REDIRECT target.
 // Ref: net/netfilter/xt_masquerade.c:masquerade_tg_check()
-func parseMasqTarget(tab *Table, rev uint32, infoData []byte) (*masqTargetInfo, *syserr.AnnotatedError) {
+func parsePortTarget(tab *Table, rev uint32, infoData []byte) (*portTargetInfo, *syserr.AnnotatedError) {
 	if tab.name != TableNameNAT {
-		return nil, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "masquerade only valid in nat table")
+		return nil, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "port target only valid in nat table")
 	}
-	if rev != masqSupportedRevision {
-		return nil, syserr.NewAnnotatedError(syserr.ErrNoSuchFile, fmt.Sprintf("masquerade revision %d not supported", rev))
+	if rev != portTargetRevision {
+		return nil, syserr.NewAnnotatedError(syserr.ErrNoSuchFile, fmt.Sprintf("port target revision %d not supported", rev))
 	}
-	info := &masqTargetInfo{}
+	info := &portTargetInfo{}
 	var err *syserr.AnnotatedError
 	switch tab.GetAddressFamily() {
 	case stack.IP:
@@ -213,7 +224,7 @@ func parseMasqTarget(tab *Table, rev uint32, infoData []byte) (*masqTargetInfo, 
 	case stack.IP6:
 		err = info.unmarshalIPv6(infoData)
 	default:
-		return nil, syserr.NewAnnotatedError(syserr.ErrNoSuchFile, fmt.Sprintf("masquerade target unsupported address family: %v", tab.GetAddressFamily()))
+		return nil, syserr.NewAnnotatedError(syserr.ErrNoSuchFile, fmt.Sprintf("port target unsupported address family: %v", tab.GetAddressFamily()))
 	}
 	if err != nil {
 		return nil, err

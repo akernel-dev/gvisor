@@ -41,9 +41,9 @@
 package nftables
 
 import (
+	"context"
 	"fmt"
 	"slices"
-	"sync/atomic"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -250,19 +250,25 @@ func StackHook(family stack.AddressFamily, hook uint32) (stack.NFHook, *syserr.A
 
 // NFTables represents the nftables state for all address families.
 // Note: unlike iptables, nftables doesn't start with any initialized tables.
+//
+// +stateify savable
 type NFTables struct {
 	filters            [stack.NumAFs]*addressFamilyFilter  // Filters for each address family.
 	ip4InetBaseChains  [stack.NFNumHooks]hookFunctionStack // List of base chains for each hook in the IPv4-inet family.
 	ip6InetBaseChains  [stack.NFNumHooks]hookFunctionStack // List of base chains for each hook in the IPv6-inet family.
 	clock              tcpip.Clock                         // Clock for timing evaluations.
 	startTime          time.Time                           // Time NFTables object was created.
-	rng                rand.RNG                            // Random number generator.
+	rng                rand.RNG                            `state:"nosave"` // Random number generator.
 	tableHandleCounter atomicbitops.Uint64                 // Table handle counter.
 	genid              uint32                              // Generation ID for nftables.
 	connTrack          *stack.ConnTrack                    // Conntrack object for tracking connections.
-	connTrackReaper    tcpip.Timer                         // Reaper timer for reaping timed out connections.
 	natEnabled         bool                                // Whether the nat module is enabled.
 	stack              *stack.Stack                        // Parent stack object.
+}
+
+// afterLoad is invoked by stateify.
+func (nf *NFTables) afterLoad(context.Context) {
+	nf.rng = rand.RNGFrom(rand.Reader)
 }
 
 // Ensures NFTables implements the NFTablesInterface.
@@ -270,6 +276,8 @@ var _ stack.NFTablesInterface = (*NFTables)(nil)
 
 // addressFamilyFilter represents the nftables state for a specific address
 // family.
+//
+// +stateify savable
 type addressFamilyFilter struct {
 	// family is the address family of the filter.
 	family stack.AddressFamily
@@ -291,6 +299,8 @@ type addressFamilyFilter struct {
 // Table represents a single table as a collection of named chains.
 // Note: as tables are simply collections of chains, evaluations aren't done on
 // the table-level and instead are done on the chain- and hook- level.
+//
+// +stateify savable
 type Table struct {
 	// name is the name of the table.
 	name string
@@ -345,6 +355,8 @@ type HookInfo struct {
 
 // hookFunctionStack represents the list of base chains for a specific hook.
 // The stack is ordered by priority and built as chains are added to tables.
+//
+// +stateify savable
 type hookFunctionStack struct {
 	baseChains    []*Chain
 	natBaseChains []*Chain
@@ -368,6 +380,8 @@ const (
 // the netfilter pipeline to be called whenever the hook is encountered.
 // Regular chains have a nil hook and must be called by base chains for
 // evaluation.
+//
+// +stateify savable
 type Chain struct {
 	// name is the name of the chain.
 	name string
@@ -408,9 +422,11 @@ type Chain struct {
 }
 
 // ChainCounter maintains thread-safe packet and byte counters for base chains.
+//
+// +stateify savable
 type ChainCounter struct {
-	bytes   atomic.Uint64
-	packets atomic.Uint64
+	bytes   atomicbitops.Uint64
+	packets atomicbitops.Uint64
 }
 
 // newChainCounter creates a new counter with initial byte and packet counts.
@@ -436,6 +452,8 @@ func (c *ChainCounter) Add(pkts, bytes uint64) {
 // evaluation of a packet.
 
 // BaseChainInfo stores hook-related info for attaching a chain to the pipeline.
+//
+// +stateify savable
 type BaseChainInfo struct {
 	// LINT.IfChange(base_chain_info)
 
@@ -551,6 +569,8 @@ var supportedHooksForBaseChainTypes [NumBaseChainTypes][]stack.NFHook = [NumBase
 // lower priority value have precedence.
 // Use the respective NewIntPriority or NewStandardPriority to create new
 // Priority objects.
+//
+// +stateify savable
 type Priority struct {
 	// Contents are hidden to prevent creating invalid Priority objects.
 
@@ -721,6 +741,8 @@ func validateBaseChainInfo(info *BaseChainInfo, family stack.AddressFamily) *sys
 // Rules must be registered to a chain to be used and evaluated, and rules that
 // have been registered to a chain cannot be modified.
 // Note: Empty rules should be created directly (via &Rule{}).
+//
+// +stateify savable
 type Rule struct {
 	chain  *Chain
 	ops    []operation
@@ -730,6 +752,8 @@ type Rule struct {
 
 // ExprInfo represents the information for a single expression nested under
 // NFTA_EXPRESSIONS.
+//
+// +stateify savable
 type ExprInfo struct {
 	ExprName string
 	ExprData nlmsg.AttrsView
@@ -791,12 +815,14 @@ var (
 	_ operation = (*ctGet)(nil)
 	_ operation = (*ctSet)(nil)
 	_ operation = (*masqOp)(nil)
+	_ operation = (*redirOp)(nil)
+	_ operation = (*rejectOp)(nil)
 	// xtables operations
 	_ operation = (*compatAddrtypeMatch)(nil)
 	_ operation = (*compatCTMatch)(nil)
-	_ operation = (*compatNoopMatch)(nil)
+	_ operation = (*compatTCPUDPMatch)(nil)
 	_ operation = (*compatNATTarget)(nil)
-	_ operation = (*compatMASQTarget)(nil)
+	_ operation = (*compatPortTarget)(nil)
 )
 
 // OpType represents the type of operation.
@@ -833,6 +859,10 @@ const (
 	OpTypeCT
 	// OpTypeMasq is the masquerade operation type.
 	OpTypeMasq
+	// OpTypeRedir redirects traffic to the local machine.
+	OpTypeRedir
+	// OpTypeReject rejects a packet with an error response.
+	OpTypeReject
 	// OpTypeMatch is the xtables match operation type.
 	OpTypeMatch
 	// OpTypeTarget is the xtables target operation type.
@@ -857,6 +887,8 @@ var opTypeStrings = []string{
 	OpTypeFIB:        "fib",
 	OpTypeCT:         "ct",
 	OpTypeMasq:       "masq",
+	OpTypeRedir:      "redir",
+	OpTypeReject:     "reject",
 	OpTypeMatch:      "match",
 	OpTypeTarget:     "target",
 	OpTypeUnknown:    "unknown",
@@ -1022,6 +1054,8 @@ type NftSetBackend interface {
 
 // Set represents an nftables set.
 // Ref: include/net/netfilter/nf_tables.h:nft_set
+//
+// +stateify savable
 type nftSet struct {
 	// name represents the unique name for this set.
 	name string
@@ -1085,6 +1119,8 @@ type nftSet struct {
 }
 
 // dataOrVerdict represents the data or verdict of the set element.
+//
+// +stateify savable
 type dataOrVerdict struct {
 	isVerdict bool
 	verdict   Verdict
@@ -1093,6 +1129,8 @@ type dataOrVerdict struct {
 
 // nftSetElem represents an element in an nftables set.
 // Ref: include/net/netfilter/nf_tables.h:nft_set_elem
+//
+// +stateify savable
 type nftSetElem struct {
 	// startKey represents the lower bound key for the element.
 	// For a simple set, this is the key itself.
@@ -1481,7 +1519,6 @@ func (nf *NFTables) DeepCopy() *NFTables {
 		tableHandleCounter: atomicbitops.Uint64{},
 		genid:              nf.genid,
 		connTrack:          nf.connTrack,
-		connTrackReaper:    nf.connTrackReaper,
 		natEnabled:         nf.natEnabled,
 		stack:              nf.stack,
 	}
@@ -1539,6 +1576,8 @@ func (nf *NFTables) DeepCopy() *NFTables {
 //
 
 // Verdict represents the result of evaluating a packet against a rule or chain.
+//
+// +stateify savable
 type Verdict struct {
 	// Code is the numeric code that represents the verdict issued.
 	Code uint32

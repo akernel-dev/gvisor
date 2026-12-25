@@ -27,6 +27,7 @@ import (
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 	"gvisor.dev/gvisor/pkg/syserr"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
@@ -62,48 +63,111 @@ func lookupCompatMatchRevision(name string, rev uint32, family stack.AddressFami
 	}
 }
 
-// compatNoopMatch implements pass-through xtables matches like "tcp" and "udp".
-// TODO: b/505405732 - Support xt_tcp/xt_udp.
-type compatNoopMatch struct {
-	// name is the name of the match extension (e.g., "tcp" or "udp").
-	name string
-	// revision is the match extension revision.
+// compatTCPUDPMatch handles xt_tcp and xt_udp from older iptables-nft clients.
+// Ref: net/netfilter/xt_tcpudp.c
+//
+// +stateify savable
+type compatTCPUDPMatch struct {
+	name     string
 	revision uint32
-	// infoData is the raw netlink attribute payload; saved for dump.
-	infoData []byte
+	infoData []byte // Original payload for rule dumps.
+
+	srcMin, srcMax        uint16
+	dstMin, dstMax        uint16
+	invert                uint8
+	flagMask, flagCompare uint8
 }
 
-// Ref: net/netfilter/xt_tcpudp.c
-func (op *compatNoopMatch) evaluate(regs *registerSet, evalCtx opEvalCtx) {
-	regs.verdict = Verdict{Code: VC(linux.NFT_CONTINUE)}
+func newTCPUDPMatch(name string, rev uint32, data []byte) (*compatTCPUDPMatch, *syserr.AnnotatedError) {
+	op := &compatTCPUDPMatch{name: name, revision: rev, infoData: data}
+	if name == MatchTCP {
+		var m linux.XTTCP
+		if len(data) < m.SizeBytes() {
+			return nil, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "short TCP match")
+		}
+		m.UnmarshalBytes(data)
+		const supported = linux.XT_TCP_INV_SRCPT | linux.XT_TCP_INV_DSTPT | linux.XT_TCP_INV_FLAGS
+		if m.Option != 0 || m.InverseFlags&^supported != 0 {
+			return nil, syserr.NewAnnotatedError(syserr.ErrNotSupported, "unsupported TCP match flags or option")
+		}
+		op.srcMin, op.srcMax = m.SourcePortStart, m.SourcePortEnd
+		op.dstMin, op.dstMax = m.DestinationPortStart, m.DestinationPortEnd
+		op.invert = m.InverseFlags
+		op.flagMask, op.flagCompare = m.FlagMask, m.FlagCompare
+	} else {
+		var m linux.XTUDP
+		if len(data) < m.SizeBytes() {
+			return nil, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "short UDP match")
+		}
+		m.UnmarshalBytes(data)
+		if m.InverseFlags&^linux.XT_UDP_INV_MASK != 0 {
+			return nil, syserr.NewAnnotatedError(syserr.ErrNotSupported, "unsupported UDP match flags")
+		}
+		op.srcMin, op.srcMax = m.SourcePortStart, m.SourcePortEnd
+		op.dstMin, op.dstMax = m.DestinationPortStart, m.DestinationPortEnd
+		op.invert = m.InverseFlags
+	}
+	return op, nil
+}
+
+func (op *compatTCPUDPMatch) match(pkt *stack.PacketBuffer) bool {
+	h := pkt.TransportHeader().Slice()
+	var src, dst uint16
+	if op.name == MatchTCP {
+		if pkt.TransportProtocolNumber != header.TCPProtocolNumber || len(h) < header.TCPMinimumSize {
+			return false
+		}
+		tcp := header.TCP(h)
+		flagsMatch := uint8(tcp.Flags())&op.flagMask == op.flagCompare
+		if flagsMatch == (op.invert&linux.XT_TCP_INV_FLAGS != 0) {
+			return false
+		}
+		src, dst = tcp.SourcePort(), tcp.DestinationPort()
+	} else {
+		if pkt.TransportProtocolNumber != header.UDPProtocolNumber || len(h) < header.UDPMinimumSize {
+			return false
+		}
+		udp := header.UDP(h)
+		src, dst = udp.SourcePort(), udp.DestinationPort()
+	}
+	// xt_tcp and xt_udp use the same inversion bits for ports.
+	srcMatch := op.srcMin <= src && src <= op.srcMax
+	dstMatch := op.dstMin <= dst && dst <= op.dstMax
+	return srcMatch != (op.invert&linux.XT_TCP_INV_SRCPT != 0) && dstMatch != (op.invert&linux.XT_TCP_INV_DSTPT != 0)
+}
+
+func (op *compatTCPUDPMatch) evaluate(regs *registerSet, ctx opEvalCtx) {
+	if !op.match(ctx.pkt) {
+		regs.verdict.Code = VC(linux.NFT_BREAK)
+	}
 }
 
 // checkCompatibility implements operation.checkCompatibility.
-func (op *compatNoopMatch) checkCompatibility(cCtx *opCompatCtx) *syserr.AnnotatedError {
+func (op *compatTCPUDPMatch) checkCompatibility(cCtx *opCompatCtx) *syserr.AnnotatedError {
 	return nil
 }
 
 // deepCopy implements operation.deepCopy.
-func (op *compatNoopMatch) deepCopy() operation {
+func (op *compatTCPUDPMatch) deepCopy() operation {
 	opCopy := *op
 	opCopy.infoData = append([]byte(nil), op.infoData...)
 	return &opCopy
 }
 
 // updateReferences implements operation.updateReferences.
-func (op *compatNoopMatch) updateReferences(_ *Table, _ *Table, _ operation) {}
+func (op *compatTCPUDPMatch) updateReferences(_ *Table, _ *Table, _ operation) {}
 
 // destroy implements operation.destroy.
-func (op *compatNoopMatch) destroy() {}
+func (op *compatTCPUDPMatch) destroy() {}
 
 // GetExprName implements operation.GetExprName.
-func (op *compatNoopMatch) GetExprName() string {
+func (op *compatTCPUDPMatch) GetExprName() string {
 	return OpTypeMatch.String()
 }
 
 // Dump implements operation.Dump.
 // Ref: net/netfilter/nft_compat.c:__nft_match_dump()
-func (op *compatNoopMatch) Dump() ([]byte, *syserr.AnnotatedError) {
+func (op *compatTCPUDPMatch) Dump() ([]byte, *syserr.AnnotatedError) {
 	m := &nlmsg.Message{}
 	m.PutAttrString(linux.NFTA_MATCH_NAME, op.name)
 	m.PutAttr(linux.NFTA_MATCH_REV, nlmsg.PutU32(op.revision))
@@ -168,7 +232,7 @@ func initMatch(tab *Table, exprInfo ExprInfo) (operation, *syserr.AnnotatedError
 		if rev > tcpudpMaxRevision {
 			return nil, syserr.NewAnnotatedError(syserr.ErrNoSuchFile, fmt.Sprintf("%s revision %d not supported", name, rev))
 		}
-		return &compatNoopMatch{name: name, revision: rev, infoData: infoData}, nil
+		return newTCPUDPMatch(name, rev, infoData)
 	default:
 		return nil, syserr.NewAnnotatedError(syserr.ErrNoSuchFile, fmt.Sprintf("match extension %s not supported", name))
 	}

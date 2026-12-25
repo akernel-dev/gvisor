@@ -27,6 +27,8 @@ import (
 // metaLoad is an operation that loads specific meta data into a register.
 // Note: meta operations are not supported for the verdict register.
 // TODO(b/345684870): Support retrieving more meta fields for Meta Load.
+//
+// +stateify savable
 type metaLoad struct {
 	key     metaKey // Meta key specifying what data to retrieve.
 	dregIdx int     // Index of the destination register in registerSet.data.

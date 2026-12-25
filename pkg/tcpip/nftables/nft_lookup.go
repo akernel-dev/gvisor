@@ -25,6 +25,8 @@ import (
 
 // lookup represents a lookup operation.
 // Matches Linux net/netfilter/nft_lookup.c.
+//
+// +stateify savable
 type lookupOp struct {
 	// sregIdx represents the index of the key in the register set.
 	sregIdx int

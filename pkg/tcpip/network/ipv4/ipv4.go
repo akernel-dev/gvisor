@@ -597,13 +597,14 @@ func (e *endpoint) writePacket(r *stack.Route, pkt *stack.PacketBuffer) tcpip.Er
 
 	// iptables filtering. All packets that reach here are locally generated.
 	outNicName := stk.FindNICNameFromID(e.nic.ID())
+	nft := stk.NFTablesForPacket(pkt)
 	if ok := stk.IPTables().CheckOutput(pkt, r, outNicName); !ok {
 		// iptables is telling us to drop the packet.
 		e.stats.ip.IPTablesOutputDropped.Increment()
 		return nil
 	}
 
-	if nft := stk.NFTables(); nft != nil && stk.IsNFTablesConfigured() {
+	if nft != nil {
 		if !nft.CheckOutput(pkt, r, stack.IP) {
 			// nftables is telling us to drop the packet.
 			return nil
@@ -677,13 +678,14 @@ func (e *endpoint) writePacketPostRouting(r *stack.Route, pkt *stack.PacketBuffe
 	// Postrouting NAT can only change the source address, and does not alter the
 	// route or outgoing interface of the packet.
 	outNicName := stk.FindNICNameFromID(e.nic.ID())
+	nft := stk.NFTablesForPacket(pkt)
 	if ok := stk.IPTables().CheckPostrouting(pkt, r, e, outNicName); !ok {
 		// iptables is telling us to drop the packet.
 		e.stats.ip.IPTablesPostroutingDropped.Increment()
 		return nil
 	}
 
-	if nft := stk.NFTables(); nft != nil && stk.IsNFTablesConfigured() {
+	if nft != nil {
 		if !nft.CheckPostrouting(pkt, r, stack.IP) {
 			// nftables is telling us to drop the packet.
 			return nil
@@ -800,7 +802,7 @@ func (e *endpoint) forwardPacketWithRoute(route *stack.Route, pkt *stack.PacketB
 		return nil
 	}
 
-	if nft := stk.NFTables(); nft != nil && stk.IsNFTablesConfigured() {
+	if nft := stk.NFTablesForPacket(pkt); nft != nil {
 		if !nft.CheckForward(pkt, route, stack.IP) {
 			// nftables is telling us to drop the packet.
 			return nil
@@ -913,7 +915,7 @@ func (e *endpoint) forwardUnicastPacket(pkt *stack.PacketBuffer) ip.ForwardingEr
 			return nil
 		}
 
-		if nft := stk.NFTables(); nft != nil && stk.IsNFTablesConfigured() {
+		if nft := stk.NFTablesForPacket(pkt); nft != nil {
 			if !nft.CheckForward(pkt, nil /* route */, stack.IP) {
 				// nftables is telling us to drop the packet.
 				return nil
@@ -1003,13 +1005,14 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 		// Loopback traffic skips the prerouting chain.
 		inNicName := stk.FindNICNameFromID(nicID)
 		pkt.InputNICID = nicID
+		nft := stk.NFTablesForPacket(pkt)
 		if ok := stk.IPTables().CheckPrerouting(pkt, e, inNicName); !ok {
 			// iptables is telling us to drop the packet.
 			stats.IPTablesPreroutingDropped.Increment()
 			return
 		}
 
-		if nft := stk.NFTables(); nft != nil && stk.IsNFTablesConfigured() {
+		if nft != nil {
 			if !nft.CheckPrerouting(pkt, nil /* route */, stack.IP) {
 				// nftables is telling us to drop the packet.
 				return
@@ -1351,13 +1354,14 @@ func (e *endpoint) deliverPacketLocally(h header.IPv4, pkt *stack.PacketBuffer, 
 	stk := e.protocol.stack
 	// iptables filtering. All packets that reach here are intended for
 	// this machine and will not be forwarded.
+	nft := stk.NFTablesForPacket(pkt)
 	if ok := stk.IPTables().CheckInput(pkt, inNICName); !ok {
 		// iptables is telling us to drop the packet.
 		stats.ip.IPTablesInputDropped.Increment()
 		return
 	}
 
-	if nft := stk.NFTables(); nft != nil && stk.IsNFTablesConfigured() {
+	if nft != nil {
 		if !nft.CheckInput(pkt, nil /* route */, stack.IP) {
 			// nftables is telling us to drop the packet.
 			return
@@ -2016,20 +2020,28 @@ func (p *protocol) allowICMPReply(icmpType header.ICMPv4Type, code header.ICMPv4
 
 // SendRejectionError implements stack.RejectIPv4WithHandler.
 func (p *protocol) SendRejectionError(pkt *stack.PacketBuffer, rejectWith stack.RejectIPv4WithICMPType, hook stack.Hook) tcpip.Error {
-	inputHook := hook == stack.Input
+	local := hook == stack.Input
+	if hook == stack.Prerouting {
+		dst := pkt.Network().DestinationAddress()
+		// LocalAddressBroadcast isn't set until after prerouting.
+		if dst == header.IPv4Broadcast || p.stack.IsSubnetBroadcast(pkt.InputNICID, ProtocolNumber, dst) {
+			return nil
+		}
+		local = p.findEndpointWithAddress(dst) != nil
+	}
 	switch rejectWith {
 	case stack.RejectIPv4WithICMPNetUnreachable:
-		return p.returnError(&icmpReasonNetworkUnreachable{}, pkt, inputHook)
+		return p.returnError(&icmpReasonNetworkUnreachable{}, pkt, local)
 	case stack.RejectIPv4WithICMPHostUnreachable:
-		return p.returnError(&icmpReasonHostUnreachable{}, pkt, inputHook)
+		return p.returnError(&icmpReasonHostUnreachable{}, pkt, local)
 	case stack.RejectIPv4WithICMPPortUnreachable:
-		return p.returnError(&icmpReasonPortUnreachable{}, pkt, inputHook)
+		return p.returnError(&icmpReasonPortUnreachable{}, pkt, local)
 	case stack.RejectIPv4WithICMPNetProhibited:
-		return p.returnError(&icmpReasonNetworkProhibited{}, pkt, inputHook)
+		return p.returnError(&icmpReasonNetworkProhibited{}, pkt, local)
 	case stack.RejectIPv4WithICMPHostProhibited:
-		return p.returnError(&icmpReasonHostProhibited{}, pkt, inputHook)
+		return p.returnError(&icmpReasonHostProhibited{}, pkt, local)
 	case stack.RejectIPv4WithICMPAdminProhibited:
-		return p.returnError(&icmpReasonAdministrativelyProhibited{}, pkt, inputHook)
+		return p.returnError(&icmpReasonAdministrativelyProhibited{}, pkt, local)
 	case stack.RejectIPv4WithTCPReset:
 		return ip.RejectWithTCPReset(pkt, ProtocolNumber, p.stack, hook)
 	default:

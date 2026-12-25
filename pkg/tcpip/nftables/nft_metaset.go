@@ -27,6 +27,8 @@ import (
 // register.
 // Note: meta operations are not supported for the verdict register.
 // TODO(b/345684870): Support setting more meta fields for Meta Set.
+//
+// +stateify savable
 type metaSet struct {
 	key     metaKey // Meta key specifying what data to set.
 	sregIdx int     // Index of the source register in registerSet.data.

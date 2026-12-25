@@ -32,8 +32,8 @@ import (
 // and returns the best revision.
 func lookupCompatTargetRevision(name string, rev uint32, family stack.AddressFamily) (uint32, *syserr.AnnotatedError) {
 	switch name {
-	case TargetMASQUERADE:
-		return lookupMasqRevision(rev, family)
+	case TargetMASQUERADE, TargetREDIRECT:
+		return lookupPortTargetRevision(rev, family)
 	case TargetSNAT, TargetDNAT:
 		return lookupNATRevision(name, rev, family)
 	default:
@@ -78,12 +78,12 @@ func initTarget(tab *Table, exprInfo ExprInfo) (operation, *syserr.AnnotatedErro
 	infoData := []byte(infoAttr)
 
 	switch name {
-	case TargetMASQUERADE:
-		info, err := parseMasqTarget(tab, rev, infoData)
+	case TargetMASQUERADE, TargetREDIRECT:
+		info, err := parsePortTarget(tab, rev, infoData)
 		if err != nil {
 			return nil, err
 		}
-		return &compatMASQTarget{revision: rev, infoData: infoData, info: *info}, nil
+		return &compatPortTarget{name: name, revision: rev, infoData: infoData, info: *info}, nil
 	case TargetSNAT, TargetDNAT:
 		info, err := parseNATTarget(name, tab, rev, infoData)
 		if err != nil {

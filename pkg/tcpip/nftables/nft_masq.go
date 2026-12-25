@@ -26,6 +26,8 @@ import (
 )
 
 // masqOp corresponds to the NFT_MASQ expression.
+//
+// +stateify savable
 type masqOp struct {
 	// Index of the source register for the minimum protocol in the register set.
 	sregProtoMinIdx int8

@@ -15,6 +15,8 @@
 package nftables
 
 import (
+	"slices"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 	"gvisor.dev/gvisor/pkg/syserr"
@@ -245,7 +247,9 @@ func NfParseWithOpts(data nlmsg.AttrsView, opts *NfParseOpts) (map[uint16]nlmsg.
 				return nil, err
 			}
 		}
-		newAttrs[unNestedAttr] = attrData
+		// Rules retain views into the same netlink message. State saves
+		// slices up to their capacity, so keep the views disjoint.
+		newAttrs[unNestedAttr] = slices.Clip(attrData)
 	}
 	return newAttrs, nil
 }

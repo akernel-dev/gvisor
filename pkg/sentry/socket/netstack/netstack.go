@@ -1549,6 +1549,9 @@ func (s *sock) getSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, outPt
 			return nil, syserr.TranslateNetstackError(err)
 		}
 
+		if v.Addr.Len() != header.IPv6AddressSize {
+			return nil, syserr.ErrNoFileOrDir
+		}
 		a, _ := socket.ConvertAddress(linux.AF_INET6, tcpip.FullAddress(v))
 		return a.(*linux.SockAddrInet6), nil
 
@@ -1787,6 +1790,9 @@ func (s *sock) getSockOptIP(t *kernel.Task, ep commonEndpoint, name int, outPtr 
 			return nil, syserr.TranslateNetstackError(err)
 		}
 
+		if v.Addr.Len() != header.IPv4AddressSize {
+			return nil, syserr.ErrNoFileOrDir
+		}
 		a, _ := socket.ConvertAddress(linux.AF_INET, tcpip.FullAddress(v))
 		return a.(*linux.SockAddrInet), nil
 

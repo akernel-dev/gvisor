@@ -15,8 +15,7 @@
 package nftables
 
 import (
-	"sync/atomic"
-
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/syserr"
 )
@@ -24,16 +23,18 @@ import (
 // last is an operation that records the last time the operation was evaluated
 // for the purpose of tracking the last time the rule has matched a packet.
 // Note: no explicit constructor bc no fields need to be set (use &last{}).
+//
+// +stateify savable
 type last struct {
 	// Must be thread-safe because data stored here is updated for each evaluation
 	// and evaluations can happen in parallel for processing multiple packets.
 
 	// timestampMS is the time of last evaluation as a millisecond unix time.
 	// Milliseconds chosen as units because closest in magnitude to jiffies.
-	timestampMS atomic.Int64
+	timestampMS atomicbitops.Int64
 
 	// set is whether the operation has been evaluated at least once.
-	set atomic.Bool
+	set atomicbitops.Bool
 
 	// Note: The last operation has not been observed in the nft binary debug
 	// output, so it has no interpretation, though it is fully implemented.

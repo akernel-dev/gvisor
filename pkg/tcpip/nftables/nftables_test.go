@@ -16,6 +16,7 @@ package nftables
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -31,6 +32,7 @@ import (
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
+	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/syserr"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -5774,9 +5776,10 @@ func TestCompatOperationDeepCopy(t *testing.T) {
 		},
 		{
 			name: "masquerade target",
-			op: &compatMASQTarget{
+			op: &compatPortTarget{
+				name:     TargetMASQUERADE,
 				revision: 0,
-				info: masqTargetInfo{
+				info: portTargetInfo{
 					netProto:     header.IPv4ProtocolNumber,
 					hasPortRange: true,
 					portsOrIdents: stack.PortOrIdentRange{
@@ -5786,7 +5789,7 @@ func TestCompatOperationDeepCopy(t *testing.T) {
 				},
 				infoData: []byte{1, 2, 3},
 			},
-			opts: cmp.AllowUnexported(compatMASQTarget{}, masqTargetInfo{}),
+			opts: cmp.AllowUnexported(compatPortTarget{}, portTargetInfo{}),
 		},
 		{
 			name: "nat target",
@@ -5809,13 +5812,13 @@ func TestCompatOperationDeepCopy(t *testing.T) {
 			opts: cmp.AllowUnexported(compatNATTarget{}, natTargetInfo{}),
 		},
 		{
-			name: "noop match",
-			op: &compatNoopMatch{
+			name: "tcp match",
+			op: &compatTCPUDPMatch{
 				name:     "tcp",
 				revision: 0,
 				infoData: []byte{1, 2, 3, 4},
 			},
-			opts: cmp.AllowUnexported(compatNoopMatch{}),
+			opts: cmp.AllowUnexported(compatTCPUDPMatch{}),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -5831,10 +5834,10 @@ func TestCompatOperationDeepCopy(t *testing.T) {
 func TestCompatOpCompatibility(t *testing.T) {
 	addrtypeIn := &compatAddrtypeMatch{info: addrTypeMatchInfo{limitIfaceIn: true}}
 	addrtypeOut := &compatAddrtypeMatch{info: addrTypeMatchInfo{limitIfaceOut: true}}
-	masq := &compatMASQTarget{}
+	masq := &compatPortTarget{name: TargetMASQUERADE}
 	snat := &compatNATTarget{info: natTargetInfo{natType: stack.SNAT}}
 	dnat := &compatNATTarget{info: natTargetInfo{natType: stack.DNAT}}
-	noop := &compatNoopMatch{name: "tcp"}
+	tcp := &compatTCPUDPMatch{name: "tcp"}
 	const nonBaseChainType = BaseChainType(-1)
 
 	makeCtx := func(bcType BaseChainType, hook stack.NFHook) *opCompatCtx {
@@ -5940,8 +5943,8 @@ func TestCompatOpCompatibility(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:    "noop match",
-			op:      noop,
+			name:    "tcp match",
+			op:      tcp,
 			cCtx:    makeCtx(nonBaseChainType, 0),
 			wantErr: false,
 		},
@@ -6308,12 +6311,13 @@ func TestCompatAddrtypeMatchEvaluation(t *testing.T) {
 	}
 }
 
-// TestCompatMASQTargetEvaluation tests evaluation of compatMASQTarget,
+// TestCompatMASQTargetEvaluation tests evaluation of compatPortTarget,
 // verifying that packets whose network protocol doesn't match are passed through.
 func TestCompatMASQTargetEvaluation(t *testing.T) {
 	t.Run("protocol mismatch skips masquerade", func(t *testing.T) {
-		op := &compatMASQTarget{
-			info: masqTargetInfo{
+		op := &compatPortTarget{
+			name: TargetMASQUERADE,
+			info: portTargetInfo{
 				netProto: header.IPv6ProtocolNumber,
 			},
 		}
@@ -6348,19 +6352,245 @@ func TestCompatNATTargetEvaluation(t *testing.T) {
 	})
 }
 
-// Tests that pass-through no-op compat matches (like tcp/udp) return NFT_CONTINUE.
-func TestCompatNoopMatchEvaluation(t *testing.T) {
-	op := &compatNoopMatch{
-		name:     "tcp",
-		revision: 0,
-		infoData: []byte{1, 2, 3, 4},
-	}
-	regs := &registerSet{verdict: Verdict{Code: VC(linux.NF_DROP)}}
-	pkt := makeArbitraryIPv4Packet()
-	defer pkt.DecRef()
+// TestRedirectOriginalDestination checks both hooks with the same packet.
+// A legacy hook with no matching NAT rule must allow the nftables
+// output chain to redirect. The reply tuple must recover the original
+// destination, including when iptables has already attached conntrack.
+func TestRedirectOriginalDestination(t *testing.T) {
+	EnableNFTables()
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
+			s := stack.New(stack.Options{})
+			defer s.Destroy()
+			if legacy {
+				ipt := s.IPTables()
+				ipt.ForceReplaceTable(stack.FilterID, ipt.GetTable(stack.FilterID, false), false)
+			}
+			nf := NewNFTables(s, s.Clock(), s.SecureRNG())
+			s.SetNFTables(nf)
+			s.SetNFTablesConfigured(true)
+			tab, err := nf.CreateTable(stack.Inet, "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			bc := NewBaseChainInfo(BaseChainTypeNat, stack.NFOutput, NewIntPriority(-100), "", false)
+			chain, err := nf.AddChainToTable(tab, "output", bc, "", true, 0, nil, linux.NF_ACCEPT)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rule := &Rule{ops: []operation{mustCreateImmediate(t, linux.NFT_REG_1, []byte{0x30, 0x39}, Verdict{})}}
+			msg := &nlmsg.Message{}
+			msg.PutAttr(linux.NFTA_REDIR_REG_PROTO_MIN, nlmsg.PutU32(linux.NFT_REG_1))
+			msg.PutAttr(linux.NFTA_REDIR_FLAGS, nlmsg.PutU32(linux.NF_NAT_RANGE_PROTO_SPECIFIED))
+			if err := rule.AddOpFromExprInfo(nf, tab, ExprInfo{ExprName: "redir", ExprData: msg.Buffer()}); err != nil {
+				t.Fatal(err)
+			}
+			if err := chain.RegisterRule(rule, -1); err != nil {
+				t.Fatal(err)
+			}
+			src := tcpip.AddrFrom4([4]byte{192, 0, 2, 1})
+			dst := tcpip.AddrFrom4([4]byte{192, 0, 2, 2})
+			pkt := makeUDPv4Packet(src, dst, 4321, 80)
+			defer pkt.DecRef()
+			nft := s.NFTablesForPacket(pkt)
+			if !s.IPTables().CheckOutput(pkt, nil, "eth0") || !nft.CheckOutput(pkt, nil, stack.IP) {
+				t.Fatal("dropped output")
+			}
+			nft = s.NFTablesForPacket(pkt)
+			if !s.IPTables().CheckInput(pkt, "lo") || !nft.CheckInput(pkt, nil, stack.IP) {
+				t.Fatal("dropped input")
+			}
+			id := stack.TransportEndpointID{
+				LocalAddress:  pkt.Network().DestinationAddress(),
+				LocalPort:     header.UDP(pkt.TransportHeader().Slice()).DestinationPort(),
+				RemoteAddress: src,
+				RemotePort:    4321,
+			}
+			if id.LocalAddress != header.IPv4Loopback || id.LocalPort != 12345 {
+				t.Fatalf("wrong redirect: %+v", id)
+			}
+			// Check the mapping again after restoring the network namespace.
+			checkOriginalDst := func(s *stack.Stack) {
+				t.Helper()
+				if addr, port, err := s.IPTables().OriginalDst(id, header.IPv4ProtocolNumber, header.UDPProtocolNumber); err != nil || addr != dst || port != 80 {
+					t.Errorf("original destination = %s:%d, %v; want %s:80", addr, port, err, dst)
+				}
+			}
+			checkOriginalDst(s)
+			var buf bytes.Buffer
+			if _, err := state.Save(context.Background(), &buf, s); err != nil {
+				t.Fatal(err)
+			}
+			s.Resume()
+			restored := stack.New(stack.Options{})
+			defer restored.Destroy()
+			if _, err := state.Load(context.Background(), &buf, restored); err != nil {
+				t.Fatal(err)
+			}
+			restored.Restore()
+			if nft := restored.NFTables(); nft == nil || !nft.NATEnabled() {
+				t.Fatal("restored stack lost its nftables NAT chain")
+			}
+			checkOriginalDst(restored)
 
-	op.evaluate(regs, opEvalCtx{pkt: pkt})
-	if regs.verdict.Code != VC(linux.NFT_CONTINUE) {
-		t.Errorf("evaluate verdict = %d, want %d", regs.verdict.Code, VC(linux.NFT_CONTINUE))
+			// Enabling iptables after the redirect must not lose the mapping,
+			// even if the first packet after restore is the server's reply.
+			ipt := restored.IPTables()
+			ipt.ForceReplaceTable(stack.FilterID, ipt.GetTable(stack.FilterID, false), false)
+			reply := makeUDPv4Packet(id.LocalAddress, src, id.LocalPort, id.RemotePort)
+			defer reply.DecRef()
+			if nft := restored.NFTablesForPacket(reply); nft == nil || nft.GetConnTrack() != ipt.ConnTrack() {
+				t.Fatal("restored backends do not share conntrack")
+			}
+			if !ipt.CheckOutput(reply, nil, "lo") || !reply.IsReplyPacket() {
+				t.Fatal("iptables did not recognize the redirected reply")
+			}
+		})
 	}
+}
+
+func TestRedirectAndRejectDump(t *testing.T) {
+	nf := newNFTablesStd()
+	tab, err := nf.CreateTable(stack.Inet, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []operation{
+		&redirOp{min: 0, max: 4},
+		&rejectOp{kind: linux.NFT_REJECT_ICMPX_UNREACH, code: linux.NFT_REJECT_ICMPX_PORT_UNREACH},
+	} {
+		data, err := op.Dump()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var r Rule
+		if err := r.AddOpFromExprInfo(nf, tab, ExprInfo{ExprName: op.GetExprName(), ExprData: data}); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(op, r.ops[0]) {
+			t.Errorf("%s round trip: got %+v, want %+v", op.GetExprName(), r.ops[0], op)
+		}
+	}
+}
+
+// A later NAT hook must not override an earlier DROP or confirm the packet.
+func TestFilterPolicyBeforeNAT(t *testing.T) {
+	EnableNFTables()
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	nf := NewNFTables(s, s.Clock(), s.SecureRNG())
+	s.SetNFTables(nf)
+	s.SetNFTablesConfigured(true)
+	tab, err := nf.CreateTable(stack.IP, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := NewBaseChainInfo(BaseChainTypeNat, stack.NFOutput, NewIntPriority(-100), "", false)
+	if _, err := nf.AddChainToTable(tab, "out", out, "", true, 0, nil, linux.NF_ACCEPT); err != nil {
+		t.Fatal(err)
+	}
+	in := NewBaseChainInfo(BaseChainTypeFilter, stack.NFInput, NewIntPriority(0), "", true)
+	if _, err := nf.AddChainToTable(tab, "in", in, "", true, 0, nil, linux.NF_DROP); err != nil {
+		t.Fatal(err)
+	}
+	ipt := s.IPTables()
+	ipt.ForceReplaceTable(stack.FilterID, ipt.GetTable(stack.FilterID, false), false)
+	pkt := makeUDPv4Packet(header.IPv4Loopback, header.IPv4Loopback, 4321, 80)
+	defer pkt.DecRef()
+	nft := s.NFTablesForPacket(pkt)
+	if !ipt.CheckOutput(pkt, nil, "lo") || !nft.CheckOutput(pkt, nil, stack.IP) {
+		t.Fatal("dropped output")
+	}
+	nft = s.NFTablesForPacket(pkt)
+	if !ipt.CheckInput(pkt, "lo") || nft.CheckInput(pkt, nil, stack.IP) || !pkt.CanConfigureNAT() {
+		t.Fatal("expected input policy to drop the packet before confirmation")
+	}
+}
+
+func TestConfirmedConnectionCannotAcquireNAT(t *testing.T) {
+	nf := newNFTablesStd()
+	nf.InitConnTrackOnce()
+	pkt := makeUDPv4Packet(header.IPv4Loopback, header.IPv4Loopback, 4321, 80)
+	defer pkt.DecRef()
+	nf.GetConnTrack().GetConnAndUpdatePkt(pkt, true)
+	if !pkt.CanConfigureNAT() || !pkt.FinalizeConnTrack() {
+		t.Fatal("failed to confirm a tracked connection")
+	}
+	if pkt.CanConfigureNAT() || pkt.ConfigureNAT(stack.PortOrIdentRange{Start: 1234, Size: 1}, header.IPv4Loopback, stack.DNAT, true, true) {
+		t.Fatal("changed a confirmed reply tuple")
+	}
+}
+
+func TestRedirectViaRegularChain(t *testing.T) {
+	nf := newNFTablesStd()
+	tab, err := nf.CreateTable(stack.Inet, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bc := NewBaseChainInfo(BaseChainTypeFilter, stack.NFInput, NewIntPriority(0), "", false)
+	base, err := nf.AddChainToTable(tab, "in", bc, "", true, 0, nil, linux.NF_ACCEPT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := nf.AddChainToTable(tab, "next", nil, "", true, 0, nil, linux.NF_ACCEPT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jump := mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NFT_JUMP), Chain: next})
+	if err := base.RegisterRule(&Rule{ops: []operation{jump}}, -1); err != nil {
+		t.Fatal(err)
+	}
+	if err := next.RegisterRule(&Rule{ops: []operation{&redirOp{min: -1}}}, -1); err != nil {
+		t.Fatal(err)
+	}
+	if nf.CanCommitChains(nil) == nil {
+		t.Fatal("accepted redirect reachable from filter input")
+	}
+}
+
+// Older iptables-nft clients send xt_tcp and xt_udp instead of payload comparisons.
+func TestCompatTCPUDPMatch(t *testing.T) {
+	fields := &header.TCPFields{SrcPort: 1234, DstPort: 80, DataOffset: header.TCPMinimumSize, Flags: header.TCPFlagSyn}
+	tcp := makeIPv6TCPPacket(header.IPv6MinimumSize+header.TCPMinimumSize, arbitraryIPv6Fields(), fields)
+	defer tcp.DecRef()
+	udp := makeUDPv4Packet(header.IPv4Loopback, header.IPv4Loopback, 1234, 80)
+	defer udp.DecRef()
+
+	check := func(name string, data []byte, pkt *stack.PacketBuffer, want bool) {
+		t.Helper()
+		op, err := newTCPUDPMatch(name, 0, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		regs := newRegisterSet()
+		op.evaluate(&regs, opEvalCtx{pkt: pkt})
+		if got := regs.verdict.Code == VC(linux.NFT_CONTINUE); got != want {
+			t.Errorf("%s match %x: got %t, want %t", name, data, got, want)
+		}
+	}
+	tm := linux.XTTCP{SourcePortStart: 1234, SourcePortEnd: 1235, DestinationPortStart: 79, DestinationPortEnd: 80,
+		FlagMask: uint8(header.TCPFlagSyn | header.TCPFlagAck), FlagCompare: uint8(header.TCPFlagSyn)}
+	buf := make([]byte, tm.SizeBytes())
+	tm.MarshalBytes(buf)
+	check(MatchTCP, buf, tcp, true)
+	check(MatchTCP, buf, udp, false)
+	tm.InverseFlags = linux.XT_TCP_INV_FLAGS
+	tm.MarshalBytes(buf)
+	check(MatchTCP, buf, tcp, false)
+	tm.Option = 1
+	tm.MarshalBytes(buf)
+	if _, err := newTCPUDPMatch(MatchTCP, 0, buf); err == nil {
+		t.Error("accepted unsupported TCP option")
+	}
+
+	um := linux.XTUDP{SourcePortEnd: 1233, DestinationPortStart: 80, DestinationPortEnd: 80}
+	buf = make([]byte, um.SizeBytes())
+	um.MarshalBytes(buf)
+	check(MatchUDP, buf, udp, false)
+	um.InverseFlags = linux.XT_UDP_INV_SRCPT
+	um.MarshalBytes(buf)
+	check(MatchUDP, buf, udp, true)
+	um.InverseFlags |= linux.XT_UDP_INV_DSTPT
+	um.MarshalBytes(buf)
+	check(MatchUDP, buf, udp, false)
 }

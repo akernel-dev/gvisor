@@ -15,21 +15,22 @@
 package nftables
 
 import (
-	"sync/atomic"
-
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 	"gvisor.dev/gvisor/pkg/syserr"
 )
 
 // counter is an operation that increments a counter for the packets and number
 // of bytes each time the operation is evaluated.
+//
+// +stateify savable
 type counter struct {
 	// Must be thread-safe because data stored here is updated for each evaluation
 	// and evaluations can happen in parallel for processing multiple packets.
 
-	bytes   atomic.Uint64 // Number of bytes that have passed through counter.
-	packets atomic.Uint64 // Number of packets that have passed through counter.
+	bytes   atomicbitops.Uint64 // Number of bytes that have passed through counter.
+	packets atomicbitops.Uint64 // Number of packets that have passed through counter.
 }
 
 // newCounter creates a new counter operation.

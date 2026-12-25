@@ -26,6 +26,8 @@ import (
 
 // route is an operation that loads specific route data into a register.
 // Note: route operations are not supported for the verdict register.
+//
+// +stateify savable
 type route struct {
 	key     routeKey // Route key specifying what data to retrieve.
 	dregIdx int      // Index of the destination register in registerSet.data.

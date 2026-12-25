@@ -27,6 +27,8 @@ import (
 )
 
 // natOp represents the NFT_NAT expression.
+//
+// +stateify savable
 type natOp struct {
 	// sregAddrMinIdx is the starting index in the register set to read/write address min data.
 	sregAddrMinIdx int8

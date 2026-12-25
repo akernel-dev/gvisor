@@ -29,6 +29,8 @@ import (
 // an inclusive range and breaks if the comparison is false.
 // Note: ranged operations are not supported for the verdict register.
 // Note: named "ranged" because "range" is a reserved keyword in Go.
+//
+// +stateify savable
 type ranged struct {
 	low     []byte // Data to compare the source register to.
 	high    []byte // Data to compare the source register to.

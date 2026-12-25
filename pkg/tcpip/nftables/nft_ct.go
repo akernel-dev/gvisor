@@ -73,6 +73,8 @@ func (k ctKey) String() string {
 }
 
 // ctGet loads conntrack data into a register.
+//
+// +stateify savable
 type ctGet struct {
 	// key is the key to query conntrack for.
 	key uint32
@@ -85,6 +87,8 @@ type ctGet struct {
 }
 
 // ctSet sets data from a register.
+//
+// +stateify savable
 type ctSet struct {
 	// key is the key to set data for.
 	key uint32

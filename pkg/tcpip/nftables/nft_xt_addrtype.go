@@ -30,6 +30,8 @@ import (
 
 // addrTypeMatchInfo stores params for addrtype match evaluation.
 // Ref: net/netfilter/xt_addrtype.c:xt_addrtype_info_v1
+//
+// +stateify savable
 type addrTypeMatchInfo struct {
 	// sourceMask is the bitmask of XT_ADDRTYPE_* types allowed for the source address.
 	sourceMask uint16
@@ -53,6 +55,8 @@ type addrTypeMatchInfo struct {
 
 // compatAddrtypeMatch implements the "addrtype" xtables match extension.
 // It evaluates source and destination routing address types against FIB route lookups.
+//
+// +stateify savable
 type compatAddrtypeMatch struct {
 	// revision is the XTables addrtype match extension revision (0 or 1).
 	revision uint32

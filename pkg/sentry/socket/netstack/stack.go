@@ -35,6 +35,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/link/veth"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
+	"gvisor.dev/gvisor/pkg/tcpip/nftables"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 )
@@ -1193,7 +1194,18 @@ func (s *Stack) Restore() {
 }
 
 // PrepareRestore implements inet.Stack.PrepareRestore.
-func (s *Stack) PrepareRestore() { s.Stack.PrepareRestore() }
+func (s *Stack) PrepareRestore() {
+	s.Stack.PrepareRestore()
+	// Child namespaces skip the root namespace's ConfigureNetwork.
+	s.InitNFTables()
+}
+
+// InitNFTables installs an empty ruleset only if none was restored.
+func (s *Stack) InitNFTables() {
+	if nftables.IsNFTablesEnabled() && s.Stack.NFTables() == nil {
+		s.Stack.SetNFTables(nftables.NewNFTables(s.Stack, s.Stack.Clock(), s.Stack.SecureRNG()))
+	}
+}
 
 // RestoreEndpoints implements inet.Stack.RestoreEndpoints.
 func (s *Stack) RestoreEndpoints() { s.Stack.RestoreEndpoints() }
@@ -1212,6 +1224,7 @@ func (s *Stack) ReplaceConfig(st inet.Stack) {
 		panic("netstack.Stack cannot be nil when netstack s/r is enabled")
 	}
 	s.Stack.ReplaceConfig(st.(*Stack).Stack)
+	s.InitNFTables()
 }
 
 // PrepareResume implements inet.Stack.PrepareResume.

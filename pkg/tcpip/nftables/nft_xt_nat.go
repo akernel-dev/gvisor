@@ -31,6 +31,8 @@ import (
 
 // natTargetInfo stores params for SNAT/DNAT target.
 // Ref: net/netfilter/nft_nat.c
+//
+// +stateify savable
 type natTargetInfo struct {
 	// netProto is the expected network protocol number (IPv4 or IPv6).
 	netProto tcpip.NetworkProtocolNumber
@@ -47,6 +49,8 @@ type natTargetInfo struct {
 }
 
 // compatNATTarget implements the xtables SNAT and DNAT target extensions.
+//
+// +stateify savable
 type compatNATTarget struct {
 	// name is the name of the NAT target extension ("SNAT" or "DNAT").
 	name string

@@ -868,7 +868,7 @@ func (d *dentry) InvalidateUnsavable(ctx context.Context) error {
 
 // EvictCgroupCache reclaims clean, unmapped pages charged to ids. Avoid
 // blocking a fault on gofer I/O, including I/O holding the inode locks.
-func (i *inode) EvictCgroupCache(ctx context.Context, ids map[uint32]struct{}) {
+func (i *inode) EvictCgroupCache(ctx context.Context, ids map[uint32]struct{}, deficit func() uint64) {
 	if !i.mapsMu.TryLock() {
 		return
 	}
@@ -891,11 +891,12 @@ func (i *inode) EvictCgroupCache(ctx context.Context, ids map[uint32]struct{}) {
 			}
 			mr = memmap.MappableRange{Start: start, End: end}
 			for seg := i.cache.LowerBoundSegment(start); seg.Ok() && seg.Start() < end; {
-				if ctx.Err() != nil {
+				budget := deficit()
+				if budget == 0 || ctx.Err() != nil {
 					return
 				}
 				cached := seg.Range().Intersect(mr)
-				drop, ok := mf.TakeCgroupCacheRange(i, cached, seg.FileRangeOf(cached), ids)
+				drop, ok := mf.TakeCgroupCacheRange(i, cached, seg.FileRangeOf(cached), ids, budget)
 				if !ok {
 					seg = seg.NextSegment()
 					continue

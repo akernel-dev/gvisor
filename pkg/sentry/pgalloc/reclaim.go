@@ -24,12 +24,13 @@ import (
 // and discard clean cache pages without performing writeback.
 type cgroupCacheUser interface {
 	EvictableMemoryUser
-	EvictCgroupCache(ctx context.Context, ids map[uint32]struct{})
+	EvictCgroupCache(ctx context.Context, ids map[uint32]struct{}, deficit func() uint64)
 }
 
 // ReclaimCgroupCache synchronously attempts to free clean cache pages charged
-// to ids. As with Evict, callers must hold no locks needed by cache users.
-func (f *MemoryFile) ReclaimCgroupCache(ctx context.Context, ids map[uint32]struct{}) {
+// to ids. deficit returns the remaining page-aligned shortfall. As with
+// Evict, callers must hold no locks needed by cache users.
+func (f *MemoryFile) ReclaimCgroupCache(ctx context.Context, ids map[uint32]struct{}, deficit func() uint64) {
 	if len(ids) == 0 {
 		return
 	}
@@ -44,17 +45,18 @@ func (f *MemoryFile) ReclaimCgroupCache(ctx context.Context, ids map[uint32]stru
 	}
 	f.mu.Unlock()
 	for _, user := range users {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || deficit() == 0 {
 			return
 		}
-		user.EvictCgroupCache(ctx, ids)
+		user.EvictCgroupCache(ctx, ids, deficit)
 	}
 }
 
 // TakeCgroupCacheRange removes and returns the first evictable subrange of
 // mr charged to ids. The caller must keep the page-aligned cache mapping
-// from mr to fr stable until it has dropped the returned range.
-func (f *MemoryFile) TakeCgroupCacheRange(user EvictableMemoryUser, mr memmap.MappableRange, fr memmap.FileRange, ids map[uint32]struct{}) (memmap.MappableRange, bool) {
+// from mr to fr stable until it has dropped the returned range. budget
+// must be nonzero and page-aligned.
+func (f *MemoryFile) TakeCgroupCacheRange(user EvictableMemoryUser, mr memmap.MappableRange, fr memmap.FileRange, ids map[uint32]struct{}, budget uint64) (memmap.MappableRange, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	info := f.evictable[user]
@@ -74,6 +76,7 @@ func (f *MemoryFile) TakeCgroupCacheRange(user EvictableMemoryUser, mr memmap.Ma
 				continue
 			}
 			owned := seg.Range().Intersect(backing)
+			owned.End = owned.Start + min(owned.Length(), budget)
 			drop := memmap.MappableRange{
 				Start: mr.Start + (owned.Start - fr.Start),
 				End:   mr.Start + (owned.End - fr.Start),

@@ -70,7 +70,8 @@ func init() {
 // on reclaim, signal delivery, the cgroup tree, or any memory manager lock.
 type MemoryCgroupAccounting interface {
 	// TryCharge returns the rejecting controller's ID, or zero on success.
-	TryCharge(id uint32, bytes uint64) uint32
+	// Rejecting a speculative allocation does not count as a limit event.
+	TryCharge(id uint32, bytes uint64, speculative bool) uint32
 	Uncharge(id uint32, bytes uint64)
 }
 
@@ -600,6 +601,10 @@ type AllocOpts struct {
 	// Dir indicates the direction in which offsets are allocated.
 	Dir Direction
 
+	// Speculative means the caller will retry a rejected charge without
+	// the optional pages before reporting memory pressure.
+	Speculative bool
+
 	// If ReaderFunc is provided, the allocated memory is filled by calling it
 	// repeatedly until either length bytes are read or a non-nil error is
 	// returned. It returns the allocated memory, truncated down to the nearest
@@ -825,7 +830,7 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
 	// Charge both new and recycled ranges. DecRef returns the charge as
 	// soon as the last reference disappears, before recycling is possible.
 	if id := alloc.opts.MemCgID; f.cgroups != nil && id != 0 {
-		if domain := f.cgroups.TryCharge(id, alloc.length); domain != 0 {
+		if domain := f.cgroups.TryCharge(id, alloc.length, alloc.opts.Speculative); domain != 0 {
 			return memmap.FileRange{}, &MemoryCgroupLimitError{Owner: id, Domain: domain, Bytes: alloc.length}
 		}
 	}

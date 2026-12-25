@@ -67,24 +67,32 @@ func rankOOM(procs []oomProcess, parents map[kernel.ThreadID]kernel.ThreadID, li
 		p := &procs[i]
 		p.score = scoreOOM(p.RSS, limit, p.adj)
 	}
-	slices.SortFunc(procs, func(a, b oomProcess) int {
+	compare := func(a, b oomProcess) int {
 		return cmp.Or(cmp.Compare(b.score, a.score), cmp.Compare(b.adj, a.adj), cmp.Compare(b.RSS, a.RSS), cmp.Compare(b.PID, a.PID))
-	})
-	if policy != nil {
-		candidates := make([]OOMCandidate, len(procs))
-		for i := range procs {
-			candidates[i] = procs[i].OOMCandidate
+	}
+	if policy == nil {
+		best := &procs[0]
+		for i := 1; i < len(procs); i++ {
+			if compare(procs[i], *best) < 0 {
+				best = &procs[i]
+			}
 		}
-		if i := policy(candidates, parents, limit); i >= 0 && i < len(procs) {
-			return &procs[i]
-		}
+		return best
+	}
+	slices.SortFunc(procs, compare)
+	candidates := make([]OOMCandidate, len(procs))
+	for i := range procs {
+		candidates[i] = procs[i].OOMCandidate
+	}
+	if i := policy(candidates, parents, limit); i >= 0 && i < len(procs) {
+		return &procs[i]
 	}
 	return &procs[0]
 }
 
 // processes takes one live task per thread group. Do not take TaskSet or
 // MM locks while holding tasksMu. A prior victim may still be releasing
-// pages, in which case we defer selection until it leaves the subtree.
+// pages, in which case we defer selection until it drops its MM references.
 func (m *memory) processes() ([]oomProcess, bool) {
 	fs := m.c.fs
 	fs.treeMu.RLock()
@@ -97,7 +105,7 @@ func (m *memory) processes() ([]oomProcess, bool) {
 	collect := func(c *cgroup) bool {
 		for t := range c.tasks { // +checklocksforce: fs.tasksMu is locked
 			tg := t.ThreadGroup()
-			if tg.OOMKilled() {
+			if t.OOMPending() {
 				pending = true
 				return false
 			}

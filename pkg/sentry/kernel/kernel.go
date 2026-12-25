@@ -1506,6 +1506,9 @@ func (ctx *createProcessContext) getMemoryCgroupID() uint32 {
 			}
 		}
 	}
+	if !ctx.kernel.mf.InSandboxOOMKillerEnabled() {
+		return InvalidCgroupID
+	}
 	// The executable and its stack are populated before TaskSet.newTask
 	// commits the task's cgroup membership. Mirror its choice of v2 node.
 	if cg := ctx.args.InitialCgroupV2; cg != nil {

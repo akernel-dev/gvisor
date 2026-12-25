@@ -263,12 +263,9 @@ type ThreadGroup struct {
 	tty *TTY
 
 	// oomScoreAdj is /proc/[pid]/oom_score_adj. Readers may sample it
-	// without locks. Writes are serialized with OOM kills by the signal mutex.
+	// without locks. With OOM enforcement the signal mutex serializes
+	// writes with victim selection.
 	oomScoreAdj atomicbitops.Int32
-
-	// oomKilled stays set through exit. Cgroup membership is dropped
-	// after the address space, so this also gates subsequent OOM kills.
-	oomKilled atomicbitops.Bool
 
 	// oomScoreAdjMin is the last adjustment set by a privileged writer,
 	// inherited on fork. It is protected by the signal mutex.

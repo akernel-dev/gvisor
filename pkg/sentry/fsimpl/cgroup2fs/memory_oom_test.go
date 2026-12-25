@@ -48,7 +48,8 @@ func memoryTree() (*memoryAccounting, *memory, *memory, *memory) {
 
 func TestOOMChargeAndEvents(t *testing.T) {
 	a, p, x, y := memoryTree()
-	if a.TryCharge(x.id, 2*page) != 0 || a.TryCharge(x.id, page) != x.id || a.TryCharge(y.id, page) != 0 || a.TryCharge(y.id, page) != p.id {
+	if a.TryCharge(x.id, 2*page, false) != 0 || a.TryCharge(x.id, page, false) != x.id ||
+		a.TryCharge(y.id, page, false) != 0 || a.TryCharge(y.id, page, false) != p.id {
 		t.Fatal("leaf and ancestor limits must each reject their own overage")
 	}
 	if a.current(p.id) != 3*page || a.current(y.id) != page {
@@ -68,11 +69,11 @@ func TestOOMChargeAndEvents(t *testing.T) {
 		}
 	}
 	x.detach()
-	if a.TryCharge(x.id, page) != x.id || a.current(p.id) != 3*page {
+	if a.TryCharge(x.id, page, false) != x.id || a.current(p.id) != 3*page {
 		t.Fatal("detaching lost outstanding charges or allowed new ones")
 	}
 	a.Uncharge(x.id, 2*page)
-	if a.owners[x.id] != nil || a.current(p.id) != page || a.TryCharge(y.id, page) != 0 {
+	if a.owners[x.id] != nil || a.current(p.id) != page || a.TryCharge(y.id, page, false) != 0 {
 		t.Fatal("final release did not retire the account or return ancestor budget")
 	}
 }
@@ -83,7 +84,7 @@ func TestOOMConcurrentAdmission(t *testing.T) {
 	results := make(chan bool, requests)
 	for i := 0; i < requests; i++ {
 		id := []uint32{x.id, y.id}[i%2]
-		go func() { results <- a.TryCharge(id, page) == 0 }()
+		go func() { results <- a.TryCharge(id, page, false) == 0 }()
 	}
 	var accepted int
 	for i := 0; i < requests; i++ {
@@ -121,6 +122,11 @@ func TestOOMMemoryFileLastReference(t *testing.T) {
 	a, p, x, y := memoryTree()
 	mf := newOOMMemoryFile(t, a)
 	opts := pgalloc.AllocOpts{MemCgID: x.id, Kind: usage.Anonymous}
+	opts.Speculative = true
+	if _, err := mf.Allocate(3*page, opts); err == nil || p.events[memoryMaxHit].Load() != 0 || a.current(p.id) != 0 {
+		t.Fatal("failed preallocation consumed budget or counted a limit event")
+	}
+	opts.Speculative = false
 	fr, err := mf.Allocate(2*page, opts)
 	if err != nil {
 		t.Fatal(err)
@@ -154,8 +160,8 @@ func TestOOMMemoryFileLastReference(t *testing.T) {
 
 func TestOOMStaleChargeDoesNotEscalate(t *testing.T) {
 	a, p, x, y := memoryTree()
-	a.TryCharge(x.id, 2*page)
-	a.TryCharge(y.id, page)
+	a.TryCharge(x.id, 2*page, false)
+	a.TryCharge(y.id, page, false)
 	rejected := &pgalloc.MemoryCgroupLimitError{Owner: x.id, Domain: x.id, Bytes: page}
 	x.maxBytes.Store(3 * page)
 	if a.stillLimited(x, x, page) || !a.stillLimited(x, p, page) {
@@ -168,8 +174,8 @@ func TestOOMStaleChargeDoesNotEscalate(t *testing.T) {
 
 func TestOOMWakeOnRelease(t *testing.T) {
 	a, p, x, y := memoryTree()
-	a.TryCharge(x.id, 2*page)
-	a.TryCharge(y.id, page)
+	a.TryCharge(x.id, 2*page, false)
+	a.TryCharge(y.id, page, false)
 	ch := a.waiter(y, p, page)
 	a.Uncharge(x.id, page)
 	select {
@@ -190,8 +196,8 @@ func TestOOMCacheOwnership(t *testing.T) {
 	a, _, x, y := memoryTree()
 	mf := newOOMMemoryFile(t, a)
 	cache := &oomCache{}
-	mr := memmap.MappableRange{Start: 3 * page, End: 4 * page}
-	fr, err := mf.Allocate(page, pgalloc.AllocOpts{MemCgID: x.id, Kind: usage.PageCache})
+	mr := memmap.MappableRange{Start: 3 * page, End: 5 * page}
+	fr, err := mf.Allocate(2*page, pgalloc.AllocOpts{MemCgID: x.id, Kind: usage.PageCache})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,10 +205,10 @@ func TestOOMCacheOwnership(t *testing.T) {
 	mf.MarkEvictable(cache, pgalloc.EvictableRange(mr))
 	defer mf.MarkAllUnevictable(cache)
 	take := func(id uint32) bool {
-		got, ok := mf.TakeCgroupCacheRange(cache, mr, fr, map[uint32]struct{}{id: {}})
-		return ok && got == mr
+		got, ok := mf.TakeCgroupCacheRange(cache, mr, fr, map[uint32]struct{}{id: {}}, page)
+		return ok && got.Length() == page
 	}
-	if take(y.id) || !take(x.id) || take(x.id) {
+	if take(y.id) || !take(x.id) || !take(x.id) || take(x.id) {
 		t.Fatal("evictable offset did not match original owner exactly once")
 	}
 }

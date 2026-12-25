@@ -35,14 +35,17 @@ func TestOOMScoreProtection(t *testing.T) {
 	task := &Task{}
 	task.tg = tg
 	tg.tasks.PushBack(task)
-	if err := task.SetOOMScoreAdj(-1000, user); err != linuxerr.EACCES {
+	if err := task.setOOMScoreAdj(-500, user, false); err != nil || task.OOMScoreAdj() != -500 {
+		t.Fatalf("legacy write with OOM disabled failed, err=%v", err)
+	}
+	if err := task.setOOMScoreAdj(-1000, user, true); err != linuxerr.EACCES {
 		t.Fatalf("unprivileged self-protection returned %v", err)
 	}
-	if err := task.SetOOMScoreAdj(-1000, root); err != nil || tg.SendOOMKill() {
+	if err := task.setOOMScoreAdj(-1000, root, true); err != nil || tg.SendOOMKill() {
 		t.Fatalf("privileged protection not honored, err=%v", err)
 	}
 	tg.pidWithinNS.Store(1)
-	if err := task.SetOOMScoreAdj(0, user); err != nil || tg.SendOOMKill() {
+	if err := task.setOOMScoreAdj(0, user, true); err != nil || tg.SendOOMKill() {
 		t.Fatalf("global init not excluded, err=%v", err)
 	}
 }

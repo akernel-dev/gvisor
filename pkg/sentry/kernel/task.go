@@ -346,6 +346,10 @@ type Task struct {
 	// task goroutine.
 	exitState atomicbitops.Uint32
 
+	// oomPending is set for live threads of an OOM victim until each
+	// thread has dropped its memory manager reference.
+	oomPending atomicbitops.Bool
+
 	// exitTracerNotified is true if the exit path has either signaled the
 	// task's tracer to indicate the exit, or determined that no such signal is
 	// needed. exitTracerNotified can only be true if exitState is
@@ -948,12 +952,20 @@ func (t *Task) OOMScoreAdj() int32 {
 }
 
 // SetOOMScoreAdj sets the task's thread group's OOM score adjustment.
-// As in Linux fs/proc/base.c:__set_oom_adj, only a privileged caller may
-// lower it below the value last set by a privileged caller.
 func (t *Task) SetOOMScoreAdj(adj int32, creds *auth.Credentials) error {
+	return t.setOOMScoreAdj(adj, creds, t.k.mf.InSandboxOOMKillerEnabled())
+}
+
+func (t *Task) setOOMScoreAdj(adj int32, creds *auth.Credentials, enforce bool) error {
 	if adj > 1000 || adj < -1000 {
 		return linuxerr.EINVAL
 	}
+	if !enforce {
+		t.tg.oomScoreAdj.Store(adj)
+		return nil
+	}
+	// As in Linux fs/proc/base.c:__set_oom_adj, only a privileged caller
+	// may lower the score below the last privileged setting.
 	privileged := creds.HasRootCapability(linux.CAP_SYS_RESOURCE)
 	sh := t.tg.signalLock()
 	defer sh.mu.Unlock()

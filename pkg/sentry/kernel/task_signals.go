@@ -446,9 +446,9 @@ func (tg *ThreadGroup) SendSignal(info *linux.SignalInfo) error {
 	return tg.leader.sendSignalLocked(info, true /* group */)
 }
 
-// OOMKilled reports whether the in-sandbox OOM killer initiated tg's exit.
-func (tg *ThreadGroup) OOMKilled() bool {
-	return tg.oomKilled.Load()
+// OOMPending reports whether a killed task may still release its address space.
+func (t *Task) OOMPending() bool {
+	return t.oomPending.Load()
 }
 
 // SendOOMKill sends a privileged SIGKILL if tg is still an eligible OOM
@@ -472,7 +472,13 @@ func (tg *ThreadGroup) SendOOMKill() bool {
 		if err := t.sendSignalLocked(SignalInfoPriv(linux.SIGKILL), true /* group */); err != nil || !tg.exiting { // +checklocksignore
 			return false
 		}
-		tg.oomKilled.Store(true)
+		// exitThreadGroup also takes the signal lock. Threads already
+		// exiting may have finished releasing their address space.
+		for member := tg.tasks.Front(); member != nil; member = member.Next() {
+			if member.ExitState() == TaskExitNone {
+				member.oomPending.Store(true)
+			}
+		}
 		return true
 	}
 	return false

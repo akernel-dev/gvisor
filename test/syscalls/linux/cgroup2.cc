@@ -2973,8 +2973,8 @@ TEST_F(Cgroup2Test, MemoryFilesNotOnRoot) {
   }
 
   // Present on a non-root cgroup that has the memory controller.
-  for (const char* name : {"memory.current", "memory.max", "memory.high",
-                           "memory.events", "memory.oom.group"}) {
+  for (const char* name :
+       {"memory.current", "memory.max", "memory.high", "memory.events"}) {
     EXPECT_THAT(Exists(c().Relpath(name)), IsPosixErrorOkAndHolds(true))
         << name << " should exist on a non-root cgroup";
   }
@@ -3178,6 +3178,8 @@ TEST_F(Cgroup2Test, MemoryOOMGroup) {
 
   ASSERT_NO_ERRNO(c().WriteControlFile("cgroup.subtree_control", "+memory"));
   Cgroup parent = ASSERT_NO_ERRNO_AND_VALUE(c().CreateChild("parent"));
+  SKIP_IF(IsRunningOnGvisor() && !ASSERT_NO_ERRNO_AND_VALUE(Exists(
+                                     parent.Relpath("memory.oom.group"))));
 
   EXPECT_THAT(parent.ReadControlFile("memory.oom.group"),
               IsPosixErrorOkAndHolds("0\n"));
@@ -4141,6 +4143,7 @@ TEST_F(Cgroup2Test, NsdelegateMemoryOOMGroup) {
   Cgroup cg = ASSERT_NO_ERRNO_AND_VALUE(c().CreateChild("nsd"));
   const std::string procs = cg.Relpath("cgroup.procs");
   const std::string oom_group = cg.Relpath("memory.oom.group");
+  SKIP_IF(IsRunningOnGvisor() && !ASSERT_NO_ERRNO_AND_VALUE(Exists(oom_group)));
   const std::string mem_max = cg.Relpath("memory.max");
 
   Mounter m2(ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir()));

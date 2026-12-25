@@ -135,6 +135,7 @@ func New(ctx context.Context, vfsObj *vfs.VirtualFilesystem, entries uint32, par
 	sqEntriesSize = uint64(hostarch.Addr(sqEntriesSize).MustRoundUp())
 	sqefr, err := mf.Allocate(sqEntriesSize, pgalloc.AllocOpts{Kind: usage.Anonymous, MemCgID: memCgID})
 	if err != nil {
+		mf.DecRef(rbfr)
 		return nil, linuxerr.ENOMEM
 	}
 

@@ -20,6 +20,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -82,7 +83,7 @@ func (m *memory) limitedBy(bytes uint64) *memory {
 
 // TryCharge implements pgalloc.MemoryCgroupAccounting. Check the entire
 // ancestor chain before updating any counters so rollback is never partial.
-func (a *memoryAccounting) TryCharge(id uint32, bytes uint64) uint32 {
+func (a *memoryAccounting) TryCharge(id uint32, bytes uint64, speculative bool) uint32 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	m := a.owners[id]
@@ -92,7 +93,9 @@ func (a *memoryAccounting) TryCharge(id uint32, bytes uint64) uint32 {
 		return id
 	}
 	if failed := m.limitedBy(bytes); failed != nil {
-		failed.count(memoryMaxHit)
+		if !speculative {
+			failed.count(memoryMaxHit)
+		}
 		return failed.id
 	}
 	for p := m; p != nil; p = p.parent {
@@ -226,7 +229,14 @@ func (a *memoryAccounting) resolve(ctx context.Context, leaf, domain *memory, by
 	}()
 
 	k := kernel.KernelFromContext(ctx)
-	k.MemoryFile().ReclaimCgroupCache(ctx, ids)
+	k.MemoryFile().ReclaimCgroupCache(ctx, ids, func() uint64 {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if leaf.detached.Load() || leaf.limitedBy(bytes) != domain {
+			return 0
+		}
+		return hostarch.MustPageRoundUp(domain.charged + bytes - uint64(domain.maxBytes.Load()))
+	})
 	if !a.stillLimited(leaf, domain, bytes) {
 		return nil
 	}

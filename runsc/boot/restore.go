@@ -768,7 +768,9 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *control.SaveRe
 	saveOpts.Metadata[VersionKey] = version.Version()
 
 	saveOpts.Metadata[networkKey] = l.root.conf.Network.String()
-	saveOpts.Metadata[inSandboxOOMKillerKey] = l.root.conf.InSandboxOOMKiller.String()
+	if mode := l.root.conf.InSandboxOOMKiller; mode != config.OOMKillerOff {
+		saveOpts.Metadata[inSandboxOOMKillerKey] = mode.String()
+	}
 
 	// Save container specs.
 	specsStr, err := specutils.ConvertSpecsToString(l.GetContainerSpecs())

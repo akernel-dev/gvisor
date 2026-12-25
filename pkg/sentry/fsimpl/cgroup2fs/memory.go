@@ -88,19 +88,30 @@ func (m *memory) attach(ctx context.Context, actx *attachCtx) {
 
 // interfaceFiles implements controller.interfaceFiles.
 func (m *memory) interfaceFiles() []interfaceFile {
-	return []interfaceFile{
-		{name: "memory.events", source: &memoryEvents{m: m}, perm: 0444, isEvent: true, onEventCreated: func(f *eventFile) { m.eventsFile = f }},
-		{name: "memory.events.local", source: &memoryEvents{m: m, local: true}, perm: 0444, isEvent: true, onEventCreated: func(f *eventFile) { m.localEventsFile = f }},
+	files := []interfaceFile{
+		{name: "memory.events", source: &memoryEvents{m: m}, perm: 0444},
 		{name: "memory.current", source: &memoryCurrent{m: m}, perm: 0444},
 		{name: "memory.max", source: &memoryMax{m: m}, perm: 0644},
 		{name: "memory.high", source: &memoryHigh{m: m}, perm: 0644},
-		{name: "memory.oom.group", source: &memoryOOMGroup{m: m}, perm: 0644, nsDelegatable: true},
 	}
+	if m.c.fs.accounting == nil {
+		return files
+	}
+	files[0].isEvent = true
+	files[0].onEventCreated = func(f *eventFile) { m.eventsFile = f }
+	return append(files,
+		interfaceFile{name: "memory.events.local", source: &memoryEvents{m: m, local: true}, perm: 0444, isEvent: true, onEventCreated: func(f *eventFile) { m.localEventsFile = f }},
+		interfaceFile{name: "memory.oom.group", source: &memoryOOMGroup{m: m}, perm: 0644, nsDelegatable: true},
+	)
 }
 
 // interfaceFileNames implements controller.interfaceFileNames.
 func (m *memory) interfaceFileNames() []string {
-	return []string{"memory.events", "memory.events.local", "memory.current", "memory.max", "memory.high", "memory.oom.group"}
+	names := []string{"memory.events", "memory.current", "memory.max", "memory.high"}
+	if m.c.fs.accounting != nil {
+		names = append(names, "memory.events.local", "memory.oom.group")
+	}
+	return names
 }
 
 const (
@@ -138,6 +149,10 @@ type memoryEvents struct {
 
 // Generate implements vfs.DynamicBytesSource.Generate.
 func (me *memoryEvents) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	if me.m.c.fs.accounting == nil {
+		buf.WriteString("low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\nsock_throttled 0\n")
+		return nil
+	}
 	events := &me.m.events
 	if me.local {
 		events = &me.m.localEvents

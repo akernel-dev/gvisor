@@ -47,26 +47,30 @@ func unavailable(err error) bool {
 	return errors.Is(err, unix.EXDEV) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOTTY) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EINVAL)
 }
 
-// copyAt is called only on distinct regular files with explicit offsets. A
-// partial range copy can resume using buffered I/O at the first missing byte.
-func (c *imageCopier) copyAt(dst, src *os.File, out, in, n int64) error {
+func (c *imageCopier) copySource(src *os.File) *os.File {
 	if alias := c.sources[src]; alias != nil {
-		src = alias
+		return alias
 	}
-	if n == 0 {
-		return nil
-	}
+	return src
+}
+
+const maxCopyRange = 1 << 30
+
+// tryRange copies a prefix without buffered I/O. The caller decides which
+// bytes of the remainder actually need to be read.
+func (c *imageCopier) tryRange(dst, src *os.File, out, in, n int64) (int64, error) {
 	if in < 0 || out < 0 || n < 0 || in > math.MaxInt64-n || out > math.MaxInt64-n {
-		return fmt.Errorf("invalid checkpoint range")
+		return 0, fmt.Errorf("invalid checkpoint range")
 	}
+	start := out
 	for n > 0 {
 		read, write := in, out
-		k, err := unix.CopyFileRange(int(src.Fd()), &read, int(dst.Fd()), &write, int(min(n, 1<<30)), 0)
+		k, err := unix.CopyFileRange(int(src.Fd()), &read, int(dst.Fd()), &write, int(min(n, maxCopyRange)), 0)
 		if err == unix.EINTR {
 			continue
 		}
 		if err != nil && !unavailable(err) {
-			return err
+			return out - start, err
 		}
 		if k <= 0 {
 			break
@@ -76,6 +80,20 @@ func (c *imageCopier) copyAt(dst, src *os.File, out, in, n int64) error {
 		out += int64(k)
 		c.stats.RangeCopied += int64(k)
 	}
+	return out - start, nil
+}
+
+// copyAt is called only on distinct regular files with explicit offsets.
+func (c *imageCopier) copyAt(dst, src *os.File, out, in, n int64) error {
+	src = c.copySource(src)
+	done, err := c.tryRange(dst, src, out, in, n)
+	if err != nil || done == n {
+		return err
+	}
+	return c.bufferedAt(dst, src, out+done, in+done, n-done)
+}
+
+func (c *imageCopier) bufferedAt(dst, src *os.File, out, in, n int64) error {
 	// Size fallback buffers for bulk transfers only when needed.
 	if n > 0 && int64(len(c.buf)) < min(n, 4<<20) {
 		c.buf = make([]byte, max(256<<10, min(n, 4<<20)))
@@ -292,9 +310,9 @@ func previousRoot(head *boot.CheckpointHead) (rootBase, error) {
 	return b, err
 }
 
-// copyGap consumes ascending intervals. Prefer this sandbox's complete head
+// walkGap consumes ascending intervals. Prefer this sandbox's complete head
 // over the shared origin, without changing the Sentry's lazy read descriptor.
-func (b *rootBase) copyGap(c *imageCopier, dst *os.File, start, end int64) error {
+func (b *rootBase) walkGap(start, end int64, emit func(*os.File, int64, int64) error) error {
 	for start < end {
 		src, limit := b.origin, end
 		if start < b.size {
@@ -311,10 +329,59 @@ func (b *rootBase) copyGap(c *imageCopier, dst *os.File, start, end int64) error
 				}
 			}
 		}
-		if err := c.copyAt(dst, src, start, start, limit-start); err != nil {
+		if err := emit(src, start, limit); err != nil {
 			return err
 		}
 		start = limit
+	}
+	return nil
+}
+
+type rootRun struct {
+	src        *os.File
+	start, end int64
+}
+
+// Copy a continuous stretch of the baseline once, then overlay the local
+// changes. Never bridge a hole or a change of baseline. Only range copies
+// may cover an overwritten gap: buffered recovery reads exactly the missing
+// inherited bytes, even when a short copy stopped inside such a gap.
+func (c *imageCopier) copyRootRuns(dst, local *os.File, runs []rootRun) error {
+	for len(runs) > 0 {
+		first := runs[0]
+		if first.src == local {
+			if err := c.copyAt(dst, local, first.start, first.start, first.end-first.start); err != nil {
+				return err
+			}
+			runs = runs[1:]
+			continue
+		}
+		last := 0
+		for i := 1; i < len(runs) && runs[i].start == runs[i-1].end; i++ {
+			if runs[i].src == first.src {
+				last = i
+			} else if runs[i].src != local || runs[i].end-runs[i].start > 256<<10 {
+				// Let a large private write use its own range copy.
+				break
+			}
+		}
+		src := c.copySource(first.src)
+		done, err := c.tryRange(dst, src, first.start, first.start, runs[last].end-first.start)
+		if err != nil {
+			return err
+		}
+		for _, r := range runs[:last+1] {
+			if r.src == local {
+				if err := c.bufferedAt(dst, local, r.start, r.start, r.end-r.start); err != nil {
+					return err
+				}
+			} else if off := max(r.start, first.start+done); off < r.end {
+				if err := c.bufferedAt(dst, src, off, off, r.end-off); err != nil {
+					return err
+				}
+			}
+		}
+		runs = runs[last+1:]
 	}
 	return nil
 }
@@ -334,9 +401,31 @@ func (c *imageCopier) composeRoot(dst, local *os.File, e *checkpoint.FilestoreSi
 	if err := dst.Truncate(size); err != nil {
 		return err
 	}
-	// Start with a sparse file. Copy only gaps that still belong to the
-	// immutable origin. Never read an inherited page through the guest.
+	// Start with a sparse file. Emit only known data, leaving owned holes
+	// empty even if the previous root had data there.
 	c.data = []checkpoint.FilestoreExtent{}
+	// Bound the pending plan even for a highly fragmented file.
+	var runs []rootRun
+	emit := func(src *os.File, start, end int64) error {
+		c.recordData(start, end)
+		if src == local {
+			c.stats.RootWritten += end - start
+		} else {
+			c.stats.RootInherited += end - start
+		}
+		if n := len(runs); n > 0 && runs[n-1].src == src && runs[n-1].end == start {
+			runs[n-1].end = end
+			return nil
+		}
+		if len(runs) == 1024 {
+			if err := c.copyRootRuns(dst, local, runs); err != nil {
+				return err
+			}
+			runs = runs[:0]
+		}
+		runs = append(runs, rootRun{src, start, end})
+		return nil
+	}
 	remaining := head.OriginData
 	var pos int64
 	gap := func(end int64) error {
@@ -344,11 +433,9 @@ func (c *imageCopier) composeRoot(dst, local *os.File, e *checkpoint.FilestoreSi
 			r := remaining[0]
 			lo, hi := max(pos, r.Offset), min(end, r.Offset+r.Length)
 			if lo < hi {
-				if err := base.copyGap(c, dst, lo, hi); err != nil {
+				if err := base.walkGap(lo, hi, emit); err != nil {
 					return err
 				}
-				c.recordData(lo, hi)
-				c.stats.RootInherited += hi - lo
 			}
 			if r.Offset+r.Length > end {
 				break
@@ -370,41 +457,19 @@ func (c *imageCopier) composeRoot(dst, local *os.File, e *checkpoint.FilestoreSi
 		}
 		pos = r.Offset + r.Length
 		err := checkpoint.ForEachData(local, r.Offset, pos, func(off, end int64) error {
-			c.recordData(off, end)
-			start := off
-			var source *os.File
-			flush := func(limit int64) error {
-				if source == nil {
-					return nil
-				}
-				if source == local {
-					c.stats.RootWritten += limit - start
-				} else {
-					c.stats.RootInherited += limit - start
-				}
-				return c.copyAt(dst, source, start, start, limit-start)
-			}
-			queue := func(src *os.File, at int64) error {
-				if src != source {
-					if err := flush(at); err != nil {
-						return err
-					}
-					start, source = at, src
-				}
-				return nil
-			}
 			for off < end {
 				for len(previous) > 0 && previous[0].Offset+previous[0].Length <= off {
 					previous = previous[1:]
 				}
-				if len(previous) == 0 || previous[0].Offset > off {
-					if err := queue(local, off); err != nil {
+				if len(previous) == 0 {
+					return emit(local, off, end)
+				}
+				if previous[0].Offset > off {
+					to := min(previous[0].Offset, end)
+					if err := emit(local, off, to); err != nil {
 						return err
 					}
-					if len(previous) == 0 {
-						break
-					}
-					off = previous[0].Offset
+					off = to
 					continue
 				}
 				p := previous[0]
@@ -416,10 +481,10 @@ func (c *imageCopier) composeRoot(dst, local *os.File, e *checkpoint.FilestoreSi
 				if len(shared) > 0 {
 					span := shared[0]
 					if span.start <= off {
-						if err := queue(head.Files[1], off); err != nil {
+						to := min(limit, span.end)
+						if err := emit(head.Files[1], off, to); err != nil {
 							return err
 						}
-						to := min(limit, span.end)
 						c.stats.RootShared += to - off
 						off = to
 						continue
@@ -438,7 +503,7 @@ func (c *imageCopier) composeRoot(dst, local *os.File, e *checkpoint.FilestoreSi
 					return err
 				}
 				if bytes.Equal(cur[:n], old[:n]) {
-					if err := queue(head.Files[1], off); err != nil {
+					if err := emit(head.Files[1], off, off+n); err != nil {
 						return err
 					}
 				} else {
@@ -448,20 +513,23 @@ func (c *imageCopier) composeRoot(dst, local *os.File, e *checkpoint.FilestoreSi
 						if bytes.Equal(cur[i:next], old[i:next]) {
 							src = head.Files[1]
 						}
-						if err := queue(src, off+i); err != nil {
+						if err := emit(src, off+i, off+next); err != nil {
 							return err
 						}
 					}
 				}
 				off += n
 			}
-			return flush(end)
+			return nil
 		})
 		if err != nil {
 			return err
 		}
 	}
 	if err := gap(size); err != nil {
+		return err
+	}
+	if err := c.copyRootRuns(dst, local, runs); err != nil {
 		return err
 	}
 	return c.verifyComposedRoot(dst, e)

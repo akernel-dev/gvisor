@@ -61,8 +61,11 @@ func prepareStop(work string, head *boot.CheckpointHead, gen string, sources []s
 			if err := dst.Truncate(st.Size); err != nil {
 				return err
 			}
+			copyGap := func(src *os.File, start, end int64) error {
+				return c.copyAt(dst, src, start, start, end-start)
+			}
 			for _, r := range head.OriginData {
-				if err := base.copyGap(&c, dst, r.Offset, r.Offset+r.Length); err != nil {
+				if err := base.walkGap(r.Offset, r.Offset+r.Length, copyGap); err != nil {
 					return err
 				}
 			}

@@ -244,6 +244,67 @@ func TestOneChangedPageInDenseUpper(t *testing.T) {
 	}
 }
 
+func TestFragmentedRootOverlay(t *testing.T) {
+	// More alternating runs than fit in one batch. The read descriptor
+	// must not be used in place of the publication alias.
+	const page = 4096
+	data := bytes.Repeat([]byte{7}, 1027*page)
+	parent := testImageFile(t, data)
+	alias := testImageFile(t, nil)
+	local := testImageFile(t, nil)
+	for i := 1; i < 1027; i += 2 {
+		data[i*page] = 42
+	}
+	if _, err := local.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	side := testImageFile(t, []byte(`{"filestores":[{"file":"filestore-0","resource_path":"/","size_bytes":4206592}]}`))
+	head := boot.CheckpointHead{Root: true, Frozen: true}
+	head.Files = []*os.File{nil, alias, parent, side}
+	c := imageCopier{stats: &copyStats{}, sources: map[*os.File]*os.File{alias: parent}}
+	fp, err := checkpoint.FingerprintFile(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := checkpoint.FilestoreSidecarEntry{SizeBytes: uint64(len(data)), Fingerprint: fp}
+	dst := testImageFile(t, nil)
+	if err := c.root(dst, local, &e, &head); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(dst.Name())
+	if err != nil || !bytes.Equal(got, data) || c.stats.RootWritten != 513*page || c.stats.RootInherited != 514*page {
+		t.Fatalf("wrong fragmented root: stats=%+v, err=%v", c.stats, err)
+	}
+}
+
+func TestRootRunsRespectHolesAndSourceChanges(t *testing.T) {
+	const page = 4096
+	head := testImageFile(t, bytes.Repeat([]byte{1}, 7*page))
+	origin := testImageFile(t, bytes.Repeat([]byte{2}, 7*page))
+	local := testImageFile(t, bytes.Repeat([]byte{3}, 7*page))
+	dst := testImageFile(t, nil)
+	c := imageCopier{stats: &copyStats{}}
+	runs := []rootRun{
+		{head, 0, page}, {local, page, 2 * page}, {head, 2 * page, 3 * page},
+		{head, 4 * page, 5 * page}, {local, 5 * page, 6 * page}, {origin, 6 * page, 7 * page},
+	}
+	if err := c.copyRootRuns(dst, local, runs); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, page)
+	for i, b := range []byte{1, 3, 1, 0, 1, 3, 2} {
+		if _, err := dst.ReadAt(buf, int64(i*page)); err != nil || !bytes.Equal(buf, bytes.Repeat([]byte{b}, page)) {
+			t.Fatalf("wrong data at page %d: %v", i, err)
+		}
+	}
+	if err := origin.Truncate(6 * page); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.copyRootRuns(testImageFile(t, nil), local, runs); err == nil {
+		t.Fatal("accepted truncated origin")
+	}
+}
+
 func TestFrozenMapAcrossBatches(t *testing.T) {
 	// Force holes between written pages, even with contiguous allocation.
 	const stride = 128 << 10

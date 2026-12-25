@@ -258,10 +258,32 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 	vma := vseg.ValuePtr()
 	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
 	allocDir := mm.getAllocationDirection(ar, vma)
-	atomic.StoreUintptr(&vma.lastFault, uintptr(ar.Start))
 
 	// Limit the range we allocate to ar, aligned to hugepage boundaries.
 	hugeMaskAR := hugepageAligned(ar)
+	limited := mm.mf.InSandboxOOMKillerEnabled()
+	if limited {
+		// Only grow an anonymous fault or COW when the previous private
+		// mapping runs right up to this fault. Double the observed run up
+		// to 512 KiB, so sparse accesses don't pay for a whole huge page.
+		hugeMaskAR = ar
+		if callerIndirectCommit && ar.Length() == hostarch.PageSize && vma.mappable == nil &&
+			!vma.growsDown && !vma.isStack && !vma.effectivePerms.Execute {
+			const maxBatch = 512 << 10
+			last := hostarch.Addr(atomic.LoadUintptr(&vma.lastFault))
+			if prev := mm.pmas.FindSegment(last); prev.Ok() && !prev.ValuePtr().needCOW && vseg.Range().Contains(last) {
+				// Start with two single pages at a VMA boundary, then
+				// grow in powers of two to avoid overshooting short runs.
+				switch {
+				case prev.End() == ar.Start:
+					hugeMaskAR.End = ar.Start + min(2*(ar.Start-last), maxBatch, ar.Start-vseg.Start(), vseg.End()-ar.Start)
+				case prev.Start() == ar.End:
+					hugeMaskAR.Start = ar.End - min(2*(last-ar.Start), maxBatch, vseg.End()-ar.End, ar.End-vseg.Start())
+				}
+			}
+		}
+	}
+	atomic.StoreUintptr(&vma.lastFault, uintptr(ar.Start))
 	// The range in which we iterate vmas and pmas is still limited to ar, to
 	// ensure that we don't allocate or COW-break a pma we don't need.
 	pseg, pgap := mm.pmas.Find(ar.Start)
@@ -320,11 +342,12 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						}
 					}
 					allocOpts := pgalloc.AllocOpts{
-						Kind:    usage.Anonymous,
-						MemCgID: memCgID,
-						Mode:    pgalloc.AllocateUncommitted,
-						Huge:    huge,
-						Dir:     allocDir,
+						Kind:        usage.Anonymous,
+						MemCgID:     memCgID,
+						Mode:        pgalloc.AllocateUncommitted,
+						Huge:        huge,
+						Dir:         allocDir,
+						Speculative: limited && !ar.IsSupersetOf(allocAR),
 					}
 					// If the allocation is hugepage-backed and
 					// callerIndirectCommit is true, the caller will commit every
@@ -337,6 +360,10 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					}
 					fr, err := mm.mf.Allocate(uint64(allocAR.Length()), allocOpts)
 					if err != nil {
+						if _, ok := err.(*pgalloc.MemoryCgroupLimitError); ok && allocOpts.Speculative {
+							hugeMaskAR = ar
+							continue pmaLoop
+						}
 						return pstart, pgap, err
 					}
 					if checkInvariants {
@@ -443,7 +470,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						// to benefit from copying nearby pages, so if the vma
 						// is executable, only copy the pages required.
 						copyAR = pseg.Range().Intersect(ar)
-					} else if vma.growsDown || vma.isStack {
+					} else if !limited && (vma.growsDown || vma.isStack) {
 						// In most cases, the new process will not use most of
 						// its stack before exiting or invoking execve(); it is
 						// especially unlikely to return very far down its call
@@ -470,15 +497,21 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					}
 					// Copy contents.
 					huge := mm.mf.HugepagesEnabled() && copyAR.IsHugePageAligned()
+					speculative := limited && !ar.IsSupersetOf(copyAR)
 					reader := safemem.BlockSeqReader{Blocks: mm.internalMappingsLocked(pseg, copyAR)}
 					fr, err := mm.mf.Allocate(uint64(copyAR.Length()), pgalloc.AllocOpts{
-						Kind:       usage.Anonymous,
-						MemCgID:    memCgID,
-						Mode:       pgalloc.AllocateAndWritePopulate,
-						Huge:       huge,
-						Dir:        allocDir,
-						ReaderFunc: reader.ReadToBlocks,
+						Kind:        usage.Anonymous,
+						MemCgID:     memCgID,
+						Mode:        pgalloc.AllocateAndWritePopulate,
+						Huge:        huge,
+						Dir:         allocDir,
+						Speculative: speculative,
+						ReaderFunc:  reader.ReadToBlocks,
 					})
+					if _, ok := err.(*pgalloc.MemoryCgroupLimitError); ok && speculative {
+						hugeMaskAR = ar
+						continue pmaLoop
+					}
 					if _, ok := err.(safecopy.BusError); ok {
 						// If we got SIGBUS during the copy, deliver SIGBUS to
 						// userspace (instead of SIGSEGV) if we're breaking

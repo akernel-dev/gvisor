@@ -16,7 +16,16 @@ package cgroup2fs
 
 import (
 	"context"
+
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 )
+
+// afterLoad reconnects the restored hierarchy to the new backing file.
+func (fs *filesystem) afterLoad(ctx context.Context) {
+	if fs.accounting != nil {
+		pgalloc.MemoryFileFromContext(ctx).SetMemoryCgroupAccounting(fs.accounting)
+	}
+}
 
 // saveClosestCtrls is called by stateify.
 func (c *cgroup) saveClosestCtrls() *ctrlSet {

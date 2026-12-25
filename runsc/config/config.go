@@ -362,6 +362,9 @@ type Config struct {
 	// InSandboxCgroup indicates the cgroup setup inside the sandbox.
 	InSandboxCgroup InSandboxCgroupType `flag:"in-sandbox-cgroup"`
 
+	// InSandboxOOMKiller controls enforcement of guest memory limits.
+	InSandboxOOMKiller OOMKillerMode `flag:"in-sandbox-oom-killer"`
+
 	// Use systemd to configure cgroups.
 	SystemdCgroup bool `flag:"systemd-cgroup"`
 
@@ -585,6 +588,9 @@ func (c *Config) PlatformDeviceFor(platform string) string {
 func (c *Config) Validate() error {
 	if _, err := parsePlatformDevicePaths(c.PlatformDevicePath); err != nil {
 		return err
+	}
+	if c.InSandboxOOMKiller != OOMKillerOff && c.InSandboxCgroup != InSandboxCgroupV2 {
+		return fmt.Errorf("--in-sandbox-oom-killer=%s requires --in-sandbox-cgroup=v2", c.InSandboxOOMKiller)
 	}
 	if c.Overlay && c.Overlay2.Enabled() {
 		// Deprecated flag was used together with flag that replaced it.
@@ -1016,6 +1022,49 @@ func (c InSandboxCgroupType) String() string {
 		return "v2"
 	}
 	panic(fmt.Sprintf("Invalid in-sandbox cgroup type %d", c))
+}
+
+// OOMKillerMode selects the guest's out-of-memory policy.
+type OOMKillerMode int
+
+const (
+	// OOMKillerOff leaves OOM handling to the host.
+	OOMKillerOff OOMKillerMode = iota
+	// OOMKillerCgroup enforces memory.max inside the affected guest subtree.
+	OOMKillerCgroup
+	// OOMKillerAgent also prefers tool processes over their supervisors.
+	OOMKillerAgent
+)
+
+// Set implements flag.Value.
+func (m *OOMKillerMode) Set(v string) error {
+	switch v {
+	case "off":
+		*m = OOMKillerOff
+	case "cgroup":
+		*m = OOMKillerCgroup
+	case "agent":
+		*m = OOMKillerAgent
+	default:
+		return fmt.Errorf("invalid in-sandbox-oom-killer %q (want off, cgroup or agent)", v)
+	}
+	return nil
+}
+
+// Get implements flag.Getter.
+func (m *OOMKillerMode) Get() any { return *m }
+
+// String implements flag.Value.
+func (m OOMKillerMode) String() string {
+	switch m {
+	case OOMKillerOff:
+		return "off"
+	case OOMKillerCgroup:
+		return "cgroup"
+	case OOMKillerAgent:
+		return "agent"
+	}
+	panic(fmt.Sprintf("invalid in-sandbox OOM killer mode %d", m))
 }
 
 // QueueingDiscipline is used to specify the kind of Queueing Discipline to

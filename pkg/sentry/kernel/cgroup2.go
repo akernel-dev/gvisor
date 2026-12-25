@@ -23,6 +23,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sync"
 )
 
@@ -116,6 +117,10 @@ type Cgroup2 interface {
 	// It helps prevent fork()s racing with cgroup.kill.
 	KillSeq() uint64
 
+	// MemoryCgroupID returns the ID of the nearest active memory controller
+	// or InvalidCgroupID if the v2 hierarchy does not own it.
+	MemoryCgroupID() uint32
+
 	// ApplyFreezeCreditDelta adjusts this cgroup's freeze-credit counter
 	// by delta, self-acquiring its lock. Caller must pass the cgroup a
 	// prior applyFreezeSigLocked/resolveFreezeCreditSigLocked returned.
@@ -144,6 +149,10 @@ type Cgroup2 interface {
 
 // Cgroup2FS is the public interface to cgroup2fs.
 type Cgroup2FS interface {
+	// HandleMemoryPressure resolves a failed memory charge after the
+	// fault handler has released MM locks. A nil channel means retry now.
+	HandleMemoryPressure(t *Task, failure *pgalloc.MemoryCgroupLimitError) chan struct{}
+
 	// EverMounted returns true if the filesystem has ever been mounted.
 	EverMounted() bool
 

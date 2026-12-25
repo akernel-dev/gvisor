@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"runtime"
 	"runtime/trace"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -26,6 +27,7 @@ import (
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 )
 
@@ -281,6 +283,24 @@ func (app *runApp) execute(t *Task) taskRunState {
 			if err == nil {
 				// The fault was handled appropriately.
 				// We can resume running the application.
+				return (*runApp)(nil)
+			}
+			// A rejected charge is retryable, including when a file
+			// translation wraps it in BusError. Only now are MM and file
+			// locks released. Returning to runApp allows pending signals,
+			// including SIGKILL to this task, to run before retrying.
+			cause := err
+			if bus, ok := err.(*memmap.BusError); ok {
+				cause = bus.Err
+			}
+			if failure, ok := cause.(*pgalloc.MemoryCgroupLimitError); ok {
+				if !t.Interrupted() && t.memCgID.Load() == failure.Owner {
+					if wait := t.k.Cgroup2FS().HandleMemoryPressure(t, failure); wait != nil {
+						// Release and limit changes wake us immediately. Also
+						// retry if membership or protection may have changed.
+						t.BlockWithTimeout(wait, true, 100*time.Millisecond)
+					}
+				}
 				return (*runApp)(nil)
 			}
 

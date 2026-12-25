@@ -38,12 +38,23 @@ type memory struct {
 	id       uint32
 	detached atomicbitops.Bool
 
+	// charged includes descendants and is protected by memoryAccounting.mu.
+	charged uint64
+	// changed is shared by waiters on this limit. Protected by
+	// memoryAccounting.mu. Task sleeps are interrupted before checkpoint.
+	changed                     chan struct{} `state:"nosave"`
+	events, localEvents         [memoryEventCount]atomicbitops.Uint64
+	eventsFile, localEventsFile *eventFile
+
 	// maxBytes is the memory limit representing the memory.max limit.
 	// +checkatomic
 	maxBytes atomicbitops.Int64
 	// highBytes is the memory limit representing the memory.high limit.
 	// +checkatomic
 	highBytes atomicbitops.Int64
+	// oomGroup is the memory.oom.group setting.
+	// +checkatomic
+	oomGroup atomicbitops.Bool
 }
 
 // canEnter implements controller.canEnter.
@@ -77,27 +88,77 @@ func (m *memory) attach(ctx context.Context, actx *attachCtx) {
 
 // interfaceFiles implements controller.interfaceFiles.
 func (m *memory) interfaceFiles() []interfaceFile {
-	return []interfaceFile{
+	files := []interfaceFile{
 		{name: "memory.events", source: &memoryEvents{m: m}, perm: 0444},
 		{name: "memory.current", source: &memoryCurrent{m: m}, perm: 0444},
 		{name: "memory.max", source: &memoryMax{m: m}, perm: 0644},
 		{name: "memory.high", source: &memoryHigh{m: m}, perm: 0644},
 	}
+	if m.c.fs.accounting == nil {
+		return files
+	}
+	files[0].isEvent = true
+	files[0].onEventCreated = func(f *eventFile) { m.eventsFile = f }
+	return append(files,
+		interfaceFile{name: "memory.events.local", source: &memoryEvents{m: m, local: true}, perm: 0444, isEvent: true, onEventCreated: func(f *eventFile) { m.localEventsFile = f }},
+		interfaceFile{name: "memory.oom.group", source: &memoryOOMGroup{m: m}, perm: 0644, nsDelegatable: true},
+	)
 }
 
 // interfaceFileNames implements controller.interfaceFileNames.
 func (m *memory) interfaceFileNames() []string {
-	return []string{"memory.events", "memory.current", "memory.max", "memory.high"}
+	names := []string{"memory.events", "memory.current", "memory.max", "memory.high"}
+	if m.c.fs.accounting != nil {
+		names = append(names, "memory.events.local", "memory.oom.group")
+	}
+	return names
+}
+
+const (
+	memoryMaxHit = iota
+	memoryOOM
+	memoryOOMKill
+	memoryOOMGroupKill
+	memoryEventCount
+)
+
+func (m *memory) count(event int) {
+	m.localEvents[event].Add(1)
+	for p := m; p != nil; p = p.parent {
+		p.events[event].Add(1)
+	}
+}
+
+// Notify outside allocator locks. Inotify may itself need memory.
+func (m *memory) notify(ctx context.Context) {
+	if m.localEventsFile != nil {
+		m.localEventsFile.Notify(ctx)
+	}
+	for p := m; p != nil; p = p.parent {
+		if p.eventsFile != nil {
+			p.eventsFile.Notify(ctx)
+		}
+	}
 }
 
 // +stateify savable
 type memoryEvents struct {
-	m *memory
+	m     *memory
+	local bool
 }
 
 // Generate implements vfs.DynamicBytesSource.Generate.
 func (me *memoryEvents) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	buf.WriteString("low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\nsock_throttled 0\n")
+	if me.m.c.fs.accounting == nil {
+		buf.WriteString("low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\nsock_throttled 0\n")
+		return nil
+	}
+	events := &me.m.events
+	if me.local {
+		events = &me.m.localEvents
+	}
+	fmt.Fprintf(buf, "low 0\nhigh 0\nmax %d\noom %d\noom_kill %d\noom_group_kill %d\nsock_throttled 0\n",
+		events[memoryMaxHit].Load(), events[memoryOOM].Load(), events[memoryOOMKill].Load(), events[memoryOOMGroupKill].Load())
 	return nil
 }
 
@@ -132,6 +193,10 @@ func getUsage(k *kernel.Kernel, memCgIDs map[uint32]struct{}) uint64 {
 
 // Generate implements vfs.DynamicBytesSource.Generate.
 func (mc *memoryCurrent) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	if a := mc.m.c.fs.accounting; a != nil {
+		fmt.Fprintf(buf, "%d\n", a.current(mc.m.id))
+		return nil
+	}
 	k := kernel.KernelFromContext(ctx)
 
 	memCgIDs := make(map[uint32]struct{})
@@ -161,9 +226,7 @@ func (mm *memoryMax) Generate(ctx context.Context, buf *bytes.Buffer) error {
 }
 
 // Write implements vfs.WritableDynamicBytesSource.Write.
-//
-// Note: Although memory.max is writable and remembers the value, nothing is enforced.
-func (mm *memoryMax) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+func (mm *memoryMax) Write(ctx context.Context, fd *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
 	if src.NumBytes() > 1024 {
 		return 0, linuxerr.EINVAL
 	}
@@ -176,7 +239,11 @@ func (mm *memoryMax) Write(ctx context.Context, _ *vfs.FileDescription, src user
 	if err != nil {
 		return 0, linuxerr.EINVAL
 	}
-	mm.m.maxBytes.Store(val)
+	if a := mm.m.c.fs.accounting; a != nil {
+		a.setLimit(ctx, mm.m, val, fd)
+	} else {
+		mm.m.maxBytes.Store(val)
+	}
 	return int64(len(buf)), nil
 }
 
@@ -216,9 +283,47 @@ func (mh *memoryHigh) Write(ctx context.Context, _ *vfs.FileDescription, src use
 	return int64(len(buf)), nil
 }
 
+// +stateify savable
+type memoryOOMGroup struct {
+	m *memory
+}
+
+// Generate implements vfs.DynamicBytesSource.Generate.
+func (mo *memoryOOMGroup) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	if mo.m.oomGroup.Load() {
+		buf.WriteString("1\n")
+	} else {
+		buf.WriteString("0\n")
+	}
+	return nil
+}
+
+// Write implements vfs.WritableDynamicBytesSource.Write.
+func (mo *memoryOOMGroup) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	if src.NumBytes() > 1024 {
+		return 0, linuxerr.EINVAL
+	}
+	buf := make([]byte, src.NumBytes())
+	if _, err := src.CopyIn(ctx, buf); err != nil {
+		return 0, err
+	}
+	str := strings.TrimSpace(string(buf))
+	val, err := strconv.ParseInt(str, 10, 64)
+	if err != nil || (val != 0 && val != 1) {
+		return 0, linuxerr.EINVAL
+	}
+	mo.m.c.fs.treeMu.Lock()
+	mo.m.oomGroup.Store(val == 1)
+	mo.m.c.fs.treeMu.Unlock()
+	return int64(len(buf)), nil
+}
+
 // detach implements controller.detach.
 func (m *memory) detach() {
 	m.detached.Store(true)
+	if a := m.c.fs.accounting; a != nil {
+		a.retire(m)
+	}
 }
 
 // isActive implements controller.isActive.

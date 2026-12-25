@@ -16,12 +16,64 @@ package boot
 
 import (
 	"slices"
+	"strconv"
 	"testing"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/runsc/config"
 )
+
+type guestLimitCgroup struct {
+	kernel.Cgroup2
+	name, value string
+}
+
+func (cg *guestLimitCgroup) WriteControl(_ context.Context, name, value string) error {
+	cg.name, cg.value = name, value
+	return nil
+}
+
+func TestSetGuestMemoryLimit(t *testing.T) {
+	const mib = 1 << 20
+	const page = hostarch.PageSize
+	for _, tc := range []struct {
+		name        string
+		limit, want int64
+		wantErr     bool
+	}{
+		{"unlimited", -1, 0, false},
+		{"zero", 0, 0, false},
+		{"below_reserve", 32 * mib, 0, true},
+		{"exact_reserve", 64 * mib, 0, true},
+		{"partial_page", 64*mib + page - 1, 0, true},
+		{"one_page", 64*mib + page, page, false},
+		{"round_down", 128*mib + page - 1, 64 * mib, false},
+		{"small_kvm", 256 * mib, 192 * mib, false},
+		{"crossover", 640 * mib, 576 * mib, false},
+		{"percentage", 1280 * mib, 1152 * mib, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cg := &guestLimitCgroup{}
+			mem := &specs.LinuxMemory{Limit: &tc.limit}
+			spec := &specs.Spec{Linux: &specs.Linux{Resources: &specs.LinuxResources{Memory: mem}}}
+			err := setGuestMemoryLimit(context.Background(), cg, spec)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("setGuestMemoryLimit(%d) returned %v, wantErr %t", tc.limit, err, tc.wantErr)
+			}
+			var name, value string
+			if tc.want != 0 {
+				name, value = "memory.max", strconv.FormatInt(tc.want, 10)
+			}
+			if cg.name != name || cg.value != value {
+				t.Errorf("wrote %q=%q, want %q=%q", cg.name, cg.value, name, value)
+			}
+		})
+	}
+}
 
 func TestGetMountAccessType(t *testing.T) {
 	const source = "foo"

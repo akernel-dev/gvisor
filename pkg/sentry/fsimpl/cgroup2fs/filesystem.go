@@ -215,6 +215,10 @@ func NewFilesystem(ctx context.Context, k *kernel.Kernel, vfsObj *vfs.VirtualFil
 		rootCreds: auth.NewRootCredentials(k.RootUserNamespace()),
 		devMinor:  devMinor,
 	}
+	if mf := k.MemoryFile(); mf != nil && mf.InSandboxOOMKillerEnabled() {
+		fs.accounting = &memoryAccounting{owners: make(map[uint32]*memory)}
+		mf.SetMemoryCgroupAccounting(fs.accounting)
+	}
 	fs.VFSFilesystem().Init(vfsObj, &FilesystemType{}, fs)
 
 	rootMode := linux.FileMode(0755) | linux.ModeDirectory
@@ -247,6 +251,9 @@ type filesystem struct {
 
 	// nextMemCgroupID is used to allocate unique IDs to memory controllers.
 	nextMemCgroupID atomicbitops.Uint32
+
+	// accounting is nil unless in-sandbox OOM handling is enabled.
+	accounting *memoryAccounting
 
 	// treeMu protects controller hierarchy enablement traversals, and tracking of owned controllers.
 	treeMu treeRWMutex `state:"nosave"`

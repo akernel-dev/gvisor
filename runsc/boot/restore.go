@@ -105,7 +105,8 @@ const (
 	// exec binary.
 	annotationSaveRestoreExecTimeout = annotationCheckpointPrefix + "save-restore-exec-timeout"
 
-	networkKey = "network"
+	networkKey            = "network"
+	inSandboxOOMKillerKey = "in_sandbox_oom_killer"
 )
 
 // GetAnnotationCheckpointPath returns the checkpoint path specified in the
@@ -370,6 +371,15 @@ func (r *restorer) restore(l *Loader) error {
 	if restoreHost := l.root.conf.Network == config.NetworkHost; savedHost != restoreHost {
 		return fmt.Errorf("checkpoint created with %s networking cannot be restored with %s networking", savedNetwork, l.root.conf.Network)
 	}
+	// A checkpoint predating guest memory enforcement has no charge state.
+	// Switching modes would leave limits and accounting out of sync.
+	savedOOM := r.metadata[inSandboxOOMKillerKey]
+	if savedOOM == "" {
+		savedOOM = config.OOMKillerOff.String()
+	}
+	if savedOOM != l.root.conf.InSandboxOOMKiller.String() {
+		return fmt.Errorf("checkpoint requires --in-sandbox-oom-killer=%s", savedOOM)
+	}
 	r.timer.Reached("specs validated")
 
 	p, err := createPlatform(l.root.conf, l.root.applicationCores, r.deviceFile, l.sandboxID, r.timer, &l.pinRing)
@@ -530,6 +540,7 @@ func (r *restorer) restore(l *Loader) error {
 	if err := r.stateFile.Verify(); err != nil {
 		return fmt.Errorf("statefile integrity check failed: %w", err)
 	}
+	l.setupOOMPolicy()
 	r.timer.Reached("kernel loaded")
 	if oldNvidiaDriverVersion.Major() > 0 && !l.k.NvidiaDriverVersion.Equals(oldNvidiaDriverVersion) {
 		return fmt.Errorf("nvidia driver version changed during restore: was %v, now %v", oldNvidiaDriverVersion, l.k.NvidiaDriverVersion)
@@ -757,6 +768,9 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *control.SaveRe
 	saveOpts.Metadata[VersionKey] = version.Version()
 
 	saveOpts.Metadata[networkKey] = l.root.conf.Network.String()
+	if mode := l.root.conf.InSandboxOOMKiller; mode != config.OOMKillerOff {
+		saveOpts.Metadata[inSandboxOOMKillerKey] = mode.String()
+	}
 
 	// Save container specs.
 	specsStr, err := specutils.ConvertSpecsToString(l.GetContainerSpecs())

@@ -262,10 +262,14 @@ type ThreadGroup struct {
 	// tty is protected by the signal mutex.
 	tty *TTY
 
-	// oomScoreAdj is the thread group's OOM score adjustment. This is
-	// currently not used but is maintained for consistency.
-	// TODO(gvisor.dev/issue/1967)
+	// oomScoreAdj is /proc/[pid]/oom_score_adj. Readers may sample it
+	// without locks. With OOM enforcement the signal mutex serializes
+	// writes with victim selection.
 	oomScoreAdj atomicbitops.Int32
+
+	// oomScoreAdjMin is the last adjustment set by a privileged writer,
+	// inherited on fork. It is protected by the signal mutex.
+	oomScoreAdjMin int32
 
 	// isChildSubreaper and hasChildSubreaper correspond to Linux's
 	// signal_struct::is_child_subreaper and has_child_subreaper.

@@ -217,9 +217,10 @@ func DefaultTables(clock tcpip.Clock, rand *rand.Rand) *IPTables {
 			},
 		},
 		connections: ConnTrack{
-			seed:  rand.Uint32(),
-			clock: clock,
-			rng:   rand,
+			seed:      rand.Uint32(),
+			nftIDSeed: rand.Uint32(),
+			clock:     clock,
+			rng:       rand,
 		},
 	}
 }
@@ -298,6 +299,23 @@ func (it *IPTables) getTableRLocked(id TableID, ipv6 bool) Table {
 	return it.v4Tables[id]
 }
 
+// ConnTrack returns the namespace's connection tracker. Both NAT backends
+// must use the same tuples, even if one is enabled after a flow starts.
+func (it *IPTables) ConnTrack() *ConnTrack {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	it.initConnTrackLocked()
+	return &it.connections
+}
+
+// +checklocks:it.mu
+func (it *IPTables) initConnTrackLocked() {
+	if !it.connections.initialized() {
+		it.connections.init()
+		it.startReaper(reaperDelay)
+	}
+}
+
 // ReplaceTable replaces or inserts table by name. It panics when an invalid id
 // is provided.
 func (it *IPTables) ReplaceTable(id TableID, table Table, ipv6 bool) {
@@ -324,8 +342,7 @@ func (it *IPTables) replaceTable(id TableID, table Table, ipv6, force bool) {
 			return
 		}
 
-		it.connections.init()
-		it.startReaper(reaperDelay)
+		it.initConnTrackLocked()
 	}
 	it.modified = true
 	if ipv6 {
@@ -471,7 +488,7 @@ func (it *IPTables) CheckInput(pkt *PacketBuffer, inNicName string) bool {
 		}
 	}
 
-	if t := pkt.tuple; t != nil {
+	if t := pkt.tuple; t != nil && !pkt.nftConnTrack {
 		pkt.tuple = nil
 		return t.conn.finalize()
 	}
@@ -595,7 +612,7 @@ func (it *IPTables) CheckPostrouting(pkt *PacketBuffer, r *Route, addressEP Addr
 		}
 	}
 
-	if t := pkt.tuple; t != nil {
+	if t := pkt.tuple; t != nil && !pkt.nftConnTrack {
 		pkt.tuple = nil
 		return t.conn.finalize()
 	}
@@ -615,7 +632,7 @@ func checkNAT(it *IPTables, table Table, hook Hook, pkt *PacketBuffer, r *Route,
 // See check.
 func (it *IPTables) checkNAT(table Table, hook Hook, pkt *PacketBuffer, r *Route, addressEP AddressableEndpoint, inNicName, outNicName string) bool {
 	t := pkt.tuple
-	if t != nil && IPTHandlePacket(pkt, hook, r) {
+	if t != nil && (IPTHandlePacket(pkt, hook, r) || !pkt.CanConfigureNAT()) {
 		return true
 	}
 
@@ -640,10 +657,9 @@ func (it *IPTables) checkNAT(table Table, hook Hook, pkt *PacketBuffer, r *Route
 		}
 	}()
 
-	// Make sure the connection is NATed.
-	//
-	// If the packet was already NATed, the connection must be NATed.
-	if !natDone {
+	// A no-op mapping would prevent a later nftables rule from applying NAT.
+	// When both hooks run, let the last hook install the fallback mapping.
+	if !natDone && !pkt.nftNAT {
 		IPTMaybePerformNoopNAT(pkt, hook, r, dnat)
 	}
 
@@ -689,9 +705,6 @@ func (it *IPTables) check(table Table, hook Hook, pkt *PacketBuffer, r *Route, a
 
 // beforeSave is invoked by stateify.
 func (it *IPTables) beforeSave() {
-	// Ensure the reaper exits cleanly. The reaper only exists after the
-	// first table replacement (i.e. once user rules have been programmed
-	// and conntrack was initialized); an unmodified default table has none.
 	if it.reaper != nil {
 		it.reaper.Stop()
 	}
@@ -709,13 +722,7 @@ func (it *IPTables) resumeAfterSave() {
 		return
 	}
 	it.connections.mu.Unlock()
-
-	it.mu.RLock()
-	modified := it.modified
-	it.mu.RUnlock()
-	if modified {
-		it.startReaper(reaperDelay)
-	}
+	it.restoreReaper()
 }
 
 // restoreReaper restarts the connection reaper after a restore. It must
@@ -724,12 +731,8 @@ func (it *IPTables) resumeAfterSave() {
 // be running yet (a Timekeeper-backed clock deadlocks), so this cannot
 // live in an afterLoad hook. Stack.Restore() calls it at the right time.
 func (it *IPTables) restoreReaper() {
-	// Mirror beforeSave(): only tables that were modified before the
-	// checkpoint have an initialized conntrack and a running reaper.
-	it.mu.RLock()
-	modified := it.modified
-	it.mu.RUnlock()
-	if modified {
+	// nftables can initialize conntrack without modifying legacy rules.
+	if it.connections.initialized() {
 		it.startReaper(reaperDelay)
 	}
 }
@@ -838,9 +841,7 @@ func (it *IPTables) checkRule(hook Hook, pkt *PacketBuffer, table Table, ruleIdx
 // OriginalDst returns the original destination of redirected connections. It
 // returns an error if the connection doesn't exist or isn't redirected.
 func (it *IPTables) OriginalDst(epID TransportEndpointID, netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber) (tcpip.Address, uint16, tcpip.Error) {
-	it.mu.RLock()
-	defer it.mu.RUnlock()
-	if !it.modified {
+	if !it.connections.initialized() {
 		return tcpip.Address{}, 0, &tcpip.ErrNotConnected{}
 	}
 	return it.connections.originalDst(epID, netProto, transProto)

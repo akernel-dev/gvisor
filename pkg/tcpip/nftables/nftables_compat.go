@@ -36,6 +36,8 @@ const (
 
 	// TargetMASQUERADE is the MASQUERADE xtables target.
 	TargetMASQUERADE = "MASQUERADE"
+	// TargetREDIRECT is the REDIRECT xtables target.
+	TargetREDIRECT = "REDIRECT"
 	// TargetSNAT is the SNAT xtables target.
 	TargetSNAT = "SNAT"
 	// TargetDNAT is the DNAT xtables target.

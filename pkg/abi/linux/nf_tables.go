@@ -858,3 +858,31 @@ const (
 	__NFTA_TARGET_MAX
 	NFTA_TARGET_MAX = __NFTA_TARGET_MAX - 1
 )
+
+// Redirect expression attributes in linux/netfilter/nf_tables.h.
+const (
+	NFTA_REDIR_UNSPEC uint16 = iota
+	NFTA_REDIR_REG_PROTO_MIN
+	NFTA_REDIR_REG_PROTO_MAX
+	NFTA_REDIR_FLAGS
+)
+
+// Reject expression attributes and rejection types in linux/netfilter/nf_tables.h.
+const (
+	NFTA_REJECT_UNSPEC uint16 = iota
+	NFTA_REJECT_TYPE
+	NFTA_REJECT_ICMP_CODE
+)
+
+const (
+	NFT_REJECT_ICMP_UNREACH = iota
+	NFT_REJECT_TCP_RST
+	NFT_REJECT_ICMPX_UNREACH
+)
+
+const (
+	NFT_REJECT_ICMPX_NO_ROUTE = iota
+	NFT_REJECT_ICMPX_PORT_UNREACH
+	NFT_REJECT_ICMPX_HOST_UNREACH
+	NFT_REJECT_ICMPX_ADMIN_PROHIBITED
+)

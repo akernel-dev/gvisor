@@ -151,6 +151,11 @@ type PacketBuffer struct {
 	// iptables NAT table.
 	dnatDone bool
 
+	// Defer confirmation and no-op NAT until the corresponding nftables
+	// hooks have run. Filter-only rules may still inspect conntrack.
+	nftConnTrack bool
+	nftNAT       bool
+
 	// PktType indicates the SockAddrLink.PacketType of the packet as defined in
 	// https://www.man7.org/linux/man-pages/man7/packet.7.html.
 	PktType tcpip.PacketType
@@ -508,6 +513,17 @@ func (pk *PacketBuffer) IsReplyPacket() bool {
 		return false
 	}
 	return t.reply
+}
+
+// CanConfigureNAT reports whether NAT rules can still create a mapping.
+// Replies and confirmed connections only use their existing mapping.
+func (pk *PacketBuffer) CanConfigureNAT() bool {
+	return pk.tuple != nil && !pk.tuple.reply && pk.tuple.conn.getFinalizeResult() == 0
+}
+
+// NATDone reports whether this packet has already traversed the indicated NAT stage.
+func (pk *PacketBuffer) NATDone(nt NATType) bool {
+	return nt == DNAT && pk.dnatDone || nt == SNAT && pk.snatDone
 }
 
 // IsNATConfigured returns whether NAT is configured for this packet.

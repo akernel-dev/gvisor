@@ -27,6 +27,8 @@ import (
 // payloadLoad is an operation that loads data from the packet payload into a
 // register.
 // Note: payload operations are not supported for the verdict register.
+//
+// +stateify savable
 type payloadLoad struct {
 	base    payloadBase // Payload base to access data from.
 	offset  uint8       // Number of bytes to skip after the base.

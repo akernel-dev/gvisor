@@ -1053,29 +1053,28 @@ func (l *Loader) ConfigureNetwork(s inet.Stack) error {
 		return nil
 	}
 
-	if l.networkArgs == nil {
-		return nil
-	}
 	networkArgs := l.networkArgs
-
-	// Close the FDs after they are used to configure the stack.
-	defer func() {
-		for _, f := range networkArgs.FilePayload.Files {
-			f.Close()
-		}
-		networkArgs.FilePayload.Files = nil
-	}()
+	if networkArgs != nil {
+		defer func() {
+			networkArgs.FilePayload.Close()
+			networkArgs.FilePayload.Files = nil
+		}()
+	}
 
 	eps, ok := s.(*netstack.Stack)
 	if !ok {
 		return nil
 	}
+	if !nftables.IsNFTablesEnabled() && eps.Stack.NFTables() != nil {
+		return fmt.Errorf("cannot restore an nftables-enabled sandbox with nftables disabled")
+	}
+	if networkArgs == nil {
+		return nil
+	}
 	if eps.Stack.IPTables() == nil {
 		eps.Stack.SetIPTables(netfilter.DefaultLinuxTables(eps.Stack.Clock(), eps.Stack.InsecureRNG()))
 	}
-	if nftables.IsNFTablesEnabled() && eps.Stack.NFTables() == nil {
-		eps.Stack.SetNFTables(nftables.NewNFTables(eps.Stack, eps.Stack.Clock(), eps.Stack.SecureRNG()))
-	}
+	eps.InitNFTables()
 	n := &Network{
 		Stack:  eps.Stack,
 		Kernel: l.k,

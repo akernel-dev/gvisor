@@ -486,7 +486,7 @@ type Config struct {
 	// SystrapDisableFastPath disables the Systrap fast path entirely.
 	SystrapDisableFastPath bool `flag:"systrap-disable-fast-path"`
 
-	// Nftables enables support for nftables to be used instead of iptables.
+	// Nftables enables nftables support alongside iptables.
 	Nftables bool `flag:"TESTONLY-nftables"`
 
 	// AllowSUID causes ID elevation to be allowed when execving into executables

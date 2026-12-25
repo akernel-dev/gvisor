@@ -29,6 +29,8 @@ import (
 
 // ctMatchInfo stores params for conntrack match evaluation.
 // Ref: net/netfilter/xt_conntrack.c:xt_conntrack_mtinfo2
+//
+// +stateify savable
 type ctMatchInfo struct {
 	// checkState indicates if state matching is enabled.
 	checkState bool
@@ -46,6 +48,8 @@ type ctMatchInfo struct {
 // compatCTMatch implements the "conntrack" xtables match extension.
 // It evaluates connection tracking state and
 // direction against packet conntrack info.
+//
+// +stateify savable
 type compatCTMatch struct {
 	// revision is the XTables conntrack match extension revision (1, 2, or 3).
 	revision uint32

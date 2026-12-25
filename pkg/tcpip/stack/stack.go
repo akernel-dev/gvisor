@@ -144,13 +144,12 @@ type Stack struct {
 
 	// nftables is the nftables interface for packet filtering and manipulation rules.
 	// Using atomic.Pointer for RCU lock-free reads.
-	nftables atomic.Pointer[NFTablesInterface] `state:"nosave"`
+	nftables atomic.Pointer[NFTablesInterface] `state:".(*NFTablesInterface)"`
 
 	// nftablesUpdateMu serializes concurrent netlink batch modifications to nftables.
 	nftablesUpdateMu sync.Mutex `state:"nosave"`
 
-	// nftablesConfigured indicates whether NFTables is configured with at
-	// least one rule on a chain at a network hook.
+	// nftablesConfigured indicates whether a base chain has been installed.
 	nftablesConfigured atomicbitops.Bool
 
 	// restoredEndpoints is a list of endpoints that need to be restored if the
@@ -2215,9 +2214,11 @@ func (s *Stack) ReplaceConfig(st *Stack) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Update iptables and nftables.
-	s.tables = st.IPTables()
-	s.SetNFTables(st.NFTables())
+	// Keep the restored namespace's firewall rules and conntrack. The
+	// temporary stack only supplies the new routes and interfaces.
+	if s.tables == nil {
+		s.tables = st.IPTables()
+	}
 	for id, nic := range nics {
 		nic.stack = s
 		s.nics[id] = nic
@@ -2385,11 +2386,7 @@ func (s *Stack) CompleteRestore() {
 		p.proto.Restore()
 	}
 
-	// Restart the iptables connection reaper. Stack.Restore() runs after
-	// the kernel restore wired up a working clock, so the reaper can
-	// safely schedule itself (see IPTables.restoreReaper). Tables are nil
-	// only for stacks created before this field became savable; the boot
-	// network setup installs defaults for those before Restore() runs.
+	// Reapers need a running clock, which is not available during afterLoad.
 	if s.tables != nil {
 		s.tables.restoreReaper()
 	}
@@ -2398,7 +2395,7 @@ func (s *Stack) CompleteRestore() {
 // PrepareResume thaws source conntrack after state encoding, including failed
 // saves. Call this for every saved stack before resuming any of them: a veth
 // can synchronously deliver output to a different namespace's conntrack.
-// It is safe when encoding never reached this stack's IPTables save hook.
+// It is safe when encoding never reached this stack's conntrack save hook.
 func (s *Stack) PrepareResume() {
 	if s.tables != nil {
 		s.tables.resumeAfterSave()
@@ -2607,6 +2604,20 @@ func (s *Stack) NFTables() NFTablesInterface {
 		return nil
 	}
 	return *val
+}
+
+// NFTablesForPacket snapshots the nftables rules for this hook before iptables
+// runs. A new ruleset may be installed between the two checks.
+func (s *Stack) NFTablesForPacket(pkt *PacketBuffer) NFTablesInterface {
+	nft := s.NFTables()
+	if nft == nil || !s.IsNFTablesConfigured() || !nft.Enabled() {
+		pkt.nftConnTrack = false
+		pkt.nftNAT = false
+		return nil
+	}
+	pkt.nftConnTrack = nft.GetConnTrack() != nil
+	pkt.nftNAT = nft.NATEnabled()
+	return nft
 }
 
 // SetNFTables sets the stack's nftables.

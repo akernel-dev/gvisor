@@ -2295,8 +2295,12 @@ func (e *Endpoint) GetSockOpt(opt tcpip.GettableSocketOption) tcpip.Error {
 
 	case *tcpip.OriginalDestinationOption:
 		e.LockUser()
-		ipt := e.stack.IPTables()
-		addr, port, err := ipt.OriginalDst(e.TransportEndpointInfo.ID, e.NetProto, ProtocolNumber)
+		// A dual-stack listener can accept an IPv4 connection.
+		netProto := e.NetProto
+		if len(e.effectiveNetProtos) == 1 {
+			netProto = e.effectiveNetProtos[0]
+		}
+		addr, port, err := e.stack.IPTables().OriginalDst(e.TransportEndpointInfo.ID, netProto, ProtocolNumber)
 		e.UnlockUser()
 		if err != nil {
 			return err

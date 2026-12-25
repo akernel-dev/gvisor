@@ -1468,6 +1468,8 @@ func (nf *NFTables) GetSetElements(attrs map[uint16]nlmsg.BytesView, family stac
 // Add set backend implementations below.
 
 // setMapBackend is a backend to handle map operations.
+//
+// +stateify savable
 type setMapBackend struct {
 	keyLen  int
 	dataLen int

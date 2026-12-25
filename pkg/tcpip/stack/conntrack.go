@@ -476,6 +476,12 @@ func getTupleID(pkt *PacketBuffer) (tupleID, getTupleIDDisposition) {
 	return tupleID{}, getTupleIDNotOK
 }
 
+func (ct *ConnTrack) initialized() bool {
+	ct.mu.RLock()
+	defer ct.mu.RUnlock()
+	return len(ct.buckets) != 0
+}
+
 func (ct *ConnTrack) init() {
 	ct.mu.Lock()
 	defer ct.mu.Unlock()
@@ -487,7 +493,7 @@ func (ct *ConnTrack) afterLoad(goContext.Context) {
 	// The RNG is not savable; reinitialize it. It is only used to generate
 	// transient conntrack IDs, so a private instance is equivalent to the
 	// stack-scoped one used before the checkpoint.
-	ct.rng = rand.New(rand.NewSource(time.Now().UnixNano()))
+	ct.rng = rand.New(&lockedRandomSource{src: rand.NewSource(time.Now().UnixNano())})
 
 	// Redraw the hash seeds so they cannot be correlated across
 	// checkpoints, then rehash every tuple under the new seed: the bucket
@@ -814,6 +820,10 @@ func (cn *conn) getFinalizeResult() finalizeResult {
 // goroutines will block until the finalizing goroutine finishes finalizing.
 func (cn *conn) finalize() bool {
 	cn.finalizeOnce.Do(func() {
+		// Serialize publication of the reply tuple with ConfigureNAT. Once
+		// inserted, the tuple is a hash key and must not change.
+		cn.mu.Lock()
+		defer cn.mu.Unlock()
 		cn.finalizeResult.Store(uint32(cn.ct.finalize(cn)))
 	})
 

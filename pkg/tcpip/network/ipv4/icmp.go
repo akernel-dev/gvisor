@@ -674,7 +674,12 @@ func (p *protocol) returnError(reason icmpReason, pkt *stack.PacketBuffer, deliv
 	// a route to it - the remote may be blocked via routing rules. We must always
 	// consult our routing table and find a route to the remote before sending any
 	// packet.
-	route, err := p.stack.FindRoute(pkt.NICID, localAddr, origIPHdrSrc, ProtocolNumber, false /* multicastLoop */)
+	nicID := pkt.NICID
+	if nicID == 0 {
+		// Prerouting runs before local delivery assigns NICID.
+		nicID = pkt.InputNICID
+	}
+	route, err := p.stack.FindRoute(nicID, localAddr, origIPHdrSrc, ProtocolNumber, false /* multicastLoop */)
 	if err != nil {
 		return err
 	}

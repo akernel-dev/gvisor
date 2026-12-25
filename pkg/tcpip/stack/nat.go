@@ -311,6 +311,9 @@ func (cn *conn) ConfigureNAT(portsOrIdents PortOrIdentRange, natAddress tcpip.Ad
 	if *manip != manipNotPerformed {
 		return true
 	}
+	if cn.getFinalizeResult() != 0 {
+		return false
+	}
 	*manip = manipPerformed
 	if changeAddress {
 		*address = natAddress

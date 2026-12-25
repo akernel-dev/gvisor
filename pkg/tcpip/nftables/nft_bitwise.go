@@ -50,6 +50,8 @@ func (bop bitwiseOp) String() string {
 // bitwise is an operation that performs bitwise math operations over data in
 // a given register, storing the result in a destination register.
 // Note: bitwise operations are not supported for the verdict register.
+//
+// +stateify savable
 type bitwise struct {
 	sregIdx int       // Index of the source register in registerSet.data.
 	dregIdx int       // Index of the destination register in registerSet.data.

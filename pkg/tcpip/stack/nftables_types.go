@@ -20,6 +20,9 @@ import (
 
 // NFTablesInterface is an interface for evaluating chains.
 type NFTablesInterface interface {
+	Enabled() bool
+	GetConnTrack() *ConnTrack
+	NATEnabled() bool
 	CheckPrerouting(pkt *PacketBuffer, route *Route, af AddressFamily) bool
 	CheckInput(pkt *PacketBuffer, route *Route, af AddressFamily) bool
 	CheckForward(pkt *PacketBuffer, route *Route, af AddressFamily) bool

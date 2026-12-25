@@ -28,6 +28,8 @@ import (
 )
 
 // fib is an operation that queries the routing table.
+//
+// +stateify savable
 type fib struct {
 	result  int
 	flags   uint32

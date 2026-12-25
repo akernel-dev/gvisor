@@ -30,6 +30,8 @@ import (
 // value and breaks (by setting the verdict register to NFT_BREAK) from the rule
 // if the comparison is false.
 // Note: comparison operations are not supported for the verdict register.
+//
+// +stateify savable
 type comparison struct {
 	data    []byte // Data to compare the source register to.
 	sregIdx int    // Index of the source register in registerSet.data.

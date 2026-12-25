@@ -109,3 +109,13 @@ func (s *Stack) afterLoad(context.Context) {
 		s.preservedNICs = make(map[tcpip.NICID]*nic)
 	}
 }
+
+// saveNftables is invoked by stateify.
+func (s *Stack) saveNftables() *NFTablesInterface {
+	return s.nftables.Load()
+}
+
+// loadNftables is invoked by stateify.
+func (s *Stack) loadNftables(_ context.Context, nft *NFTablesInterface) {
+	s.nftables.Store(nft)
+}

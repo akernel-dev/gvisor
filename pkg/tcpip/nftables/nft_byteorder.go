@@ -25,6 +25,8 @@ import (
 
 // byteorder is an operation that performs byte order operations on a register.
 // Note: byteorder operations are not supported for the verdict register.
+//
+// +stateify savable
 type byteorder struct {
 	sregIdx int         // Index of the source register in registerSet.data.
 	dregIdx int         // Index of the destination register in registerSet.data.

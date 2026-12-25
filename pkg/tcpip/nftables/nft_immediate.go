@@ -24,6 +24,8 @@ import (
 )
 
 // immediate is an operation that sets the data in a register.
+//
+// +stateify savable
 type immediate struct {
 	dregIdx  int     // Index of the destination register in registerSet.data.
 	dataType uint32  // Type of data in the register (NFT_DATA_VALUE or NFT_DATA_VERDICT).

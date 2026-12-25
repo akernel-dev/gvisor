@@ -109,7 +109,7 @@ func (nf *NFTables) evaluateNATBaseChains(pkt *stack.PacketBuffer, route *stack.
 	}
 	// Check if NAT has already been configured for this packet.
 	// If so, skip the evaluation of the NAT base chains.
-	if pkt.IsNATConfigured(natType) {
+	if pkt.IsNATConfigured(natType) || !pkt.CanConfigureNAT() {
 		return nil, true
 	}
 	baseChains, err := nf.getBaseChainsForEvaluation(family, hook, true /* natChains */)
@@ -151,11 +151,13 @@ func (nf *NFTables) evaluateNATBaseChains(pkt *stack.PacketBuffer, route *stack.
 
 // evaluateNAT evaluates then applies NAT to the packet.
 func (nf *NFTables) evaluateNAT(pkt *stack.PacketBuffer, route *stack.Route, hook stack.NFHook, family stack.AddressFamily, regs *registerSet) *syserr.AnnotatedError {
-	if !pkt.IsConnTrackConfigured() {
-		log.Warningf("ConnTrack should be configured before NAT")
+	// A legacy mapping wins when both backends are active. Reapplying it
+	// would rewrite the headers twice, including on reply packets.
+	if !pkt.IsConnTrackConfigured() || pkt.NATDone(stack.NfHookToNATType(hook)) {
 		return nil
 	}
 
+	prev := regs.verdict
 	err, natConfigured := nf.evaluateNATBaseChains(pkt, route, hook, family, regs)
 	if err != nil {
 		return err
@@ -167,7 +169,7 @@ func (nf *NFTables) evaluateNAT(pkt *stack.PacketBuffer, route *stack.Route, hoo
 	// Apply NAT to the packet;
 	// i.e. rewrite the packet headers and update the conntrack state.
 	_ = stack.NFTApplyNAT(pkt, hook, route)
-	regs.verdict.Code = VC(linux.NF_ACCEPT)
+	regs.verdict = prev
 	return nil
 }
 
@@ -189,7 +191,10 @@ func (nf *NFTables) getExtraEvaluators(family stack.AddressFamily, hook stack.NF
 			handle: func() *syserr.AnnotatedError {
 				switch hook {
 				case stack.NFPrerouting, stack.NFOutput:
-					nf.connTrack.GetConnAndUpdatePkt(pkt, hook == stack.NFOutput /* skipChecksumValidation */)
+					// Keep the tuple already attached by the legacy hook.
+					if !pkt.IsConnTrackConfigured() {
+						nf.connTrack.GetConnAndUpdatePkt(pkt, hook == stack.NFOutput /* skipChecksumValidation */)
+					}
 				case stack.NFInput, stack.NFPostrouting:
 					if !pkt.FinalizeConnTrack() {
 						return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, fmt.Sprintf("failed to finalize connTrack for packet: %v", pkt))
@@ -280,7 +285,6 @@ func (nf *NFTables) EvaluateHook(family stack.AddressFamily, hook stack.NFHook, 
 	if numBaseChains == 0 && numExtraHooks == 0 {
 		return Verdict{Code: VC(linux.NF_ACCEPT)}, nil
 	}
-	var lastEvaluatedChain *Chain
 	evalCtx := opEvalCtx{
 		pkt:      pkt,
 		route:    route,
@@ -305,7 +309,6 @@ func (nf *NFTables) EvaluateHook(family stack.AddressFamily, hook stack.NFHook, 
 			if err := bc.evaluate(&regs, evalCtx); err != nil {
 				return Verdict{}, err
 			}
-			lastEvaluatedChain = bc
 		}
 
 		// Terminates immediately on netfilter terminal verdicts.
@@ -314,19 +317,7 @@ func (nf *NFTables) EvaluateHook(family stack.AddressFamily, hook stack.NFHook, 
 		}
 	}
 
-	// Returns policy verdict of the last base chain evaluated if no terminal
-	// verdict was issued.
-	switch regs.Verdict().Code {
-	case VC(linux.NFT_CONTINUE), VC(linux.NFT_RETURN):
-		if lastEvaluatedChain != nil && lastEvaluatedChain.GetBaseChainInfo().PolicyDrop {
-			return Verdict{Code: VC(linux.NF_DROP)}, nil
-		}
-		return Verdict{Code: VC(linux.NF_ACCEPT)}, nil
-	case VC(linux.NF_ACCEPT):
-		return Verdict{Code: VC(linux.NF_ACCEPT)}, nil
-	}
-
-	panic(fmt.Sprintf("unexpected verdict from hook evaluation: %s", VerdictCodeToString(regs.Verdict().Code)))
+	return Verdict{Code: VC(linux.NF_ACCEPT)}, nil
 }
 
 // evaluateFromRule is a helper function for Chain.evaluate that evaluates the
@@ -399,7 +390,17 @@ func (c *Chain) evaluate(regs *registerSet, evalCtx opEvalCtx) *syserr.Annotated
 	if c.counter != nil {
 		c.counter.Add(1, uint64(evalCtx.pkt.Size()))
 	}
-	return c.evaluateFromRule(0, 0, regs, evalCtx)
+	if err := c.evaluateFromRule(0, 0, regs, evalCtx); err != nil {
+		return err
+	}
+	// Resolve each base chain's policy before the next chain or NAT hook.
+	if c.IsBaseChain() && c.baseChainInfo.PolicyDrop {
+		switch regs.verdict.Code {
+		case VC(linux.NFT_CONTINUE), VC(linux.NFT_RETURN):
+			regs.verdict = Verdict{Code: VC(linux.NF_DROP)}
+		}
+	}
+	return nil
 }
 
 // evaluate evaluates the rule on the given packet and register set, changing
@@ -457,7 +458,7 @@ func (nf *NFTables) PruneUnused() {
 	}
 }
 
-// CanCommitChains checks that all the new bounded chains are valid.
+// CanCommitChains checks bindings and hook compatibility before publishing the batch.
 // Ref: net/netfilter/nf_tables_api.c:nf_tables_commit()
 func (nf *NFTables) CanCommitChains(newChains []*Chain) *syserr.AnnotatedError {
 	for _, chain := range newChains {
@@ -469,6 +470,44 @@ func (nf *NFTables) CanCommitChains(newChains []*Chain) *syserr.AnnotatedError {
 		}
 		if chain.GetChainUse() > 1 {
 			return syserr.NewAnnotatedError(syserr.ErrBusy, "anonymous chain already in use")
+		}
+	}
+	// Validate after all rules have been added. A regular chain may be
+	// populated before or after its caller, and reachable from multiple hooks.
+	for _, filter := range nf.filters {
+		if filter == nil {
+			continue
+		}
+		for _, tab := range filter.tables {
+			for _, base := range tab.chains {
+				if base.IsBaseChain() {
+					if err := base.validateJumps(&opCompatCtx{chain: base}, make(map[*Chain]bool)); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (c *Chain) validateJumps(ctx *opCompatCtx, seen map[*Chain]bool) *syserr.AnnotatedError {
+	if seen[c] {
+		return nil
+	}
+	seen[c] = true
+	for _, rule := range c.rules {
+		for _, op := range rule.ops {
+			if c != ctx.chain {
+				if err := op.checkCompatibility(ctx); err != nil {
+					return err
+				}
+			}
+			if jump, next := isJumpOrGotoOperation(op); jump {
+				if err := next.validateJumps(ctx, seen); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil
@@ -832,12 +871,21 @@ func (nf *NFTables) addChainToCache(c *Chain) *syserr.AnnotatedError {
 	return nil
 }
 
+// Enabled reports whether the sentry runs nftables hooks.
+func (*NFTables) Enabled() bool { return IsNFTablesEnabled() }
+
 // InitConnTrackOnce initializes the conntrack.
 // No need to lock the mutex as each NFTables update
 // happens in a new copy of the NFTables struct.
 func (nf *NFTables) InitConnTrackOnce() {
-	if nf.connTrack == nil {
-		nf.connTrack, nf.connTrackReaper = stack.NewConnTrackWithReaper(nf.clock, &nf.rng, nil /* seed */)
+	if nf.connTrack != nil {
+		return
+	}
+	if nf.stack != nil {
+		nf.connTrack = nf.stack.IPTables().ConnTrack()
+	} else {
+		// Standalone interpreters have no network stack.
+		nf.connTrack = stack.NewConnTrack(nf.clock, &nf.rng, nil /* seed */)
 	}
 }
 
@@ -845,6 +893,9 @@ func (nf *NFTables) InitConnTrackOnce() {
 func (nf *NFTables) GetConnTrack() *stack.ConnTrack {
 	return nf.connTrack
 }
+
+// NATEnabled reports whether this ruleset runs NAT hooks.
+func (nf *NFTables) NATEnabled() bool { return nf.natEnabled }
 
 // SetNATState sets the NAT state of the NFTables object.
 // Every new connection needs to go through the NAT configuration
@@ -1593,6 +1644,14 @@ func (r *Rule) AddOpFromExprInfo(nf *NFTables, tab *Table, exprInfo ExprInfo) *s
 		if op, err = initCT(tab, exprInfo); err != nil {
 			return err
 		}
+	case OpTypeRedir:
+		if op, err = initRedirOp(tab, exprInfo); err != nil {
+			return err
+		}
+	case OpTypeReject:
+		if op, err = initRejectOp(tab, exprInfo); err != nil {
+			return err
+		}
 	case OpTypeMasq:
 		if op, err = initMasqOp(tab, exprInfo); err != nil {
 			return err
@@ -1610,8 +1669,8 @@ func (r *Rule) AddOpFromExprInfo(nf *NFTables, tab *Table, exprInfo ExprInfo) *s
 		return syserr.NewAnnotatedError(syserr.ErrNoFileOrDir, fmt.Sprintf("unknown expression type not found: %s", exprInfo.ExprName))
 	}
 
-	if exprOpType == OpTypeCT || exprOpType == OpTypeNAT || exprOpType == OpTypeMasq || exprOpType == OpTypeMatch || exprOpType == OpTypeTarget {
-		// NAT, Masq, and xtables operations require connection tracking.
+	switch exprOpType {
+	case OpTypeCT, OpTypeNAT, OpTypeMasq, OpTypeRedir, OpTypeMatch, OpTypeTarget:
 		nf.InitConnTrackOnce()
 	}
 

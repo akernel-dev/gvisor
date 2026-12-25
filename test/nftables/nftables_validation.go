@@ -31,6 +31,7 @@ import (
 
 // Add test cases here.
 var validationTests = []TestCase{
+	&preroutingReject{},
 	&JumpAndDropAll{},
 	&tcpDNAT{},
 	&tcpSNAT{},
@@ -1655,4 +1656,44 @@ func (*deletionTest) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) erro
 
 func (*deletionTest) Timeout() time.Duration {
 	return 60 * time.Second
+}
+
+// preroutingReject verifies that REJECT returns ICMP port unreachable.
+type preroutingReject struct{ localCase }
+
+func (*preroutingReject) Name() string { return "preroutingReject" }
+
+func (*preroutingReject) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+	family := "ip"
+	if ipv6 {
+		family = "ip6"
+	}
+	// Drop at INPUT so a closed UDP port cannot generate the expected ICMP.
+	if err := nftCmd([]string{fmt.Sprintf(`table %s test {
+		chain pre { type filter hook prerouting priority 0; udp dport %d reject; }
+		chain in { type filter hook input priority 0; udp dport %d drop; }
+	}`, family, dropPort, dropPort)}); err != nil {
+		return err
+	}
+	return netutils.SendUDPLoop(ctx, ip, acceptPort, ipv6)
+}
+
+func (*preroutingReject) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+	// Wait for the container to install both chains.
+	if err := netutils.ListenUDP(ctx, acceptPort, ipv6); err != nil {
+		return err
+	}
+	conn, err := net.DialUDP(netutils.UDPNetwork(ipv6), nil, &net.UDPAddr{IP: ip, Port: dropPort})
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte{1}); err != nil {
+		return err
+	}
+	conn.SetReadDeadline(time.Now().Add(NegativeTimeout))
+	if _, err := conn.Read([]byte{0}); !errors.Is(err, syscall.ECONNREFUSED) {
+		return fmt.Errorf("UDP read got %v, want ECONNREFUSED", err)
+	}
+	return nil
 }

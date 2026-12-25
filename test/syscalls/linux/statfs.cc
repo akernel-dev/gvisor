@@ -54,6 +54,17 @@ TEST(StatfsTest, TempPath) {
   EXPECT_GT(st.f_namelen, 0);
 }
 
+// TEST_TMPDIR has its own tmpfs even when the root mount uses overlayfs.
+TEST(StatfsTest, OverlayRootInodes) {
+  SKIP_IF(GvisorPlatform() == Platform::kNative);
+  struct statfs st;
+  ASSERT_THAT(statfs("/", &st), SyscallSucceeds());
+  SKIP_IF(st.f_type != OVERLAYFS_SUPER_MAGIC);
+  EXPECT_GT(st.f_files, 0);
+  EXPECT_GT(st.f_ffree, 0);
+  EXPECT_LE(st.f_ffree, st.f_files);
+}
+
 TEST(StatfsTest, InternalDevShm) {
   struct statfs st;
   EXPECT_THAT(statfs("/dev/shm", &st), SyscallSucceeds());
@@ -137,6 +148,38 @@ TEST(FstatfsTest, BlocksFree) {
   EXPECT_THAT(statfs(dir.c_str(), &st_after), SyscallSucceeds());
   EXPECT_GT(st_before.f_bfree, st_after.f_bfree);
   EXPECT_GT(st_before.f_bavail, st_after.f_bavail);
+}
+
+// Tests that the number of inodes reported by statfs(2) is non-zero and
+// updates appropriately when files are created and unlinked on tmpfs and
+// overlayfs.
+TEST(FstatfsTest, FilesFree) {
+  // This test relies on the test being the only user of the filesystem, which
+  // is not feasible outside of a sandbox.
+  SKIP_IF(GvisorPlatform() == Platform::kNative);
+
+  const std::string file_path = NewTempAbsPath();
+  const std::string dir = std::string(Dirname(file_path));
+  struct statfs st_before;
+  ASSERT_THAT(statfs(dir.c_str(), &st_before), SyscallSucceeds());
+  SKIP_IF(st_before.f_type != TMPFS_MAGIC &&
+          st_before.f_type != OVERLAYFS_SUPER_MAGIC);
+
+  EXPECT_GT(st_before.f_files, 0);
+  EXPECT_GT(st_before.f_ffree, 0);
+  EXPECT_LE(st_before.f_ffree, st_before.f_files);
+
+  ASSERT_NO_ERRNO(CreateWithContents(file_path, "abcd"));
+  struct statfs st_after;
+  ASSERT_THAT(statfs(dir.c_str(), &st_after), SyscallSucceeds());
+  EXPECT_EQ(st_after.f_files, st_before.f_files);
+  EXPECT_GT(st_before.f_ffree, st_after.f_ffree);
+
+  ASSERT_THAT(unlink(file_path.c_str()), SyscallSucceeds());
+  struct statfs st_unlinked;
+  ASSERT_THAT(statfs(dir.c_str(), &st_unlinked), SyscallSucceeds());
+  EXPECT_EQ(st_unlinked.f_files, st_before.f_files);
+  EXPECT_GT(st_unlinked.f_ffree, st_after.f_ffree);
 }
 
 }  // namespace

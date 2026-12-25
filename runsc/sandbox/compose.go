@@ -261,30 +261,76 @@ func (c *imageCopier) root(dst, local *os.File, e *checkpoint.FilestoreSidecarEn
 	return c.composeRoot(dst, local, e, head)
 }
 
+// rootBase selects a copy source for bytes whose logical value comes from
+// the lazy origin. The previously published root has the same value only
+// within its old size and outside its old upper, including owned holes.
+type rootBase struct {
+	origin, published *os.File
+	size              int64
+	owned             []checkpoint.FilestoreExtent
+}
+
+func previousRoot(head *boot.CheckpointHead) (rootBase, error) {
+	var b rootBase
+	if head.Origin {
+		b.origin = head.Files[len(head.Files)-1]
+	}
+	if !head.Frozen {
+		// First save after restore, or replay without the previous upper.
+		return b, nil
+	}
+	prev, err := readFrozen(head.Files[3])
+	if err != nil {
+		return b, err
+	}
+	if prev == nil {
+		return b, fmt.Errorf("missing previous root manifest")
+	}
+	b.published = head.Files[1]
+	b.size = int64(prev.SizeBytes)
+	b.owned, err = owned(prev, b.origin, 0)
+	return b, err
+}
+
+// copyGap consumes ascending intervals. Prefer this sandbox's complete head
+// over the shared origin, without changing the Sentry's lazy read descriptor.
+func (b *rootBase) copyGap(c *imageCopier, dst *os.File, start, end int64) error {
+	for start < end {
+		src, limit := b.origin, end
+		if start < b.size {
+			src, limit = b.published, min(end, b.size)
+			for len(b.owned) > 0 && b.owned[0].Offset+b.owned[0].Length <= start {
+				b.owned = b.owned[1:]
+			}
+			if len(b.owned) > 0 {
+				r := b.owned[0]
+				if start < r.Offset {
+					limit = min(limit, r.Offset)
+				} else {
+					src, limit = b.origin, min(limit, r.Offset+r.Length)
+				}
+			}
+		}
+		if err := c.copyAt(dst, src, start, start, limit-start); err != nil {
+			return err
+		}
+		start = limit
+	}
+	return nil
+}
+
 func (c *imageCopier) composeRoot(dst, local *os.File, e *checkpoint.FilestoreSidecarEntry, head *boot.CheckpointHead) error {
 	size := int64(e.SizeBytes)
-	var origin *os.File
-	if head.Origin {
-		origin = head.Files[len(head.Files)-1]
-	}
-	ranges, err := owned(e, origin, c.originalInode)
+	base, err := previousRoot(head)
 	if err != nil {
 		return err
 	}
-	var previous []checkpoint.FilestoreExtent
-	if head.Frozen {
-		prev, err := readFrozen(head.Files[3])
-		if err != nil {
-			return err
-		}
-		if prev == nil {
-			return fmt.Errorf("missing previous root manifest")
-		}
-		previous, err = owned(prev, origin, 0)
-		if err != nil {
-			return err
-		}
+	ranges, err := owned(e, base.origin, c.originalInode)
+	if err != nil {
+		return err
 	}
+	// The gap and upper walks have independent cursors over the same map.
+	previous := base.owned
 	if err := dst.Truncate(size); err != nil {
 		return err
 	}
@@ -298,7 +344,7 @@ func (c *imageCopier) composeRoot(dst, local *os.File, e *checkpoint.FilestoreSi
 			r := remaining[0]
 			lo, hi := max(pos, r.Offset), min(end, r.Offset+r.Length)
 			if lo < hi {
-				if err := c.copyAt(dst, origin, lo, lo, hi-lo); err != nil {
+				if err := base.copyGap(c, dst, lo, hi); err != nil {
 					return err
 				}
 				c.recordData(lo, hi)

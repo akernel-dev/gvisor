@@ -43,9 +43,14 @@ func prepareStop(work string, head *boot.CheckpointHead, gen string, sources []s
 		intent.OriginInode = sources[len(sources)-1].Reader.Ino
 	}
 	if sources == nil && head.Origin {
-		origin := head.Files[len(head.Files)-1]
+		// Stage an exact origin for standalone replay, using the private
+		// generation for every range proven identical to the origin.
+		base, err := previousRoot(head)
+		if err != nil {
+			return err
+		}
 		var st unix.Stat_t
-		if err := unix.Fstat(int(origin.Fd()), &st); err != nil {
+		if err := unix.Fstat(int(base.origin.Fd()), &st); err != nil {
 			return err
 		}
 		if st.Ino == 0 {
@@ -57,7 +62,7 @@ func prepareStop(work string, head *boot.CheckpointHead, gen string, sources []s
 				return err
 			}
 			for _, r := range head.OriginData {
-				if err := c.copyAt(dst, origin, r.Offset, r.Offset, r.Length); err != nil {
+				if err := base.copyGap(&c, dst, r.Offset, r.Offset+r.Length); err != nil {
 					return err
 				}
 			}

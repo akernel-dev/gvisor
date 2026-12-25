@@ -100,6 +100,108 @@ func TestRootOwnedHole(t *testing.T) {
 	}
 }
 
+func TestRootCopySourceAfterLazyRestore(t *testing.T) {
+	const page = 4096
+	base := bytes.Repeat([]byte{7}, 6*page)
+	origin := testImageFile(t, base)
+	var st unix.Stat_t
+	if err := unix.Fstat(int(origin.Fd()), &st); err != nil {
+		t.Fatal(err)
+	}
+	fingerprint := func(f *os.File) string {
+		t.Helper()
+		fp, err := checkpoint.FingerprintFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fp
+	}
+	entry := func(data []byte, local ...checkpoint.FilestoreExtent) checkpoint.FilestoreSidecarEntry {
+		return checkpoint.FilestoreSidecarEntry{
+			File: "filestore-0", ResourcePath: "/", SizeBytes: uint64(len(data)),
+			Fingerprint: fingerprint(testImageFile(t, data)),
+			Delta: &checkpoint.FilestoreDelta{Frozen: &checkpoint.FrozenLayer{
+				SnapshotID: "frozen", BaseInode: st.Ino, BaseSize: st.Size,
+				BaseFingerprint: fingerprint(origin), LocalRanges: local,
+			}},
+		}
+	}
+	// The previous upper owns one data page and one cleared page.
+	old := bytes.Clone(base)
+	old[page] = 42
+	clear(old[3*page : 4*page])
+	upper := testImageFile(t, nil)
+	if err := upper.Truncate(st.Size); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := upper.WriteAt(old[page:2*page], page); err != nil {
+		t.Fatal(err)
+	}
+	data := checkpoint.FilestoreExtent{Offset: page, Length: page}
+	hole := checkpoint.FilestoreExtent{Offset: 3 * page, Length: page}
+	head := boot.CheckpointHead{
+		Root: true, Frozen: true, Origin: true,
+		Generation: "G1", OriginGeneration: "G0",
+		OriginData: []checkpoint.FilestoreExtent{{Length: st.Size}},
+	}
+	setHead := func(image []byte) {
+		t.Helper()
+		side, err := checkpoint.MarshalFilestoreSidecar([]checkpoint.FilestoreSidecarEntry{entry(image, data, hole)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		head.Files = []*os.File{testImageFile(t, nil), testImageFile(t, image), upper, testImageFile(t, side), origin}
+	}
+	setHead(old)
+	check := func(path string, want []byte) {
+		t.Helper()
+		got, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("incorrect root %s: %v", path, err)
+		}
+	}
+	t.Run("head-for-all-shared-gaps", func(t *testing.T) {
+		// The origin remains readable for validation, but any attempt to
+		// copy from its publication alias will fail with a short read.
+		c := imageCopier{stats: &copyStats{}, sources: map[*os.File]*os.File{origin: testImageFile(t, nil)}}
+		next := bytes.Clone(old)
+		next[page]++
+		cur := testImageFile(t, nil)
+		if err := cur.Truncate(st.Size); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cur.WriteAt(next[page:2*page], page); err != nil {
+			t.Fatal(err)
+		}
+		dst := testImageFile(t, nil)
+		e := entry(next, data, hole)
+		if err := c.root(dst, cur, &e, &head); err != nil {
+			t.Fatal(err)
+		}
+		check(dst.Name(), next)
+		if c.stats.RootInherited != 4*page || c.stats.RootWritten != page {
+			t.Fatalf("unexpected source accounting: %+v", c.stats)
+		}
+	})
+	t.Run("old-ownership-and-growth", func(t *testing.T) {
+		// G1 was shorter. Neither its private data, its cleared page nor
+		// its missing tail can supply the original bytes.
+		setHead(old[:5*page])
+		dst := testImageFile(t, nil)
+		e := entry(base)
+		c := imageCopier{stats: &copyStats{}}
+		if err := c.root(dst, testImageFile(t, make([]byte, len(base))), &e, &head); err != nil {
+			t.Fatal(err)
+		}
+		check(dst.Name(), base)
+		work := t.TempDir()
+		if err := prepareStop(work, &head, "G2", nil); err != nil {
+			t.Fatal(err)
+		}
+		check(filepath.Join(work, "origin"), base)
+	})
+}
+
 func TestAutomaticPrivateNames(t *testing.T) {
 	src := testImageFile(t, []byte("live"))
 	pin := filepath.Join(t.TempDir(), "pin")

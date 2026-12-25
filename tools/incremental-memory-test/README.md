@@ -68,13 +68,19 @@ saves before changing binaries. Ordinary full checkpoints stay the default.
 An online error before durable publication leaves the previous head valid.
 An ambiguous commit reply can require the provider to retain both candidates.
 Only the Sentry selects the next head. A stopping capture has no Sentry
-after exit. Without a provider it may have to copy the main RAM stream and
-allocated origin ranges locally **before** stopping. With a retention
+after exit. Without a provider, runsc first tries to hard-link the open
+parent pages and original filestore into the private recovery directory.
+Replay checks the retained device, inode and size. When an input is already
+unlinked, crosses mounts or does not support links, runsc copies the
+required bytes locally **before** stopping. With a retention
 provider it persists source identities and reopens validated descriptors
 on retry. This distinction affects stopping latency and cold reads.
 
-An online save consumes the private filestore manifest directly. Only the
-complete image needs durable publication. A stopping save instead persists
+An online save consumes the private filestore manifest directly. Each
+sandbox has its own online scratch directory. If the CLI exits abruptly,
+the next save or root sandbox deletion reclaims that directory under the
+existing state lock. Never sweep a shared scratch root by age or name.
+Only the complete image needs durable publication. A stopping save persists
 the inputs and arms an intent immediately before issuing the save RPC.
 A retry can discard an interrupted preparation with no intent and only
 empty capture files. Once armed, an interrupted request may already have
@@ -83,6 +89,15 @@ and captured files, or verifies an already published image, before removing
 the workspace. A retry after rename checks the manifest and member sizes at the publication path even when the provider supplies an open verification directory. If the CLI dies between arming the intent and dispatch,
 missing receipts leave the outcome uncertain. Preserve the workspace for
 inspection. Retrying never sends a second save in this state.
+
+For a fragmented writable layer, runsc walks both frozen extent maps in
+batches. Unavailable or uncertain mappings fall back to byte comparison.
+After resume, a range copy can span small local changes between inherited
+regions from the same source. The writer overlays every such change before
+verification and never bridges a hole. If range copying is unavailable,
+buffered reads fetch only the required ranges. The manifest counts
+`root_inherited` as final logical bytes and `range_copied` as actual bytes
+copied, including any that local writes subsequently replace.
 
 The separate `checkpoint --resume-publish` command applies only to full
 checkpoints with explicitly managed mounts. It rejects incremental captures

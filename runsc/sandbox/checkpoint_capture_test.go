@@ -1019,6 +1019,33 @@ func TestCheckpointRejectsConflictingRetention(t *testing.T) {
 	}
 }
 
+func TestDestroyRemovesOnlyOwnOnlineCapture(t *testing.T) {
+	root := t.TempDir()
+	sb := Sandbox{ID: "same", CheckpointWork: root, CheckpointRecovery: filepath.Join(root, ".runsc-stop-old")}
+	next := Sandbox{ID: sb.ID, CheckpointWork: root, CheckpointRecovery: filepath.Join(root, ".runsc-stop-new")}
+	for _, dir := range []string{sb.onlineCaptureDir(), sb.CheckpointRecovery, next.onlineCaptureDir()} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "intent"), []byte("keep"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if err := sb.destroy(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(sb.onlineCaptureDir()); !os.IsNotExist(err) {
+		t.Fatalf("online capture left after destroy: %v", err)
+	}
+	for _, dir := range []string{sb.CheckpointRecovery, next.onlineCaptureDir()} {
+		if b, err := os.ReadFile(filepath.Join(dir, "intent")); err != nil || string(b) != "keep" {
+			t.Fatalf("lost %q: %q, %v", dir, b, err)
+		}
+	}
+}
+
 func TestAutomaticCheckpointFailureOwnership(t *testing.T) {
 	for _, stopping := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stopping=%t", stopping), func(t *testing.T) {
@@ -1033,6 +1060,15 @@ func TestAutomaticCheckpointFailureOwnership(t *testing.T) {
 			})
 			sb.CheckpointWork = work
 			sb.CheckpointRecovery = filepath.Join(work, "recovery")
+			// Simulate a previous online CLI dying with a Sentry FD still open.
+			if err := os.Mkdir(sb.onlineCaptureDir(), 0700); err != nil {
+				t.Fatal(err)
+			}
+			stale, err := os.Create(filepath.Join(sb.onlineCaptureDir(), "capture"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stale.Close()
 			opts := CheckpointOpts{Compression: "none", Resume: !stopping}
 			var saves, discards int
 			var generation string

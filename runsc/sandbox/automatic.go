@@ -118,6 +118,13 @@ func (s *Sandbox) automaticCheckpoint(conf *config.Config, cid, path string, opt
 	var originalInode uint64
 	var receipts []sourceBinding
 	var aliases map[*os.File]*os.File
+	// The root state lock excludes other publishers. A killed online CLI
+	// may have left scratch behind. The Sentry only holds open descriptors,
+	// so unlink the old inodes and never truncate them in place.
+	online := s.onlineCaptureDir()
+	if err := os.RemoveAll(online); err != nil {
+		return fmt.Errorf("clean previous online capture: %w", err)
+	}
 	intent, err := pendingStop(work)
 	if err != nil {
 		return err
@@ -164,11 +171,9 @@ func (s *Sandbox) automaticCheckpoint(conf *config.Config, cid, path string, opt
 			return fmt.Errorf("checkpoint mounts changed")
 		}
 		if opts.Resume {
-			work, err = os.MkdirTemp(s.CheckpointWork, ".runsc-capture-")
-		} else {
-			err = os.Mkdir(work, 0700)
+			work = online
 		}
-		if err != nil {
+		if err := os.Mkdir(work, 0700); err != nil {
 			return err
 		}
 	}

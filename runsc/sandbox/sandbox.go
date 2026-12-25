@@ -1786,6 +1786,14 @@ func (s *Sandbox) IsRootContainer(cid string) bool {
 	return s.ID == cid
 }
 
+// onlineCaptureDir reuses the instance nonce from the persisted recovery
+// path. The two directories are siblings so deleting scratch can never
+// discard a stopping capture, even after a CLI restart or container ID reuse.
+func (s *Sandbox) onlineCaptureDir() string {
+	nonce := strings.TrimPrefix(filepath.Base(s.CheckpointRecovery), ".runsc-stop-")
+	return filepath.Join(s.CheckpointWork, ".runsc-capture-"+nonce)
+}
+
 // Destroy frees all resources associated with the sandbox. It fails fast and
 // is idempotent.
 func (s *Sandbox) destroy() error {
@@ -1808,10 +1816,14 @@ func (s *Sandbox) destroy() error {
 		}
 	}
 
-	if s.CheckpointPins != "" {
-		return os.RemoveAll(s.CheckpointPins)
+	var err error
+	if s.CheckpointRecovery != "" {
+		err = os.RemoveAll(s.onlineCaptureDir())
 	}
-	return nil
+	if s.CheckpointPins != "" {
+		err = errors.Join(err, os.RemoveAll(s.CheckpointPins))
+	}
+	return err
 }
 
 // SignalContainer sends the signal to a container in the sandbox. If all is

@@ -12,8 +12,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Linux uapi/linux/fiemap.h. Query a bounded prefix of each frozen local
-// upper. Unmapped tails and unrecognized layouts use ordinary comparison.
+// Linux uapi/linux/fiemap.h.
 const (
 	fsIOCFiemap  = 0xc020660b
 	fiemapSync   = 1
@@ -28,26 +27,39 @@ type frozenExtent struct {
 	_                         [3]uint32
 }
 
-func frozenMap(f *os.File) []frozenExtent {
+type nextExtent func() (frozenExtent, bool)
+
+// Walk a frozen file one batch at a time. Sync the immutable inode only on
+// the first query. A failed or malformed batch leaves the rest to comparison.
+func frozenMap(f *os.File) nextExtent {
 	var m struct {
 		Start, Length                  uint64
 		Flags, Mapped, Count, Reserved uint32
 		Extents                        [512]frozenExtent
 	}
-	m.Length, m.Flags, m.Count = math.MaxUint64, fiemapSync, uint32(len(m.Extents))
-	_, _, errno := unix.Syscall(unix.SYS_IOCTL, f.Fd(), fsIOCFiemap, uintptr(unsafe.Pointer(&m)))
-	runtime.KeepAlive(f)
-	if errno != 0 || m.Mapped > m.Count || m.Mapped > uint32(len(m.Extents)) {
-		return nil
-	}
-	var end uint64
-	for _, e := range m.Extents[:m.Mapped] {
-		if e.Length == 0 || e.Logical < end || e.Length > math.MaxInt64 || e.Logical > math.MaxInt64-e.Length || e.Physical > math.MaxUint64-e.Length {
-			return nil
+	m.Flags, m.Count = fiemapSync, uint32(len(m.Extents))
+	var index uint32
+	return func() (frozenExtent, bool) {
+		if index == m.Mapped {
+			if index != 0 && m.Extents[index-1].Flags&extentLast != 0 {
+				return frozenExtent{}, false
+			}
+			m.Length, m.Mapped = math.MaxUint64-m.Start, 0
+			_, _, errno := unix.Syscall(unix.SYS_IOCTL, f.Fd(), fsIOCFiemap, uintptr(unsafe.Pointer(&m)))
+			runtime.KeepAlive(f)
+			if errno != 0 || m.Mapped == 0 || m.Mapped > uint32(len(m.Extents)) {
+				return frozenExtent{}, false
+			}
+			index, m.Flags = 0, 0
 		}
-		end = e.Logical + e.Length
+		e := m.Extents[index]
+		if e.Length == 0 || e.Logical < m.Start || e.Length > math.MaxInt64 || e.Logical > math.MaxInt64-e.Length || e.Physical > math.MaxUint64-e.Length {
+			return frozenExtent{}, false
+		}
+		index++
+		m.Start = e.Logical + e.Length
+		return e, true
 	}
-	return m.Extents[:m.Mapped]
 }
 
 // Only compare immutable local snapshots on the same device. Never query
@@ -65,21 +77,26 @@ type frozenSpan struct{ start, end int64 }
 // Only an explicit shared, written extent at the same physical offset
 // proves equality. Holes, unwritten blocks, inline data, delayed allocation
 // and unknown flags never constitute evidence of inheritance.
-func intersectFrozen(a, b []frozenExtent) []frozenSpan {
+func intersectFrozen(a, b nextExtent) []frozenSpan {
 	var spans []frozenSpan
-	for len(a) > 0 && len(b) > 0 {
-		x, y := a[0], b[0]
+	x, moreA := a()
+	y, moreB := b()
+	for moreA && moreB {
 		xe, ye := x.Logical+x.Length, y.Logical+y.Length
 		lo, hi := max(x.Logical, y.Logical), min(xe, ye)
 		if lo < hi && x.Flags&^extentLast == extentShared && y.Flags&^extentLast == extentShared &&
 			x.Physical != 0 && y.Physical != 0 && x.Physical+(lo-x.Logical) == y.Physical+(lo-y.Logical) {
-			spans = append(spans, frozenSpan{int64(lo), int64(hi)})
+			if n := len(spans); n > 0 && spans[n-1].end == int64(lo) {
+				spans[n-1].end = int64(hi)
+			} else {
+				spans = append(spans, frozenSpan{int64(lo), int64(hi)})
+			}
 		}
 		if xe <= ye {
-			a = a[1:]
+			x, moreA = a()
 		}
 		if ye <= xe {
-			b = b[1:]
+			y, moreB = b()
 		}
 	}
 	return spans

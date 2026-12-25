@@ -244,22 +244,59 @@ func TestOneChangedPageInDenseUpper(t *testing.T) {
 	}
 }
 
+func TestFrozenMapAcrossBatches(t *testing.T) {
+	// Force holes between written pages, even with contiguous allocation.
+	const stride = 128 << 10
+	f := testImageFile(t, nil)
+	written := 0
+	for _, count := range []int{511, 512, 513, 1025} {
+		for ; written < count; written++ {
+			if _, err := f.WriteAt([]byte{1}, int64(written*stride)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		next := frozenMap(f)
+		seen := 0
+		for e, ok := next(); ok; e, ok = next() {
+			if e.Logical <= uint64(seen*stride) && uint64(seen*stride) < e.Logical+e.Length {
+				seen++
+			}
+		}
+		if count == 511 && seen == 0 {
+			t.Skip("FIEMAP unavailable")
+		}
+		if seen != count {
+			t.Fatalf("FIEMAP covered %d of %d separated writes", seen, count)
+		}
+	}
+}
+
 func TestIntersectFrozen(t *testing.T) {
+	cursor := func(extents []frozenExtent) nextExtent {
+		return func() (frozenExtent, bool) {
+			if len(extents) == 0 {
+				return frozenExtent{}, false
+			}
+			e := extents[0]
+			extents = extents[1:]
+			return e, true
+		}
+	}
 	a := []frozenExtent{{Logical: 0, Physical: 8192, Length: 16384, Flags: extentShared | extentLast}}
 	b := []frozenExtent{{Logical: 4096, Physical: 12288, Length: 4096, Flags: extentShared}, {Logical: 8192, Physical: 32768, Length: 4096, Flags: extentShared}, {Logical: 12288, Physical: 20480, Length: 4096, Flags: extentShared | extentLast}}
-	found := intersectFrozen(a, b)
+	found := intersectFrozen(cursor(a), cursor(b))
 	if len(found) != 2 || found[0] != (frozenSpan{4096, 8192}) || found[1] != (frozenSpan{12288, 16384}) {
 		t.Fatalf("intersection: %v", found)
 	}
 	for _, flags := range []uint32{0, extentLast, extentShared | 0x800, extentShared | 0x2, extentShared | 0x80000000} {
 		a[0].Flags = flags
-		if len(intersectFrozen(a, b)) != 0 || len(intersectFrozen(b, a)) != 0 {
+		if len(intersectFrozen(cursor(a), cursor(b))) != 0 || len(intersectFrozen(cursor(b), cursor(a))) != 0 {
 			t.Errorf("accepted flags %#x", flags)
 		}
 	}
 	a[0].Flags = extentShared
 	a[0].Physical = 0
-	if len(intersectFrozen(a, a)) != 0 {
+	if len(intersectFrozen(cursor(a), cursor(a))) != 0 {
 		t.Error("accepted missing physical address")
 	}
 }

@@ -42,6 +42,7 @@ type CheckpointOpts struct {
 	CopySources string
 	// automatic delays epoch commit until the complete image is installed.
 	automatic                 bool
+	onlinePages               *os.File
 	stopDir                   string // private intent to arm immediately before a stopping RPC
 	generation, parent        string
 	Compression               statefile.CompressionLevel
@@ -192,7 +193,7 @@ func (s *Sandbox) capture(conf *config.Config, cid, imagePath string, opts Check
 		}
 	}()
 
-	if err := localArtifacts.addImage(&opt, opts.Direct); err != nil {
+	if err := localArtifacts.addImage(&opt, opts.Direct, opts.onlinePages); err != nil {
 		return err
 	}
 	if opts.FilestoreSnapshotDir != "" {

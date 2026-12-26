@@ -74,6 +74,7 @@ func TestIncrementalCheckpointPolicy(t *testing.T) {
 	}
 	for _, override := range []func(*Config){
 		func(c *Config) { c.Platform = "kvm" },
+		func(c *Config) { c.CheckpointPageDir = "relative" },
 		func(c *Config) { c.NVProxy = true },
 		func(c *Config) { c.TPUProxy = true },
 		func(c *Config) { c.RDMAProxy = true },

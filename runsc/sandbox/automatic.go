@@ -207,13 +207,21 @@ func (s *Sandbox) automaticCheckpoint(conf *config.Config, cid, path string, opt
 		if _, err := ResumeCheckpointPublish(raw, opts); err != nil {
 			return fmt.Errorf("verify stopping checkpoint at %s: %w", work, err)
 		}
-	} else if err := s.captureAutomatic(conf, cid, work, &opts, receipts, &head, state); err != nil {
-		return err
+	} else {
+		if err := opts.openOnlinePages(s.CheckpointPageDir, head.Generation); err != nil {
+			return err
+		}
+		if opts.onlinePages != nil {
+			defer opts.onlinePages.Close()
+		}
+		if err := s.captureAutomatic(conf, cid, work, &opts, receipts, &head, state); err != nil {
+			return err
+		}
 	}
 	im := imageManifest{Version: 1, Generation: opts.generation}
 	var next boot.CheckpointHead
 	defer next.Close()
-	if err := assembleImage(out, raw, frozen, &head, &im, &next, originalInode, aliases, provider.VerifyDirFD, opts.Resume); err != nil {
+	if err := opts.assembleImage(out, raw, frozen, &head, &im, &next, originalInode, aliases, provider.VerifyDirFD); err != nil {
 		return fmt.Errorf("compose checkpoint: %w", err)
 	}
 	if next.Root != (len(targets) != 0) || (next.Root && im.Root.ResourceContainer != targets[0].ContainerName) {
@@ -323,7 +331,21 @@ func syncImageDir(path string) error {
 	return d.Sync()
 }
 
-func assembleImage(out, raw, frozen string, head *boot.CheckpointHead, im *imageManifest, next *boot.CheckpointHead, originalInode uint64, aliases map[*os.File]*os.File, verifyDirFD int, disposable bool) error {
+// openOnlinePages keeps the optional scratch file private to this capture.
+// A stopping save must always keep its named, recoverable page stream.
+func (opts *CheckpointOpts) openOnlinePages(dir, parent string) error {
+	if dir == "" || !opts.Resume || opts.Direct || parent == "" {
+		return nil
+	}
+	fd, err := unix.Open(dir, unix.O_TMPFILE|unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
+	if err != nil {
+		return fmt.Errorf("opening temporary checkpoint pages in %q: %w", dir, err)
+	}
+	opts.onlinePages = os.NewFile(uintptr(fd), "online-pages")
+	return nil
+}
+
+func (opts *CheckpointOpts) assembleImage(out, raw, frozen string, head *boot.CheckpointHead, im *imageManifest, next *boot.CheckpointHead, originalInode uint64, aliases map[*os.File]*os.File, verifyDirFD int) error {
 	c := imageCopier{verifyDirFD: verifyDirFD, sources: aliases, stats: &im.Stats, originalInode: originalInode}
 	for name, size := range map[string]*int64{"checkpoint.img": &im.StateBytes, "pages_meta.img": &im.MetaBytes} {
 		src, err := os.Open(filepath.Join(raw, name))
@@ -345,16 +367,21 @@ func assembleImage(out, raw, frozen string, head *boot.CheckpointHead, im *image
 		return err
 	}
 	defer side.Close()
-	packed, err := os.Open(filepath.Join(raw, "pages.img"))
-	if err != nil {
-		return err
+	// Anonymous streams have no directory entry to move into the image.
+	packed := opts.onlinePages
+	canMove := opts.Resume && packed == nil
+	if packed == nil {
+		packed, err = os.Open(filepath.Join(raw, "pages.img"))
+		if err != nil {
+			return err
+		}
+		defer packed.Close()
 	}
-	defer packed.Close()
-	if err := c.pages(out, packed, side, head, im, disposable); err != nil {
+	if err := c.pages(out, packed, side, head, im, canMove); err != nil {
 		return err
 	}
 	sidecar := "filestores.json"
-	if disposable {
+	if opts.Resume {
 		sidecar += ".tmp"
 	}
 	rootSide, err := os.Open(filepath.Join(frozen, sidecar))

@@ -391,6 +391,10 @@ type Config struct {
 	// CheckpointMode selects standalone generation management for Systrap.
 	CheckpointMode string `flag:"checkpoint-mode"`
 
+	// CheckpointPageDir optionally stages disposable online incremental RAM
+	// in an operator-provisioned local directory supporting O_TMPFILE.
+	CheckpointPageDir string `flag:"checkpoint-page-dir"`
+
 	// CheckpointPinDir is an optional private root for retaining live files.
 	CheckpointPinDir string `flag:"checkpoint-pin-dir"`
 
@@ -617,6 +621,9 @@ func (c *Config) Validate() error {
 	}
 	if c.FilestoreLazyRestore == RestoreLazy && (c.Platform != "systrap" || c.FilestoreAdoptDir == "") {
 		return fmt.Errorf("lazy filestore adoption requires systrap and --filestore-adopt-dir")
+	}
+	if c.CheckpointPageDir != "" && !filepath.IsAbs(c.CheckpointPageDir) {
+		return fmt.Errorf("checkpoint-page-dir must be absolute")
 	}
 	if c.CheckpointPinDir != "" && !filepath.IsAbs(c.CheckpointPinDir) {
 		return fmt.Errorf("checkpoint-pin-dir must be absolute")

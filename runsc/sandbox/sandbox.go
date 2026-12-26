@@ -162,6 +162,9 @@ type Sandbox struct {
 	// CheckpointRecovery is the instance-private stopping capture directory.
 	CheckpointRecovery string `json:"checkpointRecovery,omitempty"`
 
+	// CheckpointPageDir is selected at creation and reused by later CLI calls.
+	CheckpointPageDir string `json:"checkpointPageDir,omitempty"`
+
 	// CheckpointWork is the private capture location for automatic mode.
 	CheckpointWork string `json:"checkpointWork,omitempty"`
 
@@ -378,6 +381,7 @@ func New(conf *config.Config, args *Args) (*Sandbox, error) {
 	}
 	if conf.IncrementalCheckpoints() {
 		s.CheckpointWork = conf.RootDir
+		s.CheckpointPageDir = conf.CheckpointPageDir
 		o := conf.GetOverlay2()
 		if m := o.RootOverlayMedium(); m.IsBackedByAnon() {
 			s.CheckpointWork = m.HostFileDir()

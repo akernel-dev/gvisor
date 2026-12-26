@@ -327,7 +327,7 @@ func createSaveFiles(path string, direct bool, compression statefile.Compression
 	}
 	defer files.close()
 	opt := control.SaveOpts{HavePagesFile: compression == statefile.CompressionLevelNone}
-	if err := files.addImage(&opt, direct); err != nil {
+	if err := files.addImage(&opt, direct, nil); err != nil {
 		opt.FilePayload.Close()
 		return nil, errors.Join(err, files.cleanup())
 	}
@@ -336,7 +336,7 @@ func createSaveFiles(path string, direct bool, compression statefile.Compression
 
 // addImage appends in RPC order. The caller owns every appended FD, even
 // on error, and rolls back the corresponding names with the whole capture.
-func (u *localUncommittedArtifacts) addImage(opt *control.SaveOpts, direct bool) error {
+func (u *localUncommittedArtifacts) addImage(opt *control.SaveOpts, direct bool, pages *os.File) error {
 	if opt.UseCheckpointGofer {
 		return nil
 	}
@@ -356,6 +356,15 @@ func (u *localUncommittedArtifacts) addImage(opt *control.SaveOpts, direct bool)
 		}
 	}
 	for _, name := range names {
+		if name == checkpointfiles.PagesFileName && pages != nil {
+			// The caller retains its descriptor until the composer finishes.
+			fd, err := unix.FcntlInt(pages.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+			if err != nil {
+				return err
+			}
+			opt.Files = append(opt.Files, os.NewFile(uintptr(fd), name))
+			continue
+		}
 		flags := unix.O_RDWR
 		if direct && name == checkpointfiles.PagesFileName {
 			flags |= unix.O_DIRECT

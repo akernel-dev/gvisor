@@ -38,6 +38,25 @@ Lazy reads stay on the immutable restore origin. When publishing a new root, run
 
 The default assumes open files survive unlink, including unlink from another storage client. Where that guarantee is unavailable, pass `--checkpoint-pin-dir=/shared/private` at launch and at restore. Use a private writable directory outside all public images and preferably on the same mount. The runtime retains private names for the origin and current head and removes them on deletion. A failed link due to unsupported links or device boundaries can require a private full copy. For a truly read-only restore mount, use the retention provider below. Do not place pin directories on that mount. Removing the private directory, replacing a mount, modifying a published inode or deleting a snapshot during restore violates this contract. A hard crash can leave temporary directories or private names requiring cleanup.
 
+### Temporary page storage
+
+An incremental sandbox can stage captured pages in a separate local
+directory. Set `--checkpoint-page-dir=/local/scratch` when creating the
+sandbox. Later checkpoint commands use the saved setting. Omit it to keep
+the normal capture location.
+
+Use a private, absolute path on a filesystem that supports `O_TMPFILE`.
+Keep it mounted for the lifetime of the sandbox. Only online saves with
+an existing baseline and buffered I/O use this anonymous file. The first
+full capture, stopping saves, retry material and the writable filesystem
+keep their usual locations. Publication still syncs the complete image.
+
+For a bounded tmpfs, budget for the combined captured bytes of overlapping
+saves, including those still assembling their images, and reserve memory
+for the running sandboxes. A heavily dirtied guest can approach a full
+capture. A missing directory or insufficient space can fail the save.
+The runtime does not retry an exhausted tmpfs on a different filesystem.
+
 ### Standalone verification
 
 Run on a disposable Linux test host with a static BusyBox and static C toolchain. `--work` and `--other` name existing directories. They may be on different mounts. The test checks the memory and writable layer after deleting the source, creating private branches, checkpointing before touching all pages, stopping and restoring again. Pass `--full` with a small disposable filesystem for publication failure and retry coverage. Pass `--fanout=32` for a separate comparison of fresh and one-shot pre-created sandboxes, including a first command and an explicit prefetch measurement.

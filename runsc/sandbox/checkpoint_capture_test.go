@@ -969,6 +969,38 @@ func TestCheckpointPreservesPreexistingManifestOnConflict(t *testing.T) {
 	}
 }
 
+func TestOnlinePageDirectory(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		opts CheckpointOpts
+		dir  string
+		head string
+	}{
+		{CheckpointOpts{}, dir, "G0"},
+		{CheckpointOpts{Resume: true, Direct: true}, dir, "G0"},
+		{CheckpointOpts{Resume: true}, dir, ""},
+		{CheckpointOpts{Resume: true}, "", "G0"},
+	} {
+		if err := tc.opts.openOnlinePages(tc.dir, tc.head); err != nil || tc.opts.onlinePages != nil {
+			t.Fatalf("unexpected scratch file or error for %q, %q: %v", tc.dir, tc.head, err)
+		}
+	}
+	opts := CheckpointOpts{Resume: true}
+	if err := opts.openOnlinePages(filepath.Join(dir, "missing"), "G0"); !errors.Is(err, unix.ENOENT) {
+		t.Fatalf("missing scratch directory: %v", err)
+	}
+	if err := opts.openOnlinePages(dir, "G0"); err != nil {
+		if errors.Is(err, unix.EOPNOTSUPP) {
+			t.Skip("O_TMPFILE unsupported")
+		}
+		t.Fatal(err)
+	}
+	defer opts.onlinePages.Close()
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Fatalf("scratch directory contains %v, err=%v", files, err)
+	}
+}
+
 func TestPrivateOnlineCaptureOnlyPublishesCompleteImage(t *testing.T) {
 	resetCheckpointTestHooks(t)
 	sb := startFakeCheckpointControlServer(t, &containerManager{
@@ -993,7 +1025,7 @@ func TestPrivateOnlineCaptureOnlyPublishesCompleteImage(t *testing.T) {
 		t.Fatalf("private capture: state=%+v, checkpointed=%t, err=%v", state, sb.Checkpointed, err)
 	}
 	im := imageManifest{Version: 1, Generation: opts.generation}
-	if err := assembleImage(out, filepath.Join(work, "capture"), filepath.Join(work, "frozen"), &head, &im, &next, 0, nil, 0, true); err != nil {
+	if err := opts.assembleImage(out, filepath.Join(work, "capture"), filepath.Join(work, "frozen"), &head, &im, &next, 0, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	if !next.Root || im.Root == nil || im.Root.Delta != nil {

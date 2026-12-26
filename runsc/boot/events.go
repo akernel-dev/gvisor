@@ -21,6 +21,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/control"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
 
@@ -100,7 +101,7 @@ type CPUUsage struct {
 	PerCPU []uint64 `json:"percpu,omitempty"`
 }
 
-func (cm *containerManager) readControlFile(file control.CgroupControlFile) (string, error) {
+func (cm *containerManager) readControlFile(k *kernel.Kernel, file control.CgroupControlFile) (string, error) {
 	var out control.CgroupsResults
 	args := control.CgroupsReadArgs{
 		Args: []control.CgroupsReadArg{
@@ -109,7 +110,7 @@ func (cm *containerManager) readControlFile(file control.CgroupControlFile) (str
 			},
 		},
 	}
-	cgroups := control.Cgroups{Kernel: cm.l.k}
+	cgroups := control.Cgroups{Kernel: k}
 	if err := cgroups.ReadControlFiles(&args, &out); err != nil {
 		return "", err
 	}
@@ -119,8 +120,8 @@ func (cm *containerManager) readControlFile(file control.CgroupControlFile) (str
 	return out.Results[0].Unpack()
 }
 
-func (cm *containerManager) getUsageFromCgroups(file control.CgroupControlFile) (uint64, error) {
-	val, err := cm.readControlFile(file)
+func (cm *containerManager) getUsageFromCgroups(k *kernel.Kernel, file control.CgroupControlFile) (uint64, error) {
+	val, err := cm.readControlFile(k, file)
 	if err != nil {
 		return 0, err
 	}
@@ -129,6 +130,16 @@ func (cm *containerManager) getUsageFromCgroups(file control.CgroupControlFile) 
 
 // Event gets the events from the container.
 func (cm *containerManager) Event(cid *string, out *EventOut) error {
+	// Hold restoreMu.RLock so Event never races with Restore/replaceKernel
+	// releasing the old kernel, while allowing concurrent Event calls.
+	cm.restoreMu.RLock()
+	defer cm.restoreMu.RUnlock()
+
+	k, err := cm.l.activeKernel()
+	if err != nil {
+		return err
+	}
+
 	*out = EventOut{
 		Event: Event{
 			ID:   *cid,
@@ -160,17 +171,17 @@ func (cm *containerManager) Event(cid *string, out *EventOut) error {
 		Path:       "/" + *cid,
 		Name:       "memory.usage_in_bytes",
 	}
-	if cm.l.k.Cgroup2FS().EverMounted() {
+	if k.Cgroup2FS().EverMounted() {
 		memFile.Name = "memory.current"
 	}
-	memUsage, err := cm.getUsageFromCgroups(memFile)
+	memUsage, err := cm.getUsageFromCgroups(k, memFile)
 	if err != nil {
 		// Cgroups is not installed or there was an error to get usage
 		// from the cgroups. Fall back to the old method of getting the
 		// usage from the sentry.
 		log.Warningf("could not get container memory usage from cgroups, error:  %v", err)
 
-		mem := cm.l.k.MemoryFile()
+		mem := k.MemoryFile()
 		_ = mem.UpdateUsage(nil) // best effort to update.
 		_, totalUsage := usage.MemoryAccounting.Copy()
 		if numContainers == 1 {
@@ -191,24 +202,27 @@ func (cm *containerManager) Event(cid *string, out *EventOut) error {
 	out.Event.Data.Memory.Usage.Usage = memUsage
 
 	// CPU usage by container.
-	out.ContainerUsage, err = cm.getCPUUsageFromCgroups()
+	out.ContainerUsage, err = cm.getCPUUsageFromCgroups(k)
 	if err != nil {
 		// Cgroups is not installed or there was an error to get usage
 		// from the cgroups. Fall back to the old method of getting the
 		// usage from the sentry and host cgroups.
 		log.Warningf("could not get container cpu usage from cgroups, error:  %v", err)
-		out.ContainerUsage = control.ContainerUsage(cm.l.k)
+		out.ContainerUsage = control.ContainerUsage(k)
 	}
 	return nil
 }
 
-func (cm *containerManager) getCPUUsageFromCgroups() (map[string]uint64, error) {
+func (cm *containerManager) getCPUUsageFromCgroups(k *kernel.Kernel) (map[string]uint64, error) {
 	usage := make(map[string]uint64)
 
 	cm.l.mu.Lock()
 	defer cm.l.mu.Unlock()
 
-	isV2 := cm.l.k.Cgroup2FS().EverMounted()
+	if _, err := cm.l.activeKernelLocked(); err != nil {
+		return nil, err
+	}
+	isV2 := k.Cgroup2FS().EverMounted()
 	for name, cid := range cm.l.containerIDs {
 		// Before the introduction of cgroup v2, the container name, not the ID, was incorrectly used in
 		// the cgroup path. For avoiding behavior changes when cgroup v1 is in use, we use the container
@@ -226,7 +240,7 @@ func (cm *containerManager) getCPUUsageFromCgroups() (map[string]uint64, error) 
 			file.Controller = "cpu"
 			file.Name = "cpu.stat"
 		}
-		valStr, err := cm.readControlFile(file)
+		valStr, err := cm.readControlFile(k, file)
 		if err != nil {
 			return nil, err
 		}

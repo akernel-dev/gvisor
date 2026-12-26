@@ -35,7 +35,17 @@ const (
 	// map[checkpoint.ResourceID]int mapping filesystem unique IDs (cf.
 	// gofer.InternalFilesystemOptions.UniqueID) to host FDs.
 	CtxRestoreFilesystemFDMap
+	// CtxAdoptedFDs records ownership transfers during synchronous
+	// restore, independently of the shared resource lookup tables.
+	CtxAdoptedFDs
 )
+
+// AdoptRestoreFD excludes a transferred resource from restore rollback.
+func AdoptRestoreFD(ctx goContext.Context, resource int) {
+	if adopted, ok := ctx.Value(CtxAdoptedFDs).(map[int]bool); ok {
+		adopted[resource] = true
+	}
+}
 
 // MountNamespaceFromContext returns the MountNamespace used by ctx. If ctx is
 // not associated with a MountNamespace, MountNamespaceFromContext returns nil.

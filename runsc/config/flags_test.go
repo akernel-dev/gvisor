@@ -85,7 +85,6 @@ var boolFlagAllowlist = map[string]struct{}{
 // Keep the upstream allowlist and its fixed size unchanged; new AKernel flags
 // must also use enums.
 var akernelLegacyBoolFlags = map[string]struct{}{
-	"filestore-clone-on-adopt": {},
 	"filestore-parent-mountns": {},
 }
 
@@ -125,7 +124,7 @@ func TestDoNotAddNewFlagsToAllowlist(t *testing.T) {
 }
 
 func TestDoNotAddNewAKernelBoolFlags(t *testing.T) {
-	const legacyFlags = 2 // Decrease this when retiring a legacy boolean flag.
+	const legacyFlags = 1 // Decrease this when retiring a legacy boolean flag.
 	if len(akernelLegacyBoolFlags) != legacyFlags {
 		t.Errorf("Cannot add new AKernel boolean flags; use enum-typed flags instead")
 	}

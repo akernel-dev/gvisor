@@ -19,6 +19,7 @@ import (
 	"fmt"
 
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
@@ -37,6 +38,95 @@ func (mm *MemoryManager) InvalidateUnsavable(ctx context.Context) error {
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+// ResetFilestoreMappings forces saved tmpfs translations to select the
+// current generation. Preserve stable local storage for possible shared pins
+// from older checkpoints, which never serialized a baseline File.
+func (mm *MemoryManager) ResetFilestoreMappings() error {
+	mm.activeMu.Lock()
+	defer mm.activeMu.Unlock()
+	for seg := mm.pmas.FirstSegment(); seg.Ok(); {
+		p := seg.ValuePtr()
+		mf, ok := p.file.(*pgalloc.MemoryFile)
+		if !ok || !mf.UsesLazyFilestore() || p.private {
+			seg = seg.NextSegment()
+			continue
+		}
+		if mm.hasPinned {
+			if _, err := mf.DataFD(seg.fileRange()); err != nil {
+				return err
+			}
+		}
+		ar := seg.Range()
+		mm.invalidateLocked(ar, false, true)
+		seg = mm.pmas.LowerBoundSegment(ar.End)
+	}
+	return nil
+}
+
+// ArmParentCOW is called after loading metadata, before tasks can run.
+// Use the same protection as fork so that CopyOut, atomic operations,
+// writable faults and even read pins must acquire private backing first.
+// Exclude existing aliases and any potentially pinned address space.
+func (mm *MemoryManager) ArmParentCOW() error {
+	mm.activeMu.Lock()
+	defer mm.activeMu.Unlock()
+	if mm.hasPinned || !mm.mf.HasParentMapping() {
+		return nil
+	}
+	// Test ownership per PMA, but invalidate adjacent mappings together.
+	var pending hostarch.AddrRange
+	for seg := mm.pmas.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		p := seg.ValuePtr()
+		if !p.private || p.file != mm.mf || !p.internalMappings.IsEmpty() || !mm.mf.HasUniqueRef(seg.fileRange()) {
+			continue
+		}
+		if pending.End != seg.Start() {
+			mm.unmapASLocked(pending)
+			pending.Start = seg.Start()
+		}
+		pending.End = seg.End()
+		p.needCOW = true
+		p.parentCOW = true
+		p.effectivePerms.Write = false
+		p.maxPerms.Write = false
+	}
+	mm.unmapASLocked(pending)
+	return nil
+}
+
+// WriteProtectForDirtyTracking invalidates writable AddressSpace PTEs for
+// main-MemoryFile PMAs so the next guest write after a leave-running checkpoint
+// traps into mm fault handling and marks the written page in MemoryFile.dirty.
+// Works natively on Linux 5.10.x (including 5.10.134) without UFFD-WP or PAGEMAP_SCAN.
+func (mm *MemoryManager) WriteProtectForDirtyTracking() error {
+	mm.activeMu.Lock()
+	defer mm.activeMu.Unlock()
+	if mm.as == nil {
+		return nil
+	}
+	// Adjacent PMAs can have different file offsets or other attributes
+	// but still need the same PTE invalidation. Coalesce only touching
+	// ranges, avoiding a separate Systrap syscall for each fragment.
+	var pending hostarch.AddrRange
+	for seg := mm.pmas.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		p := seg.ValuePtr()
+		if !p.effectivePerms.Write || p.file != mm.mf {
+			continue
+		}
+		if pending.End != seg.Start() {
+			if pending.Length() != 0 {
+				mm.as.Unmap(pending.Start, uint64(pending.Length()))
+			}
+			pending.Start = seg.Start()
+		}
+		pending.End = seg.End()
+	}
+	if pending.Length() != 0 {
+		mm.as.Unmap(pending.Start, uint64(pending.Length()))
 	}
 	return nil
 }

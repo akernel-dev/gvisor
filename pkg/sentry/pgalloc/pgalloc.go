@@ -193,6 +193,8 @@ type MemoryFile struct {
 	// destroyed is set by Destroy to instruct the releaser goroutine to
 	// release all MemoryFile resources and exit. destroyed is protected by mu.
 	destroyed bool
+	// destroyDone, if set during rollback, joins the releaser.
+	destroyDone chan struct{}
 
 	// contentExternal is set when SaveTo() has been called with
 	// ExternalContent, i.e. page contents were intentionally left in the
@@ -219,6 +221,17 @@ type MemoryFile struct {
 	// If asyncPageLoad is non-nil, it tracks the state of in-progress or
 	// failed async page loading.
 	asyncPageLoad atomic.Pointer[asyncMemoryFileLoad]
+
+	// saving excludes new speculative page references under mu. prefetchRefs
+	// counts coalesced ranges until DecRef, even after asyncPageLoad clears.
+	saving       bool
+	prefetchRefs sync.WaitGroup
+
+	// lazy is immutable after creation, and non-nil on a layered restore.
+	lazy *lazyFilestore
+
+	// dirty tracks 4 KiB pages written since the previous checkpoint window.
+	dirty DirtyTracker
 
 	// file is the backing file. The file pointer is immutable.
 	file *os.File
@@ -362,6 +375,10 @@ type evictableMemoryUserInfo struct {
 
 // MemoryFileOpts provides options to NewMemoryFile.
 type MemoryFileOpts struct {
+	// LazyBase is the immutable source of a sparse local filestore. Ownership
+	// transfers to the returned MemoryFile on success.
+	LazyBase *os.File
+
 	// DelayedEviction controls the extent to which the MemoryFile may delay
 	// eviction of evictable allocations.
 	DelayedEviction DelayedEvictionType
@@ -471,6 +488,17 @@ func NewMemoryFile(file *os.File, opts MemoryFileOpts) (*MemoryFile, error) {
 		file: file,
 	}
 	f.initFields()
+	if opts.LazyBase != nil {
+		if opts.AdoptExistingFile || !opts.DiskBackedFile {
+			return nil, fmt.Errorf("lazy filestore requires a fresh disk-backed file")
+		}
+		l, err := newLazyFilestore(opts.LazyBase)
+		if err != nil {
+			return nil, err
+		}
+		f.lazy = l
+		l.source.MemoryFile = f
+	}
 
 	if f.opts.DelayedEviction == DelayedEvictionEnabled && f.opts.UseHostMemcgPressure {
 		stop, err := hostmm.NotifyCurrentMemcgPressureCallback(func() {
@@ -482,6 +510,9 @@ func NewMemoryFile(file *os.File, opts MemoryFileOpts) (*MemoryFile, error) {
 			}
 		}, "low")
 		if err != nil {
+			if f.lazy != nil {
+				f.lazy.close()
+			}
 			return nil, fmt.Errorf("failed to configure memcg pressure level notifications: %v", err)
 		}
 		f.stopNotifyPressure = stop
@@ -507,6 +538,41 @@ func (f *MemoryFile) initFields() {
 	f.evictable = make(map[EvictableMemoryUser]*evictableMemoryUserInfo)
 	chunks := []chunkInfo(nil)
 	f.chunks.Store(&chunks)
+}
+
+// DiscardRestore synchronously destroys an orphaned restore target. Unlike
+// Destroy, this abandons imported allocations whose owners were never restored.
+// The caller must have stopped metadata loading and excluded all users.
+func (f *MemoryFile) DiscardRestore() {
+	// Split filesystem restores may use a separate shared page loader.
+	f.pausePrefetch()
+	if amfl := f.asyncPageLoad.Load(); amfl != nil {
+		if err := f.AwaitLoadAll(); err != nil {
+			<-amfl.pf.drained
+		}
+	}
+	f.mu.Lock()
+	// LoadFrom charges committed segments in order. A short stream may
+	// have imported the entire table but charged only its prefix.
+	if !f.opts.DisableMemoryAccounting {
+		for seg := f.memAcct.FirstSegment(); seg.Ok() && f.knownCommittedBytes != 0; seg = seg.NextSegment() {
+			ma := seg.ValuePtr()
+			if ma.knownCommitted {
+				n := seg.Range().Length()
+				usage.MemoryAccounting.Dec(n, ma.kind, ma.memCgID)
+				f.knownCommittedBytes -= n
+			}
+		}
+	}
+	// Metadata may describe chunks that were never mapped or allocated.
+	// Don't punch holes in an adopted file during rollback.
+	f.opts.DecommitOnDestroy = false
+	done := make(chan struct{})
+	f.destroyDone = done
+	f.destroyed = true
+	f.releaseCond.Signal()
+	f.mu.Unlock()
+	<-done
 }
 
 // Destroy releases all resources used by f.
@@ -535,6 +601,9 @@ func (f *MemoryFile) releaserDestroyLocked() {
 		}
 	}
 
+	if f.lazy != nil {
+		f.lazy.close()
+	}
 	f.file.Close()
 	// Ensure that any attempts to use f.file.Fd() fail instead of getting a fd
 	// that has possibly been reassigned.
@@ -542,6 +611,9 @@ func (f *MemoryFile) releaserDestroyLocked() {
 	chunks := f.chunksLoad()
 	for i := range chunks {
 		chunk := &chunks[i]
+		if chunk.mapping == 0 {
+			continue
+		}
 		_, _, errno := unix.Syscall(unix.SYS_MUNMAP, chunk.mapping, chunkSize, 0)
 		if errno != 0 {
 			log.Warningf("Failed to unmap mapping %#x for MemoryFile chunk %d: %v", chunk.mapping, i, errno)
@@ -657,6 +729,12 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange, 
 	if err != nil {
 		return fr, err
 	}
+	f.dirty.Reallocated(fr)
+	if f.lazy != nil {
+		f.lazy.mu.Lock()
+		f.lazy.markCleared(fr)
+		f.lazy.mu.Unlock()
+	}
 
 	var dsts safemem.BlockSeq
 	if alloc.willCommit {
@@ -709,7 +787,7 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange, 
 				return memmap.FileRange{}, err
 			}
 		case AllocateAndWritePopulate:
-			dsts, err = f.MapInternal(fr, hostarch.Write)
+			dsts, err = f.MapInternalForPMA(fr, hostarch.Write)
 			if err != nil {
 				f.DecRef(fr)
 				return memmap.FileRange{}, err
@@ -742,7 +820,7 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange, 
 	}
 	if alloc.opts.ReaderFunc != nil {
 		if dsts.IsEmpty() {
-			dsts, err = f.MapInternal(fr, hostarch.Write)
+			dsts, err = f.MapInternalForPMA(fr, hostarch.Write)
 			if err != nil {
 				f.DecRef(fr)
 				return memmap.FileRange{}, err
@@ -1078,6 +1156,12 @@ func (f *MemoryFile) Decommit(fr memmap.FileRange) {
 		panic(fmt.Sprintf("invalid range: %v", fr))
 	}
 
+	// The loader writes directly into the backing file. Don't hold f.mu
+	// while draining it: prefetch takes f.mu before the loader lock.
+	if amfl := f.asyncPageLoad.Load(); amfl != nil {
+		amfl.prepareDecommit(fr)
+	}
+	f.dirty.MarkDirty(fr)
 	f.decommitOrManuallyZero(fr)
 
 	f.mu.Lock()
@@ -1127,6 +1211,11 @@ func (f *MemoryFile) manuallyZero(fr memmap.FileRange) {
 }
 
 func (f *MemoryFile) decommitOrManuallyZero(fr memmap.FileRange) {
+	if f.lazy != nil {
+		f.lazy.mu.Lock()
+		defer f.lazy.mu.Unlock()
+		f.lazy.markCleared(fr)
+	}
 	if err := f.decommitFile(fr); err != nil {
 		log.Warningf("Failed to decommit %v: %v", fr, err)
 		// Zero the pages manually. This won't reduce memory usage, but at
@@ -1302,6 +1391,9 @@ MainLoop:
 				if f.stopNotifyPressure != nil {
 					f.stopNotifyPressure()
 				}
+				if f.destroyDone != nil {
+					close(f.destroyDone)
+				}
 				return
 			}
 			if f.haveWaste {
@@ -1466,6 +1558,16 @@ func (f *MemoryFile) releaseLocked(fr memmap.FileRange, huge bool) {
 
 // MapInternal implements memmap.File.MapInternal.
 func (f *MemoryFile) MapInternal(fr memmap.FileRange, at hostarch.AccessType) (safemem.BlockSeq, error) {
+	if at.Write {
+		// Generic callers can retain this mapping across checkpoint boundaries.
+		f.MarkUntrackedWritable(fr)
+	}
+	return f.MapInternalForPMA(fr, at)
+}
+
+// MapInternalForPMA provides a cached Sentry translation. Callers must mark
+// the actual destination range on every write, including reuse of the mapping.
+func (f *MemoryFile) MapInternalForPMA(fr memmap.FileRange, at hostarch.AccessType) (safemem.BlockSeq, error) {
 	if !fr.WellFormed() || fr.Length() == 0 {
 		panic(fmt.Sprintf("invalid range: %v", fr))
 	}
@@ -1477,6 +1579,10 @@ func (f *MemoryFile) MapInternal(fr memmap.FileRange, at hostarch.AccessType) (s
 		if err := amfl.awaitLoad(fr); err != nil {
 			return safemem.BlockSeq{}, err
 		}
+	}
+
+	if err := f.ensureLazyRange(fr); err != nil {
+		return safemem.BlockSeq{}, err
 	}
 
 	chunks := ((fr.End + chunkMask) / chunkSize) - (fr.Start / chunkSize)
@@ -1841,6 +1947,9 @@ func (f *MemoryFile) DataFD(fr memmap.FileRange) (int, error) {
 		if err := amfl.awaitLoad(fr); err != nil {
 			return -1, err
 		}
+	}
+	if err := f.ensureLazyRange(fr); err != nil {
+		return -1, err
 	}
 	return f.FD(), nil
 }

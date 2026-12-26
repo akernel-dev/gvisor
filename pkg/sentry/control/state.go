@@ -17,6 +17,7 @@ package control
 import (
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -71,6 +72,9 @@ type State struct {
 // FilestoreSnapshotTarget identifies one filestore snapshot destination for
 // the Save RPC's FilePayload.
 type FilestoreSnapshotTarget struct {
+	// Transient allows private online staging to defer synchronization.
+	Transient  bool
+	SnapshotID string                `json:"snapshot_id,omitempty"`
 	ResourceID checkpoint.ResourceID `json:"resource_id"`
 	// Name is the artifact file name the destination will get in the
 	// snapshot directory (e.g. "filestore-0"); it is recorded in the
@@ -81,6 +85,13 @@ type FilestoreSnapshotTarget struct {
 
 // SaveOpts contains options for the Save RPC call.
 type SaveOpts struct {
+	MemoryGeneration, MemoryParent string
+	SkipColdPages                  bool
+	// DeferMemoryDeltaCommit stages the next DirtyTracker generation during
+	// SaveTo instead of committing it immediately, awaiting host confirmation
+	// after filestores.json publication completes. Valid only with Resume=true
+	// and a non-empty MemoryGeneration on local checkpoint files.
+	DeferMemoryDeltaCommit bool `json:"defer_memory_delta_commit,omitempty"`
 	// Key is used to enable state integrity check.
 	Key []byte `json:"key"`
 
@@ -100,7 +111,7 @@ type SaveOpts struct {
 	PrivateMFExternalContent bool `json:"private_mf_external_content"`
 
 	// FilestoreSnapshot specifies in-freeze-window filestore snapshots: each
-	// private MemoryFile matching a target's ResourceID is FICLONE'd to the
+	// private MemoryFile matching a target's ResourceID is copied to the
 	// target's donated destination FD after the kernel pauses and before
 	// memory-file metadata is serialized, so the snapshot and the saved
 	// metadata describe the same instant (valid with Resume/leave-running).
@@ -111,6 +122,13 @@ type SaveOpts struct {
 	// during the save window. Zero means absent (FD 0 is the state file).
 	// A sidecar may be donated even when there are no filestore mounts.
 	FilestoreSidecarFDIndex int `json:"filestore_sidecar_fd_index,omitempty"`
+
+	// ResumePublish requests Sentry-authored completion receipts in both the
+	// image directory and the filestore snapshot directory once every required
+	// checkpoint writer has closed and filestores.json.tmp has been written.
+	// Valid only for stopping local captures (Resume=false) with a filestore
+	// sidecar and no split-FS bundles.
+	ResumePublish *ResumePublishOpts `json:"resume_publish,omitempty"`
 
 	// HavePagesFile indicates whether the pages file and its corresponding
 	// metadata file is provided.
@@ -150,6 +168,30 @@ type SaveOpts struct {
 	RunscVersion string `json:"runsc_version"`
 }
 
+// ResumePublishOpts specifies metadata and donated file descriptor indices
+// for Sentry-authored completion receipts on stopping captures.
+type ResumePublishOpts struct {
+	CaptureID                  string `json:"capture_id"`
+	SandboxID                  string `json:"sandbox_id"`
+	ContainerID                string `json:"container_id"`
+	ContainerCreatedAtUnixNano int64  `json:"container_created_at_unix_nano,omitempty"`
+	SandboxStartTimeUnixNano   int64  `json:"sandbox_start_time_unix_nano,omitempty"`
+	ExtentMode                 bool   `json:"extent_mode,omitempty"`
+	SnapshotID                 string `json:"snapshot_id,omitempty"`
+	ImageReceiptFDIndex        int    `json:"image_receipt_fd_index"`
+	SnapshotReceiptFDIndex     int    `json:"snapshot_receipt_fd_index"`
+}
+
+// SaveResult carries structured outcome metadata from containerManager.Checkpoint.
+// When a full stopping capture's core checkpoint files completed and closed
+// cleanly but writing auxiliary publication metadata (filestores.json.tmp or
+// completion receipts) failed, Checkpoint returns a nil RPC error with
+// PostSaveError set so the host preserves the core capture
+// instead of treating it as an incomplete RemoteError.
+type SaveResult struct {
+	PostSaveError string `json:"post_save_error,omitempty"`
+}
+
 // SaveRestoreExecOpts contains options for executing a binary
 // during save/restore.
 type SaveRestoreExecOpts struct {
@@ -174,17 +216,49 @@ func ConvertToStateSaveOpts(o *SaveOpts) (*state.SaveOpts, error) {
 		AppMFExcludeCommittedZeroPages: o.AppMFExcludeCommittedZeroPages,
 		PrivateMFExternalContent:       o.PrivateMFExternalContent,
 		Resume:                         o.Resume,
+		DeferMemoryDeltaCommit:         o.DeferMemoryDeltaCommit,
 		CudaCheckpointPath:             o.CudaCheckpointPath,
 		CudaCheckpointSequential:       o.CudaCheckpointSequential,
 	}
 	if err := setSaveOpts(o, saveOpts); err != nil {
-		saveOpts.Close()
-		return nil, err
+		return nil, errors.Join(err, saveOpts.Close())
 	}
 	return saveOpts, nil
 }
 
 func setSaveOpts(o *SaveOpts, saveOpts *state.SaveOpts) error {
+	if o.DeferMemoryDeltaCommit {
+		if o.UseCheckpointGofer {
+			return fmt.Errorf("deferred memory delta commit is not supported with checkpoint gofer")
+		}
+		if o.MemoryGeneration == "" {
+			return fmt.Errorf("deferred memory delta commit requires a memory generation")
+		}
+		if !o.Resume {
+			return fmt.Errorf("deferred memory delta commit requires leave-running (Resume=true)")
+		}
+	}
+	if o.ResumePublish != nil {
+		if o.UseCheckpointGofer {
+			return fmt.Errorf("resume-publish completion receipts are not supported with checkpoint gofer")
+		}
+		if o.Resume {
+			return fmt.Errorf("resume-publish completion receipts require a stopping capture (Resume=false)")
+		}
+		if len(o.SplitFSCheckpointPaths) > 0 {
+			return fmt.Errorf("resume-publish completion receipts are not supported with split filesystem checkpoint")
+		}
+		if o.ResumePublish.CaptureID == "" || o.ResumePublish.SandboxID == "" || o.ResumePublish.ContainerID == "" {
+			return fmt.Errorf("resume-publish completion receipts require capture, sandbox, and container IDs")
+		}
+		if o.ResumePublish.ExtentMode && o.ResumePublish.SnapshotID == "" {
+			return fmt.Errorf("extent resume-publish completion receipts require snapshot_id")
+		}
+		if !o.ResumePublish.ExtentMode && o.ResumePublish.SnapshotID != "" {
+			return fmt.Errorf("non-extent resume-publish completion receipts must not set snapshot_id")
+		}
+
+	}
 	// TODO(b/541219576): Support checkpoint gofer with split checkpoint.
 	if len(o.SplitFSCheckpointPaths) > 0 && o.UseCheckpointGofer {
 		return fmt.Errorf("split filesystem checkpoint is not supported with checkpoint gofer")
@@ -212,13 +286,173 @@ func setSaveOptsForLocalCheckpointFiles(o *SaveOpts, saveOpts *state.SaveOpts) e
 	if haveFilestoreSidecar {
 		wantFiles++ // sidecar
 	}
+	if o.ResumePublish != nil {
+		if !haveFilestoreSidecar {
+			return fmt.Errorf("resume-publish completion receipts require a filestore sidecar")
+		}
+		wantFiles += 2 // image receipt + snapshot receipt
+	}
+	if o.MemoryGeneration != "" {
+		wantFiles++
+	}
 	if gotFiles := len(o.Files); gotFiles != wantFiles {
 		return fmt.Errorf("got %d files, wanted %d", gotFiles, wantFiles)
 	}
-	if haveFilestoreSidecar && (o.FilestoreSidecarFDIndex <= 0 || o.FilestoreSidecarFDIndex >= wantFiles) {
-		return fmt.Errorf("invalid filestore sidecar FD index %d", o.FilestoreSidecarFDIndex)
+	for i, f := range o.Files {
+		if f == nil {
+			return fmt.Errorf("donated file at index %d is nil", i)
+		}
+	}
+	if o.MemoryGeneration != "" && (!o.HavePagesFile || o.MemoryGeneration == o.MemoryParent) {
+		return fmt.Errorf("invalid memory delta request")
 	}
 
+	// Validate every FD slot index, range, mutual exclusivity, snapshot target
+	// metadata, and receipt/extent consistency BEFORE any dup or ReleaseFD call.
+	usedSlots := make(map[int]string, wantFiles)
+	claimSlot := func(idx int, label string) error {
+		if idx < 0 || idx >= wantFiles {
+			return fmt.Errorf("%s FD index %d out of range [0, %d)", label, idx, wantFiles)
+		}
+		if prev, dup := usedSlots[idx]; dup {
+			return fmt.Errorf("%s FD index %d aliases %s", label, idx, prev)
+		}
+		usedSlots[idx] = label
+		return nil
+	}
+	if err := claimSlot(0, "statefile"); err != nil {
+		return err
+	}
+	if o.HavePagesFile {
+		if err := claimSlot(1, "pages_metadata"); err != nil {
+			return err
+		}
+		if err := claimSlot(2, "pages_file"); err != nil {
+			return err
+		}
+	}
+	if len(o.SplitFSCheckpointPaths) > 0 {
+		for i, name := range []string{"split_fs_manifest", "split_fs_multitar", "split_fs_pages_metadata", "split_fs_pages_file"} {
+			if err := claimSlot(fsFilesStart+i, name); err != nil {
+				return err
+			}
+		}
+	}
+	if o.MemoryGeneration != "" {
+		if err := claimSlot(wantFiles-1, "memory_delta"); err != nil {
+			return err
+		}
+	}
+	seenSnapNames := make(map[string]struct{}, len(o.FilestoreSnapshot))
+	seenSnapResources := make(map[checkpoint.ResourceID]struct{}, len(o.FilestoreSnapshot))
+	for i := range o.FilestoreSnapshot {
+		t := &o.FilestoreSnapshot[i]
+		if err := claimSlot(t.FDIndex, fmt.Sprintf("filestore snapshot %d", i)); err != nil {
+			return err
+		}
+		if !checkpoint.IsValidFilestoreArtifactName(t.Name) {
+			return fmt.Errorf("invalid filestore snapshot target name %q at index %d", t.Name, i)
+		}
+		if _, dup := seenSnapNames[t.Name]; dup {
+			return fmt.Errorf("duplicate filestore snapshot target name %q", t.Name)
+		}
+		seenSnapNames[t.Name] = struct{}{}
+		if _, dup := seenSnapResources[t.ResourceID]; dup {
+			return fmt.Errorf("duplicate filestore snapshot resource %+v", t.ResourceID)
+		}
+		seenSnapResources[t.ResourceID] = struct{}{}
+	}
+	if haveFilestoreSidecar {
+		if err := claimSlot(o.FilestoreSidecarFDIndex, "filestore sidecar"); err != nil {
+			return err
+		}
+	}
+	if o.ResumePublish != nil {
+		rp := o.ResumePublish
+		if err := claimSlot(rp.ImageReceiptFDIndex, "image completion receipt"); err != nil {
+			return err
+		}
+		if err := claimSlot(rp.SnapshotReceiptFDIndex, "snapshot completion receipt"); err != nil {
+			return err
+		}
+		if rp.ExtentMode {
+			if len(o.FilestoreSnapshot) != 1 || o.FilestoreSnapshot[0].ResourceID.Path != "/" || o.FilestoreSnapshot[0].Name != "filestore-0" {
+				return fmt.Errorf("extent resume-publish completion receipts require a single root filestore-0 snapshot target")
+			}
+			if o.FilestoreSnapshot[0].SnapshotID == "" || o.FilestoreSnapshot[0].SnapshotID != rp.SnapshotID {
+				return fmt.Errorf("extent resume-publish snapshot_id %q does not match filestore target %q", rp.SnapshotID, o.FilestoreSnapshot[0].SnapshotID)
+			}
+		} else {
+			for i := range o.FilestoreSnapshot {
+				if o.FilestoreSnapshot[i].SnapshotID != "" {
+					return fmt.Errorf("non-extent resume-publish completion receipts cannot target extent snapshot %q", o.FilestoreSnapshot[i].SnapshotID)
+				}
+			}
+		}
+	}
+	if len(usedSlots) != wantFiles {
+		return fmt.Errorf("checkpoint FD layout claimed %d slots, expected %d", len(usedSlots), wantFiles)
+	}
+
+	if o.ResumePublish != nil {
+		rp := o.ResumePublish
+		// Dup image FDs before ReleaseFD transfers ownership so Sentry can
+		// fstat exact finalized byte lengths after every writer closes.
+		dupStatFile := func(fdIdx int, name string) (*os.File, error) {
+			dupFD, err := unix.Dup(int(o.Files[fdIdx].Fd()))
+			if err != nil {
+				return nil, fmt.Errorf("duplicating FD %d (%s) for completion receipt: %w", fdIdx, name, err)
+			}
+			return saveOpts.OwnFilestoreFile(os.NewFile(uintptr(dupFD), name)), nil
+		}
+		imageStatFiles := make(map[string]*os.File, 4)
+		f, err := dupStatFile(0, checkpointfiles.StateFileName)
+		if err != nil {
+			return err
+		}
+		imageStatFiles[checkpointfiles.StateFileName] = f
+		if o.HavePagesFile {
+			f, err := dupStatFile(1, checkpointfiles.PagesMetadataFileName)
+			if err != nil {
+				return err
+			}
+			imageStatFiles[checkpointfiles.PagesMetadataFileName] = f
+			f, err = dupStatFile(2, checkpointfiles.PagesFileName)
+			if err != nil {
+				return err
+			}
+			imageStatFiles[checkpointfiles.PagesFileName] = f
+		}
+		if o.MemoryGeneration != "" {
+			f, err := dupStatFile(wantFiles-1, "memory-delta.json")
+			if err != nil {
+				return err
+			}
+			imageStatFiles["memory-delta.json"] = f
+		}
+		saveOpts.ResumePublish = &checkpoint.ResumePublishTarget{
+			CaptureID:                  rp.CaptureID,
+			SandboxID:                  rp.SandboxID,
+			ContainerID:                rp.ContainerID,
+			ContainerCreatedAtUnixNano: rp.ContainerCreatedAtUnixNano,
+			SandboxStartTimeUnixNano:   rp.SandboxStartTimeUnixNano,
+			ExtentMode:                 rp.ExtentMode,
+			SnapshotID:                 rp.SnapshotID,
+			ImageStatFiles:             imageStatFiles,
+			SnapshotStatFiles:          make(map[string]*os.File, len(o.FilestoreSnapshot)),
+		}
+	}
+
+	if o.MemoryGeneration != "" {
+		fd, err := o.ReleaseFD(wantFiles - 1)
+		if err != nil {
+			return err
+		}
+		saveOpts.MemoryDelta = fd.ReleaseToFile("memory-delta")
+		saveOpts.MemoryGeneration = o.MemoryGeneration
+		saveOpts.MemoryParent = o.MemoryParent
+		saveOpts.SkipColdPages = o.SkipColdPages
+	}
 	// Save to the first provided stream.
 	stateFile, err := o.ReleaseFD(0)
 	if err != nil {
@@ -276,18 +510,37 @@ func setSaveOptsForLocalCheckpointFiles(o *SaveOpts, saveOpts *state.SaveOpts) e
 		if err != nil {
 			return err
 		}
+		destFile := saveOpts.OwnFilestoreFile(dest.ReleaseToFile("filestore snapshot dest"))
 		saveOpts.FilestoreSnapshots = append(saveOpts.FilestoreSnapshots, checkpoint.FilestoreSnapshot{
-			ID:   t.ResourceID,
-			Name: t.Name,
-			Dest: dest.ReleaseToFile("filestore snapshot dest"),
+			SnapshotID: t.SnapshotID,
+			Transient:  t.Transient && o.Resume,
+			ID:         t.ResourceID,
+			Name:       t.Name,
+			Dest:       destFile,
 		})
+		if saveOpts.ResumePublish != nil {
+			saveOpts.ResumePublish.SnapshotStatFiles[t.Name] = destFile
+		}
 	}
 	if haveFilestoreSidecar {
 		sidecar, err := o.ReleaseFD(o.FilestoreSidecarFDIndex)
 		if err != nil {
 			return err
 		}
-		saveOpts.FilestoreSidecar = sidecar.ReleaseToFile("filestore sidecar")
+		sidecarFile := saveOpts.OwnFilestoreFile(sidecar.ReleaseToFile("filestore sidecar"))
+		saveOpts.FilestoreSidecar = sidecarFile
+	}
+	if o.ResumePublish != nil {
+		imgReceipt, err := o.ReleaseFD(o.ResumePublish.ImageReceiptFDIndex)
+		if err != nil {
+			return err
+		}
+		saveOpts.ResumePublish.ImageReceipt = imgReceipt.ReleaseToFile("image completion receipt")
+		snapReceipt, err := o.ReleaseFD(o.ResumePublish.SnapshotReceiptFDIndex)
+		if err != nil {
+			return err
+		}
+		saveOpts.ResumePublish.SnapshotReceipt = snapReceipt.ReleaseToFile("snapshot completion receipt")
 	}
 	return nil
 }
@@ -360,19 +613,52 @@ func (s *State) SaveWithOpts(saveOpts *state.SaveOpts, execOpts *SaveRestoreExec
 	if err := preSave(s.Kernel, saveOpts, execOpts); err != nil {
 		return err
 	}
+	// Save consumes MemoryDelta. Only a successful save with a deferred
+	// writer stages a candidate. The loader serializes the entire operation
+	// with commit and discard, including the post-resume hooks.
+	var staged string
+	if saveOpts.DeferMemoryDeltaCommit && saveOpts.MemoryDelta != nil {
+		staged = saveOpts.MemoryGeneration
+	}
 	if err := saveOpts.Save(s.Kernel.SupervisorContext(), s.Kernel, s.Watchdog); err != nil {
+		if saveOpts.MemoryGeneration != "" {
+			// Even a stopping capture resumes on a writer failure. Unwind
+			// the guest save hook before permitting another attempt.
+			return errors.Join(err, PostResume(s.Kernel, nil))
+		}
 		return err
 	}
 	if saveOpts.Resume {
-		if err := PostResume(s.Kernel, nil); err != nil {
-			return err
-		}
+		return s.finishResume(staged, PostResume(s.Kernel, nil))
 	}
 	return nil
 }
 
+func (s *State) finishResume(staged string, resumeErr error) error {
+	if resumeErr != nil && staged != "" {
+		return errors.Join(resumeErr, s.Kernel.MemoryFile().DiscardPendingMemoryDelta(staged))
+	}
+	return resumeErr
+}
+
 // preSave is called before saving the kernel.
 func preSave(k *kernel.Kernel, o *state.SaveOpts, execOpts *SaveRestoreExecOpts) error {
+	if err := k.PrepareSave(k.SupervisorContext(), &kernel.SaveOpts{
+		MemoryDelta:                    o.MemoryDelta,
+		MemoryGeneration:               o.MemoryGeneration,
+		MemoryParent:                   o.MemoryParent,
+		SkipColdPages:                  o.SkipColdPages,
+		DeferMemoryDeltaCommit:         o.DeferMemoryDeltaCommit,
+		AppMFExcludeCommittedZeroPages: o.AppMFExcludeCommittedZeroPages,
+		PrivateMFExternalContent:       o.PrivateMFExternalContent,
+		FilestoreSnapshots:             o.FilestoreSnapshots,
+		FilestoreSidecar:               o.FilestoreSidecar,
+		ResumePublish:                  o.ResumePublish,
+		Resume:                         o.Resume,
+	}, o.PagesMetadata != nil && o.PagesFile != nil, o.FSSaveOpts); err != nil {
+		return err
+	}
+
 	if err := preSaveTPU(k); err != nil {
 		return err
 	}

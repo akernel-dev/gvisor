@@ -132,6 +132,8 @@ func NewPair(mtu, backlogQueueSize uint32) (*Endpoint, *Endpoint) {
 }
 
 // afterLoad is invoked by stateify.
+//
+// +checklocksexclude:v.mu
 func (v *veth) afterLoad(goContext.Context) {
 	v.mu.Lock()
 	defer v.mu.Unlock()

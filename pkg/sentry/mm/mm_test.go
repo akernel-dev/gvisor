@@ -553,6 +553,73 @@ func TestUnpinnedPagesCopyOnWriteAfterFork(t *testing.T) {
 	}
 }
 
+// failedExtent simulates a successful first backing segment followed by
+// a materialization error on the next segment.
+type failedExtent struct{ *SpecialMappable }
+
+func (m failedExtent) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
+	first := memmap.MappableRange{0, hostarch.PageSize}
+	var ts []memmap.Translation
+	if required.Start < first.End {
+		ts, _ = m.SpecialMappable.Translate(ctx, required.Intersect(first), optional.Intersect(first), at)
+	}
+	if required.End > first.End {
+		return ts, &memmap.BusError{linuxerr.EIO}
+	}
+	return ts, nil
+}
+
+func TestPrivatePartialTranslation(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	const size = 2 * hostarch.PageSize
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	fr, err := mf.Allocate(size, pgalloc.AllocOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backing := NewSpecialMappable("fragmented", mf, fr)
+	defer backing.DecRef(ctx)
+	mapFile := func(private bool) hostarch.Addr {
+		addr, err := mm.MMap(ctx, memmap.MMapOpts{Length: size, MappingIdentity: backing, Mappable: failedExtent{backing}, Private: private, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return addr
+	}
+	shared, private := mapFile(false), mapFile(true)
+	if _, err := mm.CopyOut(ctx, shared, []byte{42}, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := mm.CopyOut(ctx, private, make([]byte, size), usermem.IOOpts{}); n != 0 || err == nil {
+		t.Fatalf("partial write = %d, %v", n, err)
+	}
+	pins, err := mm.Pin(ctx, hostarch.AddrRange{private, private + size}, hostarch.Read, false)
+	defer Unpin(pins)
+	if len(pins) != 0 || err == nil {
+		t.Fatalf("partial pin = %v, %v", pins, err)
+	}
+	check := func(addr hostarch.Addr, want byte) {
+		var b [1]byte
+		if _, err := mm.CopyIn(ctx, addr, b[:], usermem.IOOpts{}); err != nil || b[0] != want {
+			t.Fatalf("read at %v = %v, %v, want %d", addr, b, err, want)
+		}
+	}
+	check(shared, 42)
+	check(private, 42)
+	pins, err = mm.Pin(ctx, hostarch.AddrRange{private, private + hostarch.PageSize}, hostarch.ReadWrite, false)
+	defer Unpin(pins)
+	if err != nil || len(pins) != 1 || pins[0].Offset == fr.Start {
+		t.Fatalf("private pin = %v, %v", pins, err)
+	}
+	if _, err := mm.CopyOut(ctx, private, []byte{7}, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	check(private, 7)
+	check(shared, 42)
+}
+
 func TestMRemapMappableOffsetOverflow(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm := testMemoryManager(ctx, t)
@@ -1066,4 +1133,160 @@ func TestSealedMapping(t *testing.T) {
 	}
 	defer mm2.DecUsers(ctx)
 	wantError(t, linuxerr.EPERM, "child MUnmap(sealed)", mm2.MUnmap(ctx, sealedAddr, hostarch.PageSize))
+}
+
+// A write through a cached Sentry mapping dirties this epoch only. A writable
+// pin can be used after the next checkpoint without another call into MM.
+func TestDirtyTrackingCachedCopyOutAndPin(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	mm.mf.EnableDirtyTracking()
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length: 2 * hostarch.PageSize, Private: true,
+		Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mm.CopyOut(ctx, addr, make([]byte, 2*hostarch.PageSize), usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.WriteProtectForDirtyTracking(); err != nil {
+		t.Fatal(err)
+	}
+	mm.mf.CommitMemoryDelta(&pgalloc.MemoryDelta{Generation: "G0"})
+	if _, err := mm.CopyOut(ctx, addr, []byte{1}, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	// A read-only pin exposes the actual backing offset for the assertion.
+	ar := hostarch.AddrRange{Start: addr, End: addr + hostarch.PageSize}
+	read, err := mm.Pin(ctx, ar, hostarch.Read, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Unpin(read)
+	if got := mm.mf.SnapshotDirtyAndReset(); len(got) != 1 || got[0] != read[0].FileRange() {
+		t.Fatalf("cached CopyOut dirtied %v, want %v", got, read[0].FileRange())
+	}
+	ar.Start, ar.End = ar.End, ar.End+hostarch.PageSize
+	write, err := mm.Pin(ctx, ar, hostarch.Write, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Unpin(write)
+	mm.mf.CommitMemoryDelta(&pgalloc.MemoryDelta{Parent: "G0", Generation: "G1"})
+	if got := mm.mf.SnapshotDirtyAndReset(); len(got) != 1 || got[0] != write[0].FileRange() {
+		t.Fatalf("next epoch retained %v, want %v", got, write[0].FileRange())
+	}
+}
+
+type recordingAddressSpace struct {
+	platform.AddressSpace
+	unmapped []hostarch.AddrRange
+}
+
+func (as *recordingAddressSpace) Unmap(addr hostarch.Addr, length uint64) {
+	as.unmapped = append(as.unmapped, hostarch.AddrRange{Start: addr, End: addr + hostarch.Addr(length)})
+}
+
+func TestDirtyTrackingCoalescesAdjacentWritablePMAs(t *testing.T) {
+	as := &recordingAddressSpace{}
+	mm := &MemoryManager{as: as, mf: &pgalloc.MemoryFile{}}
+	const page = hostarch.PageSize
+	writable := pma{file: mm.mf, effectivePerms: hostarch.ReadWrite}
+	readOnly := pma{file: mm.mf, effectivePerms: hostarch.Read}
+	other := pma{file: &pgalloc.MemoryFile{}, effectivePerms: hostarch.ReadWrite}
+	mm.activeMu.Lock()
+	for i, p := range []pma{writable, writable, readOnly, writable, other, writable, {}, writable, writable} {
+		if p.file == nil {
+			continue // Unmapped gap.
+		}
+		start := hostarch.Addr(i * page)
+		mm.pmas.InsertWithoutMergingRange(hostarch.AddrRange{Start: start, End: start + page}, p)
+	}
+	mm.activeMu.Unlock()
+	if err := mm.WriteProtectForDirtyTracking(); err != nil {
+		t.Fatal(err)
+	}
+	want := []hostarch.AddrRange{
+		{Start: 0, End: 2 * page},
+		{Start: 3 * page, End: 4 * page},
+		{Start: 5 * page, End: 6 * page},
+		{Start: 7 * page, End: 9 * page},
+	}
+	if len(as.unmapped) != len(want) {
+		t.Fatalf("unmapped %v, want %v", as.unmapped, want)
+	}
+	for i, r := range want {
+		if as.unmapped[i] != r {
+			t.Fatalf("unmapped %v, want %v", as.unmapped, want)
+		}
+	}
+}
+
+// Both cached CopyOut and a read pin must revoke parent aliases before
+// exposing private data, even when HasUniqueRef elides the physical copy.
+func TestParentCOWTakeover(t *testing.T) {
+	for _, op := range []string{"copy", "pin", "fault"} {
+		t.Run(op, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			mm := testMemoryManager(ctx, t)
+			defer mm.DecUsers(ctx)
+			mm.mf.EnableDirtyTracking()
+			addr, err := mm.MMap(ctx, memmap.MMapOpts{
+				Length: 256 << 10, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := mm.CopyOut(ctx, addr, make([]byte, 256<<10), usermem.IOOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			mm.mf.CommitMemoryDelta(&pgalloc.MemoryDelta{Generation: "G2"})
+			mm.activeMu.Lock()
+			as := &recordingAddressSpace{AddressSpace: mm.as}
+			mm.as = as
+			seg := mm.pmas.FindSegment(addr)
+			p := seg.ValuePtr()
+			p.parentCOW, p.needCOW = true, true
+			p.maxPerms.Write, p.effectivePerms.Write = false, false
+			want := seg.fileRangeOf(hostarch.AddrRange{Start: addr, End: addr + hostarch.PageSize})
+			mm.activeMu.Unlock()
+			switch op {
+			case "copy":
+				_, err = mm.CopyOut(ctx, addr, []byte{42}, usermem.IOOpts{})
+			case "pin":
+				var pins []PinnedRange
+				pins, err = mm.Pin(ctx, hostarch.AddrRange{Start: addr, End: addr + hostarch.PageSize}, hostarch.Read, false)
+				defer Unpin(pins)
+			case "fault":
+				err = mm.HandleUserFault(ctx, addr, hostarch.Write, 0)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(as.unmapped) != 1 || as.unmapped[0].Start != addr || as.unmapped[0].Length() > 64<<10 {
+				t.Fatalf("unexpected alias revocation %v", as.unmapped)
+			}
+			dirty := mm.mf.SnapshotDirtyAndReset()
+			if op == "pin" {
+				if len(dirty) != 0 {
+					t.Fatalf("read pin dirtied %v", dirty)
+				}
+			} else if len(dirty) != 1 || dirty[0] != want {
+				t.Fatalf("dirty %v, want %v", dirty, want)
+			}
+			if err := mm.WriteProtectForDirtyTracking(); err != nil {
+				t.Fatal(err)
+			}
+			mm.mf.CommitMemoryDelta(&pgalloc.MemoryDelta{Parent: "G2", Generation: "G3"})
+			if _, err := mm.CopyOut(ctx, addr, []byte{43}, usermem.IOOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			if got := mm.mf.SnapshotDirtyAndReset(); len(got) != 1 || got[0] != want {
+				t.Fatalf("next epoch dirty %v", got)
+			}
+		})
+	}
 }

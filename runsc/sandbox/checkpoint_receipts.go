@@ -1,0 +1,463 @@
+// Copyright 2018 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sandbox
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+
+	"golang.org/x/sys/unix"
+
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
+)
+
+// readReceipts compares the two byte streams before decoding once. Only
+// public post-publication cleanup may already have removed the second one.
+func (d *captureDirs) readReceipts(imagePath string, opts CheckpointOpts) (*checkpoint.ResumePublishReceipt, error) {
+	read := func(fd int, dir, name string, id *fileIdentityRef) ([]byte, error) {
+		f, fi, err := openRegularAtNoFollow(fd, name, filepath.Join(dir, name))
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		if fi.Size() == 0 {
+			return nil, fmt.Errorf("completion receipt %q is empty", f.Name())
+		}
+		*id = identityOf(fi)
+		return io.ReadAll(f)
+	}
+	raw, err := read(d.image, imagePath, checkpoint.ImageResumePublishReceiptName, &d.imageReceipt)
+	if err != nil {
+		return nil, fmt.Errorf("reading image completion receipt: %w", err)
+	}
+	other, err := read(d.snapshot, opts.FilestoreSnapshotDir, checkpoint.SnapshotResumePublishReceiptName, &d.snapReceipt)
+	if err != nil {
+		return nil, fmt.Errorf("reading snapshot completion receipt: %w", err)
+	}
+	switch {
+	case !d.imageReceipt.ok && d.snapReceipt.ok:
+		return nil, fmt.Errorf("image completion receipt missing; refusing single-snapshot-receipt recovery")
+	case !d.imageReceipt.ok:
+		return nil, fmt.Errorf("completion receipts missing: %w", fs.ErrNotExist)
+	case d.snapReceipt.ok && !bytes.Equal(raw, other):
+		return nil, fmt.Errorf("image and snapshot completion receipts are not byte-identical")
+	}
+	var r checkpoint.ResumePublishReceipt
+	if err := decodeStrictJSONWithSchema(raw, resumePublishReceiptSchema, &r); err != nil {
+		var hdr struct{ Version int }
+		if json.Unmarshal(raw, &hdr) == nil && hdr.Version == 1 {
+			return nil, fmt.Errorf("legacy version 1 completion receipt lacks sidecar identity")
+		}
+		return nil, fmt.Errorf("parsing completion receipt: %w", err)
+	}
+	if err := validateCompletionReceipt(&r, opts); err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+func validateCompletionReceipt(r *checkpoint.ResumePublishReceipt, opts CheckpointOpts) error {
+	if r.Version != checkpoint.ResumePublishReceiptVersion {
+		return fmt.Errorf("unsupported completion receipt version %d (want %d)", r.Version, checkpoint.ResumePublishReceiptVersion)
+	}
+	if r.CaptureID == "" || r.SandboxID == "" || r.ContainerID == "" {
+		return fmt.Errorf("completion receipt missing required capture/sandbox/container identity")
+	}
+	if opts.ExpectedSandboxID != "" && r.SandboxID != opts.ExpectedSandboxID {
+		return fmt.Errorf("completion receipt sandbox %q does not match container sandbox %q", r.SandboxID, opts.ExpectedSandboxID)
+	}
+	if opts.ExpectedContainerID != "" && r.ContainerID != opts.ExpectedContainerID {
+		return fmt.Errorf("completion receipt container %q does not match container %q", r.ContainerID, opts.ExpectedContainerID)
+	}
+	if !opts.ExpectedContainerCreatedAt.IsZero() && r.ContainerCreatedAtUnixNano != opts.ExpectedContainerCreatedAt.UnixNano() {
+		return fmt.Errorf("completion receipt container creation timestamp (%d) does not match container %q (%d)", r.ContainerCreatedAtUnixNano, opts.ExpectedContainerID, opts.ExpectedContainerCreatedAt.UnixNano())
+	}
+	if !opts.ExpectedSandboxStartTime.IsZero() && r.SandboxStartTimeUnixNano != opts.ExpectedSandboxStartTime.UnixNano() {
+		return fmt.Errorf("completion receipt sandbox start timestamp (%d) does not match sandbox %q (%d)", r.SandboxStartTimeUnixNano, opts.ExpectedSandboxID, opts.ExpectedSandboxStartTime.UnixNano())
+	}
+	// A fresh root may be flat even when the memory stream is packed.
+	// Full replay would skip composition and delete the receipts needed
+	// to retry the private capture, even if the sidecar is already visible.
+	deltaSize, hasDelta := r.ImageFiles["memory-delta.json"]
+	if hasDelta && !opts.automatic {
+		return fmt.Errorf("incremental capture requires retrying the stopping checkpoint with the final --image-path and without --resume-publish")
+	}
+	if r.ExtentMode != opts.extentSnapshot {
+		if r.ExtentMode {
+			return fmt.Errorf("capture %q is an extent snapshot; extent recovery required", r.CaptureID)
+		}
+		return fmt.Errorf("capture %q is not an extent snapshot; unexpected extent recovery", r.CaptureID)
+	}
+	if r.ExtentMode && r.SnapshotID == "" {
+		return fmt.Errorf("extent completion receipt %q is missing snapshot_id", r.CaptureID)
+	}
+	if !r.ExtentMode && r.SnapshotID != "" {
+		return fmt.Errorf("non-extent completion receipt %q must not specify snapshot_id", r.CaptureID)
+	}
+	if r.SidecarBytes <= 0 {
+		return fmt.Errorf("completion receipt %q has invalid sidecar_bytes %d", r.CaptureID, r.SidecarBytes)
+	}
+	if !isLowerHexSHA256(r.SidecarSHA256) {
+		return fmt.Errorf("completion receipt %q has invalid sidecar_sha256 %q", r.CaptureID, r.SidecarSHA256)
+	}
+	if r.SidecarIno == 0 {
+		return fmt.Errorf("completion receipt %q has invalid sidecar_ino %d", r.CaptureID, r.SidecarIno)
+	}
+	stateSize, hasState := r.ImageFiles[checkpointfiles.StateFileName]
+	if !hasState || stateSize <= 0 {
+		return fmt.Errorf("completion receipt %q has invalid %s size", r.CaptureID, checkpointfiles.StateFileName)
+	}
+	metaSize, hasMeta := r.ImageFiles[checkpointfiles.PagesMetadataFileName]
+	pagesSize, hasPages := r.ImageFiles[checkpointfiles.PagesFileName]
+	wantCount := 1
+	if hasMeta || hasPages {
+		if !hasMeta || !hasPages || metaSize <= 0 || pagesSize < 0 {
+			return fmt.Errorf("completion receipt %q has invalid split pages set", r.CaptureID)
+		}
+		wantCount += 2
+	}
+	if hasDelta {
+		if !hasMeta || !hasPages || deltaSize <= 0 {
+			return fmt.Errorf("completion receipt %q has invalid memory-delta.json entry", r.CaptureID)
+		}
+		wantCount++
+	}
+	if len(r.ImageFiles) != wantCount {
+		return fmt.Errorf("completion receipt %q contains unexpected image files", r.CaptureID)
+	}
+	return nil
+}
+
+// finishSidecar completes both fresh and replayed publication. Sync the
+// directory even if removing the temporary hard link failed. On error or a
+// private stop, retain both receipts. Otherwise remove the image receipt
+// last so interrupted full-mode cleanup can resume.
+func (d *captureDirs) finishSidecar(imagePath string, opts *CheckpointOpts, pubErr error) error {
+	if err := errors.Join(pubErr, syncDirFDFn(d.snapshot, opts.FilestoreSnapshotDir)); err != nil {
+		return err
+	}
+	if !d.imageReceipt.ok {
+		return nil // No stopping receipts for an online or split-FS save.
+	}
+	if err := syncDirFD(d.image, imagePath); err != nil {
+		return err
+	}
+	if opts.automatic {
+		return nil
+	}
+	return d.removeReceipts(imagePath, opts.FilestoreSnapshotDir)
+}
+
+func (d *captureDirs) removeReceipts(imagePath, snapshotDir string) error {
+	remove := func(dir int, path, name string, id fileIdentityRef) error {
+		if !id.ok {
+			return nil
+		}
+		return unlinkReceiptAtFn(dir, name, filepath.Join(path, name), id.dev, id.ino)
+	}
+	if err := remove(d.snapshot, snapshotDir, checkpoint.SnapshotResumePublishReceiptName, d.snapReceipt); err != nil {
+		return err
+	}
+	return remove(d.image, imagePath, checkpoint.ImageResumePublishReceiptName, d.imageReceipt)
+}
+
+func removeStaleRegularAtNoFollow(dirFD int, name, displayPath string) error {
+	var st unix.Stat_t
+	if err := unix.Fstatat(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+		return &os.PathError{Op: "lstat", Path: displayPath, Err: err}
+	}
+	if (st.Mode & unix.S_IFMT) != unix.S_IFREG {
+		return fmt.Errorf("%q is not a regular file", displayPath)
+	}
+	return unlinkIfSameIdentityAt(dirFD, name, displayPath, st.Dev, st.Ino)
+}
+
+func validateExistingCaptureManifestAt(snapDirFD int, capturePath, wantSnapshotID string, wantDigests map[string]string) error {
+	f, fi, err := openRegularAtNoFollow(snapDirFD, "capture.json", capturePath)
+	if err != nil {
+		return fmt.Errorf("validating existing extent capture manifest %q: %w", capturePath, err)
+	}
+	defer f.Close()
+	if fi.Size() == 0 {
+		return fmt.Errorf("existing extent capture manifest %q is empty", capturePath)
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return fmt.Errorf("reading existing extent capture manifest %q: %w", capturePath, err)
+	}
+	var got struct {
+		SnapshotID string            `json:"snapshot_id"`
+		Images     map[string]string `json:"images"`
+	}
+	if err := decodeStrictJSONWithSchema(data, captureManifestSchema, &got); err != nil {
+		return fmt.Errorf("parsing existing extent capture manifest %q: %w", capturePath, err)
+	}
+	if got.SnapshotID != wantSnapshotID {
+		return fmt.Errorf("existing extent capture manifest %q snapshot_id %q does not match %q: %w", capturePath, got.SnapshotID, wantSnapshotID, fs.ErrExist)
+	}
+	if len(got.Images) != len(wantDigests) {
+		return fmt.Errorf("existing extent capture manifest %q image set differs from capture: %w", capturePath, fs.ErrExist)
+	}
+	for k, v := range wantDigests {
+		if got.Images[k] != v {
+			return fmt.Errorf("existing extent capture manifest %q digest for %q does not match capture: %w", capturePath, k, fs.ErrExist)
+		}
+	}
+	return nil
+}
+
+func checkNoUnexpectedFilestoreArtifacts(snapDirFD int, snapshotDir string, declared map[string]int64) error {
+	entries, err := readPinnedDir(snapDirFD, snapshotDir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if checkpoint.IsValidFilestoreArtifactName(name) {
+			if _, ok := declared[name]; !ok {
+				return fmt.Errorf("snapshot directory %q contains unexpected filestore artifact %q: %w", snapshotDir, name, fs.ErrExist)
+			}
+		}
+	}
+	return nil
+}
+
+// OpenFilestore opens a complete artifact for full restore. A partial
+// frozen layer may only be opened during checkpoint assembly or replay.
+func OpenFilestore(dir string, e *checkpoint.FilestoreSidecarEntry) (*os.File, error) {
+	if e.Delta != nil {
+		return nil, fmt.Errorf("incomplete filestore %q", e.File)
+	}
+	return openFilestoreAt(unix.AT_FDCWD, dir, e)
+}
+
+func openFilestoreAt(fd int, dir string, e *checkpoint.FilestoreSidecarEntry) (*os.File, error) {
+	if !checkpoint.IsValidFilestoreArtifactName(e.File) {
+		return nil, fmt.Errorf("invalid filestore artifact name %q", e.File)
+	}
+	path := filepath.Join(dir, e.File)
+	name := e.File
+	if fd == unix.AT_FDCWD {
+		name = path
+	}
+	f, st, err := openRegularAtNoFollow(fd, name, path)
+	if err != nil {
+		return nil, err
+	}
+	if uint64(st.Size()) != e.SizeBytes {
+		err = fmt.Errorf("filestore %q size %d does not match sidecar %d", path, st.Size(), e.SizeBytes)
+	} else if e.Delta == nil && e.Fingerprint != "" {
+		var fp string
+		fp, err = checkpoint.FingerprintReaderAt(f, st.Size())
+		if err == nil && fp != e.Fingerprint {
+			err = fmt.Errorf("filestore %q fingerprint mismatch", path)
+		}
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func validateFilestoreSidecarFromFile(snapDirFD int, snapshotDir string, tmpFile *os.File, tmpPath string, extentSnapshot bool, receipt *checkpoint.ResumePublishReceipt) (*checkpoint.FilestoreSidecar, error) {
+	data, err := io.ReadAll(tmpFile)
+	if err != nil {
+		return nil, fmt.Errorf("reading filestore sidecar temp file %q: %w", tmpPath, err)
+	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("filestore sidecar temp file %q is empty", tmpPath)
+	}
+	sidecarSum := sha256.Sum256(data)
+	if got := hex.EncodeToString(sidecarSum[:]); got != receipt.SidecarSHA256 {
+		return nil, fmt.Errorf("filestore sidecar %q sha256 %s does not match completion receipt %s", tmpPath, got, receipt.SidecarSHA256)
+	}
+
+	var sc checkpoint.FilestoreSidecar
+	if err := decodeStrictJSONWithSchema(data, filestoreSidecarSchema, &sc); err != nil {
+		return nil, fmt.Errorf("decoding filestore sidecar temp file %q: %w", tmpPath, err)
+	}
+
+	if len(sc.Filestores) != len(receipt.SnapshotFiles) {
+		return nil, fmt.Errorf("filestore sidecar %q has %d entries, completion receipt expects %d", tmpPath, len(sc.Filestores), len(receipt.SnapshotFiles))
+	}
+	if err := checkNoUnexpectedFilestoreArtifacts(snapDirFD, snapshotDir, receipt.SnapshotFiles); err != nil {
+		return nil, err
+	}
+
+	seenFiles := make(map[string]struct{}, len(sc.Filestores))
+	seenResources := make(map[checkpoint.ResourceID]struct{}, len(sc.Filestores))
+	if extentSnapshot && (len(sc.Filestores) != 1 || sc.Filestores[0].ResourcePath != "/" || sc.Filestores[0].File != "filestore-0") {
+		return nil, fmt.Errorf("extent snapshot requires one root filestore in %q", tmpPath)
+	}
+	for i := range sc.Filestores {
+		e := &sc.Filestores[i]
+		if _, dup := seenFiles[e.File]; dup {
+			return nil, fmt.Errorf("duplicate filestore artifact %q in %q", e.File, tmpPath)
+		}
+		seenFiles[e.File] = struct{}{}
+		rid := checkpoint.ResourceID{ContainerName: e.ResourceContainer, Path: e.ResourcePath}
+		if _, dup := seenResources[rid]; dup {
+			return nil, fmt.Errorf("duplicate filestore resource %+v in %q", rid, tmpPath)
+		}
+		seenResources[rid] = struct{}{}
+
+		if size, ok := receipt.SnapshotFiles[e.File]; !ok || size < 0 || uint64(size) != e.SizeBytes {
+			return nil, fmt.Errorf("filestore %q missing or wrong size in completion receipt", e.File)
+		}
+		if extentSnapshot {
+			if e.Delta == nil || e.Delta.Frozen == nil {
+				return nil, fmt.Errorf("missing frozen ownership in %q", tmpPath)
+			}
+			frozen := e.Delta.Frozen
+			if frozen.SnapshotID != receipt.SnapshotID || frozen.BaseSize < 0 || frozen.BaseFingerprint == "" {
+				return nil, fmt.Errorf("invalid frozen layer identity in %q", tmpPath)
+			}
+			if err := checkpoint.ValidateFilestoreExtents(frozen.LocalRanges, e.SizeBytes); err != nil {
+				return nil, err
+			}
+		} else if e.Delta != nil {
+			return nil, fmt.Errorf("unexpected frozen layer in %q", tmpPath)
+		}
+		f, err := openFilestoreAt(snapDirFD, snapshotDir, e)
+		if err != nil {
+			return nil, err
+		}
+		_ = f.Close()
+	}
+	return &sc, nil
+}
+
+func openAndValidateCheckpointImageFiles(imgDirFD int, imagePath string, snapDirFD int, allowNestedFilestores, strictImageDir bool, receipt *checkpoint.ResumePublishReceipt) (map[string]*os.File, func(), error) {
+	if err := checkImageDirectory(imgDirFD, imagePath, snapDirFD, allowNestedFilestores, strictImageDir, receipt); err != nil {
+		return nil, nil, err
+	}
+	pinned := make(map[string]*os.File, len(receipt.ImageFiles))
+	closeAll := func() {
+		for _, f := range pinned {
+			_ = f.Close()
+		}
+	}
+	for name, wantSize := range receipt.ImageFiles {
+		fullPath := filepath.Join(imagePath, name)
+		f, fi, err := openRegularAtNoFollow(imgDirFD, name, fullPath)
+		if err != nil {
+			closeAll()
+			return nil, nil, fmt.Errorf("opening checkpoint image artifact %q: %w", fullPath, err)
+		}
+		pinned[name] = f
+		if fi.Size() != wantSize {
+			closeAll()
+			return nil, nil, fmt.Errorf("checkpoint image artifact %q size %d does not match completion receipt %d", fullPath, fi.Size(), wantSize)
+		}
+	}
+	if deltaFile, ok := pinned["memory-delta.json"]; ok {
+		pagesSize, hasPages := receipt.ImageFiles[checkpointfiles.PagesFileName]
+		if !hasPages {
+			closeAll()
+			return nil, nil, fmt.Errorf("memory-delta.json in %q requires split pages files", imagePath)
+		}
+		if err := new(pageDelta).readFrom(deltaFile, filepath.Join(imagePath, "memory-delta.json"), pagesSize); err != nil {
+			closeAll()
+			return nil, nil, err
+		}
+	}
+	return pinned, closeAll, nil
+}
+
+// readFrom decodes the exact bytes checked by the strict schema. The
+// schema requires all offsets, length and main_logical_bytes and forbids
+// null scalars, so zero-valued offsets are unambiguous.
+func (delta *pageDelta) readFrom(f *os.File, deltaPath string, pagesSize int64) error {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("seeking memory delta file %q: %w", deltaPath, err)
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return fmt.Errorf("reading memory delta file %q: %w", deltaPath, err)
+	}
+	if len(data) == 0 {
+		return fmt.Errorf("memory delta file %q is empty", deltaPath)
+	}
+	if err := decodeStrictJSONWithSchema(data, memoryDeltaSchema, delta); err != nil {
+		return fmt.Errorf("parsing memory delta file %q: %w", deltaPath, err)
+	}
+	if delta.Generation == "" {
+		return fmt.Errorf("memory delta file %q is missing generation", deltaPath)
+	}
+	if delta.Parent != "" && delta.Parent == delta.Generation {
+		return fmt.Errorf("memory delta file %q parent matches generation %q", deltaPath, delta.Generation)
+	}
+	mainBytes := delta.Main
+	if mainBytes < 0 || mainBytes%checkpointPageSize != 0 {
+		return fmt.Errorf("memory delta file %q has invalid main_logical_bytes %d", deltaPath, mainBytes)
+	}
+	if pagesSize < 0 || pagesSize%checkpointPageSize != 0 {
+		return fmt.Errorf("pages.img size %d is not page-aligned for tracked memory delta %q", pagesSize, deltaPath)
+	}
+	var captured, logical int64
+	for _, r := range delta.Runs {
+		if delta.Parent == "" {
+			return fmt.Errorf("memory delta file %q has inherited runs without a parent generation", deltaPath)
+		}
+		out, old, length := r.Out, r.Old, r.Size
+		if out < logical || old < 0 || length <= 0 ||
+			out%checkpointPageSize != 0 || old%checkpointPageSize != 0 || length%checkpointPageSize != 0 ||
+			out > mainBytes || length > mainBytes-out {
+			return fmt.Errorf("memory delta file %q has invalid inherited range (out=%d old=%d len=%d main=%d)", deltaPath, out, old, length, mainBytes)
+		}
+		gap := out - logical
+		captured += gap
+		logical = out + length
+	}
+	if pagesSize < captured || (pagesSize-captured) < (mainBytes-logical) {
+		return fmt.Errorf("truncated tracked memory capture for %q: pages.img has %d bytes, need at least %d", deltaPath, pagesSize, captured+(mainBytes-logical))
+	}
+	return nil
+}
+
+func hashPinnedCheckpointImages(pinned map[string]*os.File, wantSizes map[string]int64) (map[string]string, error) {
+	digests := make(map[string]string, len(pinned))
+	for name, f := range pinned {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return nil, err
+		}
+		hash := sha256.New()
+		n, err := io.Copy(hash, f)
+		if err != nil {
+			return nil, err
+		}
+		if want, ok := wantSizes[name]; ok && n != want {
+			return nil, fmt.Errorf("image artifact %q hashed %d bytes, completion receipt expects %d", name, n, want)
+		}
+		digests[name] = fmt.Sprintf("%x", hash.Sum(nil))
+	}
+	return digests, nil
+}

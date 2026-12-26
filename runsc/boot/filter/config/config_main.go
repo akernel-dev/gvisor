@@ -118,20 +118,24 @@ var allowedSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 	},
 	unix.SYS_GETTID:       seccomp.MatchAll{},
 	unix.SYS_GETTIMEOFDAY: seccomp.MatchAll{},
+	// Frozen filestore data is copied between existing regular descriptors.
+	unix.SYS_COPY_FILE_RANGE: seccomp.PerArg{
+		seccomp.NonNegativeFD{}, seccomp.AnyValue{},
+		seccomp.NonNegativeFD{}, seccomp.AnyValue{},
+		seccomp.AnyValue{}, seccomp.EqualTo(0),
+	},
 	unix.SYS_IOCTL: seccomp.Or{
+		// Clone a private filestore into its empty checkpoint file.
+		seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+			seccomp.EqualTo(linux.FICLONE),
+			seccomp.NonNegativeFD{},
+		},
 		// These commands are needed for host FD.
 		seccomp.PerArg{
 			seccomp.NonNegativeFD{}, /* fd */
 			seccomp.EqualTo(linux.FIONREAD),
 			seccomp.AnyValue{}, /* int* */
-		},
-		// Needed to take reflink snapshots of the writable-layer filestore
-		// backing files inside the checkpoint's freeze window
-		// (--filestore-snapshot-dir).
-		seccomp.PerArg{
-			seccomp.NonNegativeFD{},         /* fd (snapshot destination) */
-			seccomp.EqualTo(linux.FICLONE),
-			seccomp.NonNegativeFD{}, /* fd (filestore source) */
 		},
 		// These commands are needed for terminal support, but we only allow
 		// setting/getting termios and winsize.
@@ -335,8 +339,8 @@ var allowedSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 	},
 	unix.SYS_TIMER_CREATE: seccomp.PerArg{
 		seccomp.EqualTo(unix.CLOCK_THREAD_CPUTIME_ID), /* which */
-		seccomp.AnyValue{}, /* sevp */
-		seccomp.AnyValue{}, /* timerid */
+		seccomp.AnyValue{},                            /* sevp */
+		seccomp.AnyValue{},                            /* timerid */
 	},
 	unix.SYS_TIMER_DELETE: seccomp.MatchAll{},
 	unix.SYS_TIMER_SETTIME: seccomp.PerArg{

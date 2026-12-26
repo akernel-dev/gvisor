@@ -37,12 +37,13 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/proc"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/state"
 	"gvisor.dev/gvisor/pkg/sentry/time"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sentry/watchdog"
 	"gvisor.dev/gvisor/pkg/state/statefile"
-	"gvisor.dev/gvisor/pkg/sync"
+
 	"gvisor.dev/gvisor/pkg/timing"
 	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/boot/pprof"
@@ -235,7 +236,6 @@ func newProcInternalData(conf *config.Config, spec *specs.Spec) *proc.InternalDa
 // all containers and triggers the full sandbox restore after the last
 // container is restored.
 type restorer struct {
-	mu sync.Mutex
 
 	// totalContainers is the number of containers expected to be restored in
 	// the sandbox. Sandbox restore can only happen, after all containers have
@@ -263,7 +263,10 @@ type restorer struct {
 	// It is created as soon as possible, and may be restored to as soon as
 	// the first container is restored, which is earlier than when the sandbox's
 	// kernel object is created.
-	mainMF *pgalloc.MemoryFile
+	mainMF     *pgalloc.MemoryFile
+	mounts     *restoreMounts
+	adoptedMFs map[*pgalloc.MemoryFile]bool
+	adoptedFDs map[int]bool
 
 	// asyncMFLoader is used to load the MemoryFile pages. It handles the
 	// asynchronous loading of the memory pages.
@@ -285,11 +288,85 @@ type restorer struct {
 
 	// rootFsOutputTar is the file to write the rootfs upper layer tar archive to.
 	rootFsOutputTar *os.File
+
+	// Optional root baseline donated at restore time.
+	filestoreBaselineFile *os.File
+}
+
+func closeRestoreFDs(stdios, gofers, stores []*fd.FD, device *fd.FD) {
+	for _, group := range [][]*fd.FD{stdios, gofers, stores, {device}} {
+		for _, f := range group {
+			if f != nil && f.FD() >= 0 {
+				f.Close()
+			}
+		}
+	}
+}
+
+// abort runs after admission stops, without Loader.mu. Loader completion
+// must precede unmapping any read destination.
+func (r *restorer) abort() {
+	if r.asyncMFLoader != nil {
+		r.asyncMFLoader.Abort()
+	}
+	if r.stateFile != nil {
+		r.stateFile.Close()
+		r.stateFile = nil
+	}
+	r.closeFilestoreBaselines()
+	if r.deviceFile != nil && r.deviceFile.FD() >= 0 {
+		r.deviceFile.Close()
+	}
+	if r.mainMF != nil && !r.adoptedMFs[r.mainMF] {
+		r.mainMF.DiscardRestore()
+	}
+	for _, c := range r.containers {
+		closeRestoreFDs(c.stdioFDs, c.goferFDs, c.goferFilestoreFDs, c.devGoferFD)
+		for _, custom := range c.passFDs {
+			// Passed host descriptors are borrowed.
+			if r.mounts != nil {
+				r.adoptedFDs[custom.host.FD()] = true
+			}
+		}
+	}
+	if r.mounts == nil {
+		return
+	}
+	for _, mf := range r.mounts.mfmap {
+		if !r.adoptedMFs[mf] {
+			mf.DiscardRestore()
+			r.adoptedMFs[mf] = true
+		}
+	}
+	for _, raw := range r.mounts.fdmap {
+		if !r.adoptedFDs[raw] {
+			unix.Close(raw)
+			r.adoptedFDs[raw] = true
+		}
+	}
+}
+
+func (r *restorer) closeFilestoreBaselines() {
+	if r.filestoreBaselineFile != nil {
+		_ = r.filestoreBaselineFile.Close()
+		r.filestoreBaselineFile = nil
+	}
+}
+
+// registerRoot publishes admission only after the metadata and root are ready.
+// The caller holds cm.restoreMu and l.mu.
+// +checklocks:l.mu
+func (r *restorer) registerRoot(l *Loader) {
+	r.containers = append(r.containers, &l.root)
+	l.state = restoringUnstarted
 }
 
 // restoreSubcontainer restores a subcontainer.
 func (r *restorer) restoreSubcontainer(spec *specs.Spec, conf *config.Config, l *Loader, cid string, stdioFDs, goferFDs, goferFilestoreFDs []*fd.FD, devGoferFD *fd.FD, goferMountConfs []specutils.GoferMountConf) error {
-	containerName := l.registerContainer(spec, cid)
+	containerName, err := l.registerContainer(spec, cid)
+	if err != nil {
+		return err
+	}
 	info := &containerInfo{
 		cid:               cid,
 		containerName:     containerName,
@@ -306,9 +383,6 @@ func (r *restorer) restoreSubcontainer(spec *specs.Spec, conf *config.Config, l 
 
 // restoreContainerInfo restores a container.
 func (r *restorer) restoreContainerInfo(l *Loader, info *containerInfo) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	for _, container := range r.containers {
 		if container.containerName == info.containerName {
 			return fmt.Errorf("container %q already restored", info.containerName)
@@ -350,6 +424,48 @@ func (r *restoreMounts) String() string {
 	return fmt.Sprintf("fdmap: %#v, mfmap: %v, fsCheckpointedMfs: %v", r.fdmap, r.mfmap, r.fsCheckpointedMfs)
 }
 
+// configureRestoreMounts checks every member before transferring any FDs or
+// creating a MemoryFile, which can truncate a fresh writable backing file.
+//
+// +checklocks:l.mu
+func (r *restorer) configureRestoreMounts(l *Loader, rm *restoreMounts) error {
+	cu := cleanup.Make(func() {
+		r.closeFilestoreBaselines()
+		for _, cont := range r.containers {
+			closeRestoreFDs(cont.stdioFDs, cont.goferFDs, cont.goferFilestoreFDs, cont.devGoferFD)
+		}
+	})
+	defer cu.Clean()
+	mounters := make([]*containerMounter, len(r.containers))
+	for i, cont := range r.containers {
+		mounters[i] = l.newContainerMounter(cont)
+		if err := mounters[i].validateRestoreFDs(cont.conf, cont == &l.root && r.filestoreBaselineFile != nil); err != nil {
+			return fmt.Errorf("invalid restore mounts for %q: %w", cont.cid, err)
+		}
+	}
+	for i, cont := range r.containers {
+		var deferredBase *os.File
+		if cont == &l.root {
+			deferredBase = r.filestoreBaselineFile
+			r.filestoreBaselineFile = nil
+		}
+		if err := mounters[i].configureRestore(rm, cont.conf, deferredBase); err != nil {
+			return fmt.Errorf("configuring filesystem restore: %v", err)
+		}
+
+		for i, fd := range cont.stdioFDs {
+			key := host.MakeResourceID(cont.containerName, i)
+			rm.fdmap[key] = fd.Release()
+		}
+		for _, customFD := range cont.passFDs {
+			key := host.MakeResourceID(cont.containerName, customFD.guest)
+			rm.fdmap[key] = customFD.host.FD()
+		}
+	}
+	cu.Release()
+	return nil
+}
+
 func (r *restorer) restore(l *Loader) error {
 	log.Infof("Starting to restore %d containers", len(r.containers))
 
@@ -376,20 +492,13 @@ func (r *restorer) restore(l *Loader) error {
 	if err != nil {
 		return fmt.Errorf("creating platform: %v", err)
 	}
+	r.deviceFile = nil
 
 	// Start the old watchdog before replacing it with a new one below.
 	l.watchdog.Start()
 
 	// Release the kernel and replace it with a new one that will be restored into.
-	var oldNvidiaDriverVersion nvconf.DriverVersion
-	if l.k != nil {
-		oldNvidiaDriverVersion = l.k.NvidiaDriverVersion
-		l.k.Release()
-	}
-	l.k = &kernel.Kernel{
-		Platform: p,
-	}
-	l.k.SetMemoryFile(r.mainMF)
+	oldNvidiaDriverVersion := l.replaceKernel(p, r.mainMF)
 
 	if l.root.conf.ProfileEnable {
 		// pprof.Initialize opens /proc/self/maps, so has to be called before
@@ -440,54 +549,19 @@ func (r *restorer) restore(l *Loader) error {
 		sharedMfs:         make(map[string]bool),
 		fsCheckpointedMfs: make(map[checkpoint.ResourceID]struct{}),
 	}
-	cleanMnts := cleanup.Make(func() {
-		cleanedMFs := make(map[*pgalloc.MemoryFile]struct{})
-		for _, mf := range restoreMnts.mfmap {
-			if _, ok := cleanedMFs[mf]; !ok {
-				cleanedMFs[mf] = struct{}{}
-				if !mf.IsAsyncLoading() {
-					mf.Destroy()
-				}
-			}
-		}
-		borrowedFDs := make(map[int]struct{})
-		for _, cont := range r.containers {
-			for _, customFD := range cont.passFDs {
-				borrowedFDs[customFD.host.FD()] = struct{}{}
-			}
-		}
-		closedFDs := make(map[int]struct{})
-		for _, rawFD := range restoreMnts.fdmap {
-			if _, borrowed := borrowedFDs[rawFD]; !borrowed {
-				if _, closed := closedFDs[rawFD]; !closed {
-					closedFDs[rawFD] = struct{}{}
-					_ = unix.Close(rawFD)
-				}
-			}
-		}
-	})
-	defer cleanMnts.Clean()
+	r.mounts = &restoreMnts
+	r.adoptedMFs = make(map[*pgalloc.MemoryFile]bool)
+	r.adoptedFDs = make(map[int]bool)
 
-	for _, cont := range r.containers {
-		// TODO(b/298078576): Need to process hints here probably
-		mntr := l.newContainerMounter(cont)
-		if err = mntr.configureRestore(&restoreMnts); err != nil {
-			return fmt.Errorf("configuring filesystem restore: %v", err)
-		}
-
-		for i, fd := range cont.stdioFDs {
-			key := host.MakeResourceID(cont.containerName, i)
-			restoreMnts.fdmap[key] = fd.Release()
-		}
-		for _, customFD := range cont.passFDs {
-			key := host.MakeResourceID(cont.containerName, customFD.guest)
-			restoreMnts.fdmap[key] = customFD.host.FD()
-		}
+	if err := r.configureRestoreMounts(l, &restoreMnts); err != nil {
+		return err
 	}
 
 	log.Debugf("Restore using mounts: %v", &restoreMnts)
 	ctx := l.k.SupervisorContext()
 	ctxValues := map[any]any{
+		vfs.CtxAdoptedFDs:                 r.adoptedFDs,
+		pgalloc.CtxAdoptedMemoryFiles:     r.adoptedMFs,
 		vfs.CtxRestoreFilesystemFDMap:     restoreMnts.fdmap,
 		pgalloc.CtxMemoryFileMap:          restoreMnts.mfmap,
 		devutil.CtxDevGoferClientProvider: l.k,
@@ -502,7 +576,6 @@ func (r *restorer) restore(l *Loader) error {
 		// background goroutine.
 		r.asyncMFLoader.KickoffPrivate(ctx, restoreMnts.mfmap)
 	}
-	cleanMnts.Release()
 
 	ctx, err = r.prepareNvproxyRestoreContextLocked(ctx, l)
 	if err != nil {
@@ -546,6 +619,21 @@ func (r *restorer) restore(l *Loader) error {
 				return err
 			}
 			r.timer.Reached("MFs loaded")
+		}
+	}
+
+	if r.mainMF.HasParentMapping() {
+		if err := l.k.ArmParentCOW(); err != nil {
+			return fmt.Errorf("protect parent pages: %w", err)
+		}
+	}
+
+	for _, mf := range restoreMnts.mfmap {
+		if mf.UsesLazyFilestore() {
+			if err := l.k.ResetFilestoreMappings(); err != nil {
+				return fmt.Errorf("reset filestore mappings: %w", err)
+			}
+			break
 		}
 	}
 
@@ -626,6 +714,7 @@ func (r *restorer) restore(l *Loader) error {
 	}
 
 	r.stateFile.Close()
+	r.stateFile = nil
 
 	// Transfer ownership of the `timer` to a new goroutine.
 	// This is because `timer.Log` blocks until all timed tasks are finished,
@@ -721,10 +810,14 @@ func (r *restorer) calculateWallTimeSavings(s *Savings) error {
 func (l *Loader) save(o *control.SaveOpts) error {
 	saveOpts, err := control.ConvertToStateSaveOpts(o)
 	if err != nil {
-		l.k.OnCheckpointAttempt(err)
-		if len(o.SplitFSCheckpointPaths) > 0 {
-			l.k.SignalAllFSSaveWaiters(err)
+		l.saveMu.Lock()
+		if k, kerr := l.activeKernel(); kerr == nil {
+			k.OnCheckpointAttempt(err)
+			if len(o.SplitFSCheckpointPaths) > 0 {
+				k.SignalAllFSSaveWaiters(err)
+			}
 		}
+		l.saveMu.Unlock()
 		return err
 	}
 	defer saveOpts.Close()
@@ -739,19 +832,28 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *control.SaveRe
 	l.saveMu.Lock()
 	defer l.saveMu.Unlock()
 
+	k, err := l.activeKernel()
+	if err != nil {
+		return err
+	}
+
 	hasFSSave := saveOpts.FSSaveOpts != nil
 	defer func() {
 		// This closure is required to capture the final value of err.
-		l.k.OnCheckpointAttempt(err)
+		k.OnCheckpointAttempt(err)
 		if hasFSSave {
-			l.k.SignalAllFSSaveWaiters(err)
+			k.SignalAllFSSaveWaiters(err)
 		}
 	}()
 
 	if saveOpts.Metadata == nil {
 		saveOpts.Metadata = make(map[string]string)
 	}
-	saveOpts.Metadata[ContainerCountKey] = strconv.Itoa(l.containerCount())
+	containerSpecs, err := l.checkpointSpecs()
+	if err != nil {
+		return err
+	}
+	saveOpts.Metadata[ContainerCountKey] = strconv.Itoa(len(containerSpecs))
 
 	// Save runsc version.
 	saveOpts.Metadata[VersionKey] = version.Version()
@@ -759,7 +861,7 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *control.SaveRe
 	saveOpts.Metadata[networkKey] = l.root.conf.Network.String()
 
 	// Save container specs.
-	specsStr, err := specutils.ConvertSpecsToString(l.GetContainerSpecs())
+	specsStr, err := specutils.ConvertSpecsToString(containerSpecs)
 	if err != nil {
 		return err
 	}
@@ -768,18 +870,109 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *control.SaveRe
 	// Save start time of the runsc process.
 	saveOpts.StartTime = starttime.Get()
 
-	if err := l.setNvproxyDeviceRemapMetadata(saveOpts); err != nil {
+	if err := l.setNvproxyDeviceRemapMetadata(saveOpts, containerSpecs); err != nil {
 		return err
 	}
-	if err := l.setTPUDeviceRemapMetadata(saveOpts); err != nil {
+	if err := l.setTPUDeviceRemapMetadata(saveOpts, containerSpecs); err != nil {
 		return err
 	}
 
 	state := control.State{
-		Kernel:   l.k,
+		Kernel:   k,
 		Watchdog: l.watchdog,
 	}
 	return state.SaveWithOpts(saveOpts, execOpts)
+}
+
+var releaseKernelFn = func(k *kernel.Kernel) {
+	k.Release()
+}
+
+// replaceKernel drains in-flight saveMu readers, releases the old kernel while
+// l.state is restoringUnstarted (and cm.restoreMu is held), and then installs
+// the new restore kernel under saveMu -> mu without exposing a nil l.k window
+// or publishing newK before oldK.Release completes.
+func (l *Loader) replaceKernel(p platform.Platform, mf *pgalloc.MemoryFile) nvconf.DriverVersion {
+	newK := &kernel.Kernel{
+		Platform: p,
+	}
+	newK.SetMemoryFile(mf)
+
+	l.saveMu.Lock()
+	l.mu.Lock()
+	oldK := l.k
+	l.mu.Unlock()
+	l.saveMu.Unlock()
+
+	var oldNvidiaDriverVersion nvconf.DriverVersion
+	if oldK != nil {
+		oldNvidiaDriverVersion = oldK.NvidiaDriverVersion
+		releaseKernelFn(oldK)
+	}
+
+	l.saveMu.Lock()
+	l.mu.Lock()
+	l.k = newK
+	l.mu.Unlock()
+	l.saveMu.Unlock()
+	return oldNvidiaDriverVersion
+}
+
+// activeKernelLocked returns the current kernel when the loader is not in a
+// restore transition or failed-restore state.
+//
+// +checklocks:l.mu
+func (l *Loader) activeKernelLocked() (*kernel.Kernel, error) {
+	if l.state == restoringUnstarted || l.state == restoreFailed {
+		return nil, fmt.Errorf("sandbox kernel unavailable while in state=%s", l.state)
+	}
+	if l.k == nil {
+		return nil, fmt.Errorf("sandbox kernel is not initialized")
+	}
+	return l.k, nil
+}
+
+// activeKernel returns the current kernel under l.mu, rejecting restore
+// transition and failed-restore states.
+//
+// +checklocksexclude:l.mu
+func (l *Loader) activeKernel() (*kernel.Kernel, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.activeKernelLocked()
+}
+
+// activeMemoryFileForDeltaLocked returns the active kernel's MemoryFile while
+// rejecting unstarted, restoring, or failed-restore states.
+//
+// +checklocks:l.mu
+func (l *Loader) activeMemoryFileForDeltaLocked() (*pgalloc.MemoryFile, error) {
+	if l.state != started && l.state != restoringStarted && l.state != restored {
+		return nil, fmt.Errorf("cannot update memory delta while sandbox is in state=%s", l.state)
+	}
+	if l.k == nil {
+		return nil, fmt.Errorf("sandbox kernel is not initialized")
+	}
+	mf := l.k.MemoryFile()
+	if mf == nil {
+		return nil, fmt.Errorf("sandbox has no memory file")
+	}
+	return mf, nil
+}
+
+func (l *Loader) discardMemoryDelta(args *MemoryDeltaArgs) error {
+	if args == nil || args.MemoryGeneration == "" {
+		return fmt.Errorf("memory generation must be non-empty")
+	}
+	l.saveMu.Lock()
+	defer l.saveMu.Unlock()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	mf, err := l.activeMemoryFileForDeltaLocked()
+	if err != nil {
+		return err
+	}
+	return mf.DiscardPendingMemoryDelta(args.MemoryGeneration)
 }
 
 func procFiles(conf *config.Config) []string {

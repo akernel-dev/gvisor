@@ -15,14 +15,156 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/runsc/flag"
 )
+
+func TestCheckpointMode(t *testing.T) {
+	for _, mode := range []string{"", "full", "incremental", "auto", "reflink"} {
+		flags := flag.NewFlagSet("test", flag.ContinueOnError)
+		RegisterFlags(flags)
+		if err := flags.Set("platform", "systrap"); err != nil {
+			t.Fatal(err)
+		}
+		if mode != "" {
+			if err := flags.Set("checkpoint-mode", mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c, err := NewFromFlags(flags)
+		switch mode {
+		case "", "full":
+			if err != nil || c.CheckpointMode != "full" || c.IncrementalCheckpoints() {
+				t.Fatalf("mode %q: want full, err=%v", mode, err)
+			}
+		case "incremental":
+			if err != nil || !c.IncrementalCheckpoints() || c.RestorePagePrefetch != "none" {
+				t.Fatalf("missing incremental defaults, err=%v", err)
+			}
+		default:
+			if err == nil || !strings.Contains(err.Error(), "invalid checkpoint mode") {
+				t.Fatalf("mode %q: got %v, want invalid checkpoint mode", mode, err)
+			}
+		}
+	}
+}
+
+func TestIncrementalCheckpointPolicy(t *testing.T) {
+	flags := flag.NewFlagSet("test", flag.ContinueOnError)
+	RegisterFlags(flags)
+	if flags.Lookup("memory-dirty-tracking") != nil {
+		t.Fatal("dirty tracking must follow the instance checkpoint mode")
+	}
+	if err := flags.Parse([]string{"--platform=systrap", "--checkpoint-mode=incremental", "--restore-page-prefetch=all"}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := NewFromFlags(flags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.RestorePagePrefetch != "all" {
+		t.Fatal("incremental mode replaced an explicit prefetch policy")
+	}
+	for _, override := range []func(*Config){
+		func(c *Config) { c.Platform = "kvm" },
+		func(c *Config) { c.CheckpointPageDir = "relative" },
+		func(c *Config) { c.NVProxy = true },
+		func(c *Config) { c.TPUProxy = true },
+		func(c *Config) { c.RDMAProxy = true },
+		func(c *Config) { c.FilestoreAdoptDir = "/external" },
+	} {
+		bad := *c
+		override(&bad)
+		if err := bad.Validate(); err == nil {
+			t.Fatal("accepted unsupported incremental checkpoint configuration")
+		}
+	}
+}
+
+func TestRestorePagePolicy(t *testing.T) {
+	for _, values := range [][]string{
+		{"none", "2", "1048576"}, {"all", "128", "67108864"},
+		{"bad", "12", "4194304"}, {"all", "-1", "4194304"},
+		{"all", "129", "4194304"}, {"all", "1", fmt.Sprint(hostarch.PageSize / 2)},
+		{"all", "1", "4194305"}, {"all", "1", "67112960"},
+	} {
+		t.Run(strings.Join(values, "/"), func(t *testing.T) {
+			flags := flag.NewFlagSet("test", flag.ContinueOnError)
+			RegisterFlags(flags)
+			for i, name := range []string{"restore-page-prefetch", "restore-io-parallelism", "restore-io-read-size"} {
+				if err := flags.Lookup(name).Value.Set(values[i]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			conf, err := NewFromFlags(flags)
+			valid := values[0] == "none" || values[1] == "128"
+			if !valid {
+				if err == nil {
+					t.Fatal("invalid policy accepted")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			copyFlags := flag.NewFlagSet("copy", flag.ContinueOnError)
+			RegisterFlags(copyFlags)
+			if err := copyFlags.Parse(conf.ToFlags()); err != nil {
+				t.Fatal(err)
+			}
+			copied, err := NewFromFlags(copyFlags)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if copied.RestorePagePrefetch != conf.RestorePagePrefetch || copied.RestoreIOParallelism != conf.RestoreIOParallelism || copied.RestoreIOReadSize != conf.RestoreIOReadSize {
+				t.Fatal("policy lost during child flag propagation")
+			}
+		})
+	}
+	var conf Config
+	if size, parallel := conf.RestorePageReadParams(); size != 4<<20 || parallel != 12 {
+		t.Fatalf("zero-value defaults: %d, %d", size, parallel)
+	}
+}
+
+func TestRestoreMappingUnit(t *testing.T) {
+	for _, unit := range []string{"0", fmt.Sprint(hostarch.PageSize), "65536", "2097152", "33554432", "1073741824", "1", fmt.Sprint(hostarch.PageSize / 2), "12288", "2147483648"} {
+		t.Run(unit, func(t *testing.T) {
+			flags := flag.NewFlagSet("test", flag.ContinueOnError)
+			RegisterFlags(flags)
+			if err := flags.Lookup("restore-map-unit").Value.Set(unit); err != nil {
+				t.Fatal(err)
+			}
+			conf, err := NewFromFlags(flags)
+			switch unit {
+			case "1", fmt.Sprint(hostarch.PageSize / 2), "12288", "2147483648":
+				if err == nil {
+					t.Fatal("invalid mapping granularity accepted")
+				}
+			default:
+				if err != nil {
+					t.Fatal(err)
+				}
+				copyFlags := flag.NewFlagSet("copy", flag.ContinueOnError)
+				RegisterFlags(copyFlags)
+				if err := copyFlags.Parse(conf.ToFlags()); err != nil {
+					t.Fatal(err)
+				}
+				copy, err := NewFromFlags(copyFlags)
+				if err != nil || copy.RestoreMapUnit != conf.RestoreMapUnit {
+					t.Fatalf("mapping granularity lost: %+v %v", copy, err)
+				}
+			}
+		})
+	}
+}
 
 func TestDefault(t *testing.T) {
 	testFlags := flag.NewFlagSet("test", flag.ContinueOnError)
@@ -1161,4 +1303,74 @@ func TestSignalUnkillablePolicy(t *testing.T) {
 		}()
 		_ = SignalUnkillablePolicy(-1).String()
 	})
+}
+
+func TestFilestoreRestoreModes(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want FilestoreRestoreMode
+	}{
+		{nil, RestoreDefault}, {[]string{"--filestore-lazy-restore"}, RestoreLazy},
+		{[]string{"--filestore-lazy-restore=true"}, RestoreLazy}, {[]string{"--filestore-lazy-restore=false"}, RestoreStandard},
+		{[]string{"--filestore-lazy-restore=standard"}, RestoreStandard}, {[]string{"--filestore-lazy-restore=lazy"}, RestoreLazy},
+	} {
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		RegisterFlags(fs)
+		if err := fs.Parse(append([]string{"--platform=systrap", "--filestore-adopt-dir=/baseline"}, tc.args...)); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := NewFromFlags(fs)
+		if err != nil || cfg.FilestoreLazyRestore != tc.want {
+			t.Fatalf("parse %v: got %v, %v", tc.args, cfg, err)
+		}
+		again := flag.NewFlagSet("test", flag.ContinueOnError)
+		RegisterFlags(again)
+		if err := again.Parse(cfg.ToFlags()); err != nil {
+			t.Fatal(err)
+		}
+		if got := flag.Get(again.Lookup("filestore-lazy-restore").Value); got != tc.want {
+			t.Errorf("propagated %v, want %v", got, tc.want)
+		}
+	}
+	for raw, want := range map[string]FilestoreRestoreMode{"true": RestoreLazy, "false": RestoreStandard, `"lazy"`: RestoreLazy, `""`: RestoreDefault} {
+		var mode FilestoreRestoreMode
+		if err := json.Unmarshal([]byte(raw), &mode); err != nil || mode != want {
+			t.Errorf("decode %s: %v, %v", raw, mode, err)
+		}
+	}
+	var mode FilestoreRestoreMode
+	if err := mode.Set("typo"); err == nil {
+		t.Fatal("invalid mode accepted")
+	}
+}
+
+func TestRestoreParentPages(t *testing.T) {
+	for _, policy := range []string{"off", "immutable", "writable"} {
+		flags := flag.NewFlagSet("restore", flag.ContinueOnError)
+		RegisterFlags(flags)
+		if got := flags.Lookup("restore-parent-pages").Value.String(); got != "off" {
+			t.Fatalf("unexpected default: %q", got)
+		}
+		if err := flags.Parse([]string{"--restore-parent-pages=" + policy}); err != nil {
+			t.Fatal(err)
+		}
+		c, err := NewFromFlags(flags)
+		if policy == "writable" {
+			if err == nil {
+				t.Fatal("accepted writable parent mappings")
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		child := flag.NewFlagSet("child", flag.ContinueOnError)
+		RegisterFlags(child)
+		if err := child.Parse(c.ToFlags()); err != nil {
+			t.Fatal(err)
+		}
+		if got := child.Lookup("restore-parent-pages").Value.String(); got != policy {
+			t.Fatalf("got %q, want %q", got, policy)
+		}
+	}
 }

@@ -997,11 +997,16 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 
 	// Save the kernel state.
 	kernelStart := time.Now()
-	stats, err := state.Save(ctx, stateFile, k)
-	if err != nil {
+	// Per-type profiling and formatting run while tasks are paused.
+	if log.IsLogging(log.Debug) {
+		stats, err := state.Save(ctx, stateFile, k)
+		if err != nil {
+			return err
+		}
+		log.Debugf("Kernel save stats: %s", stats.String())
+	} else if err := state.SaveWithoutStats(ctx, stateFile, k); err != nil {
 		return err
 	}
-	log.Infof("Kernel save stats: %s", stats.String())
 	log.Infof("Kernel save took [%s].", time.Since(kernelStart))
 
 	if fsOpts != nil {

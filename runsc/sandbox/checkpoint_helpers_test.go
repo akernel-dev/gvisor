@@ -151,9 +151,11 @@ func simulateSentrySaveFiles(o *control.SaveOpts, attempt int, extent bool) erro
 		}
 	}
 	var entries []checkpoint.FilestoreSidecarEntry
-	if len(o.FilestoreSnapshot) > 0 {
-		target := o.FilestoreSnapshot[0]
+	for i, target := range o.FilestoreSnapshot {
 		fsData := fmt.Sprintf("filestore-clone-attempt-%d", attempt)
+		if i > 0 {
+			fsData += target.Name
+		}
 		fsFile := o.Files[target.FDIndex]
 		if _, err := fsFile.WriteString(fsData); err != nil {
 			return err

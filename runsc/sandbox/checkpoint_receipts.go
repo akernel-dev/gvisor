@@ -314,8 +314,8 @@ func validateFilestoreSidecarFromFile(snapDirFD int, snapshotDir string, tmpFile
 
 	seenFiles := make(map[string]struct{}, len(sc.Filestores))
 	seenResources := make(map[checkpoint.ResourceID]struct{}, len(sc.Filestores))
-	if extentSnapshot && (len(sc.Filestores) != 1 || sc.Filestores[0].ResourcePath != "/" || sc.Filestores[0].File != "filestore-0") {
-		return nil, fmt.Errorf("extent snapshot requires one root filestore in %q", tmpPath)
+	if extentSnapshot && (len(sc.Filestores) == 0 || sc.Filestores[0].ResourcePath != "/" || sc.Filestores[0].File != "filestore-0") {
+		return nil, fmt.Errorf("extent snapshot requires a root filestore in %q", tmpPath)
 	}
 	for i := range sc.Filestores {
 		e := &sc.Filestores[i]

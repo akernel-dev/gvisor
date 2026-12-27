@@ -278,6 +278,7 @@ func TestResumePublishOptsValidation(t *testing.T) {
 		metaIdx := add()
 		pagesIdx := add()
 		fsIdx := add()
+		dataIdx := add()
 		sidecarIdx := add()
 		imgReceiptIdx := add()
 		snapReceiptIdx := add()
@@ -287,6 +288,11 @@ func TestResumePublishOptsValidation(t *testing.T) {
 			ResourceID: checkpoint.ResourceID{ContainerName: "c", Path: "/"},
 			Name:       "filestore-0",
 			FDIndex:    fsIdx,
+		}, {
+			SnapshotID: "SNAP-1",
+			ResourceID: checkpoint.ResourceID{ContainerName: "c", Path: "/data"},
+			Name:       "filestore-1",
+			FDIndex:    dataIdx,
 		}}
 		o.FilestoreSidecarFDIndex = sidecarIdx
 		o.ResumePublish = &ResumePublishOpts{
@@ -318,6 +324,9 @@ func TestResumePublishOptsValidation(t *testing.T) {
 			t.Fatal(err)
 		}
 		if _, err := o.Files[fsIdx].WriteString("filestore-bytes"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := o.Files[dataIdx].WriteString("data"); err != nil {
 			t.Fatal(err)
 		}
 		sidecarBytes, err := checkpoint.MarshalFilestoreSidecar(nil)
@@ -374,6 +383,7 @@ func TestResumePublishOptsValidation(t *testing.T) {
 			r.ImageFiles["pages.img"] != 4096 ||
 			r.ImageFiles["memory-delta.json"] != int64(len(`{"generation":"G1","main_logical_bytes":4096}`)) ||
 			r.SnapshotFiles["filestore-0"] != int64(len("filestore-bytes")) ||
+			r.SnapshotFiles["filestore-1"] != int64(len("data")) ||
 			r.SidecarBytes != int64(len(sidecarBytes)) ||
 			r.SidecarSHA256 != sidecarSHA256 ||
 			r.SidecarDev != sidecarSt.Dev ||
@@ -485,6 +495,18 @@ func TestResumePublishOptsValidation(t *testing.T) {
 		build func() *SaveOpts
 	}{
 		{
+			name: "reject-mixed-filestore-generations",
+			build: func() *SaveOpts {
+				return withFiles(&SaveOpts{
+					FilestoreSnapshot: []FilestoreSnapshotTarget{
+						{Name: "filestore-0", ResourceID: checkpoint.ResourceID{ContainerName: "c", Path: "/"}, FDIndex: 1, SnapshotID: "a"},
+						{Name: "filestore-1", ResourceID: checkpoint.ResourceID{ContainerName: "c", Path: "/data"}, FDIndex: 2, SnapshotID: "b"},
+					},
+					FilestoreSidecarFDIndex: 3,
+					ResumePublish:           &ResumePublishOpts{CaptureID: "c", SandboxID: "s", ContainerID: "k", ImageReceiptFDIndex: 4, SnapshotReceiptFDIndex: 5, ExtentMode: true, SnapshotID: "a"},
+				}, 6)
+			},
+		}, {
 			name: "reject-checkpoint-gofer",
 			build: func() *SaveOpts {
 				return withFiles(&SaveOpts{

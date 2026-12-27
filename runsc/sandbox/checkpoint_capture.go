@@ -360,15 +360,16 @@ func (dirs *captureDirs) preflight(imagePath string, opts *CheckpointOpts, split
 }
 
 func (d *captureDirs) addFilestores(files *localUncommittedArtifacts, opts *CheckpointOpts, opt *control.SaveOpts) error {
+	// The entire frozen set is covered by one extent completion receipt.
+	var id string
+	if opts.extentSnapshot {
+		id = rand.Text()
+	}
 	for i, target := range opts.FilestoreSnapshotTargets {
 		name := "filestore-" + strconv.Itoa(i)
 		f, err := files.createAt(d.snapshot, name, filepath.Join(opts.FilestoreSnapshotDir, name), unix.O_RDWR, 0600)
 		if err != nil {
 			return fmt.Errorf("creating filestore snapshot artifact: %w", err)
-		}
-		var id string
-		if opts.extentSnapshot {
-			id = rand.Text()
 		}
 		opt.FilestoreSnapshot = append(opt.FilestoreSnapshot, control.FilestoreSnapshotTarget{
 			SnapshotID: id,

@@ -376,11 +376,13 @@ func setSaveOptsForLocalCheckpointFiles(o *SaveOpts, saveOpts *state.SaveOpts) e
 			return err
 		}
 		if rp.ExtentMode {
-			if len(o.FilestoreSnapshot) != 1 || o.FilestoreSnapshot[0].ResourceID.Path != "/" || o.FilestoreSnapshot[0].Name != "filestore-0" {
-				return fmt.Errorf("extent resume-publish completion receipts require a single root filestore-0 snapshot target")
+			if len(o.FilestoreSnapshot) == 0 || o.FilestoreSnapshot[0].ResourceID.Path != "/" {
+				return fmt.Errorf("extent resume-publish completion receipts require a root filestore")
 			}
-			if o.FilestoreSnapshot[0].SnapshotID == "" || o.FilestoreSnapshot[0].SnapshotID != rp.SnapshotID {
-				return fmt.Errorf("extent resume-publish snapshot_id %q does not match filestore target %q", rp.SnapshotID, o.FilestoreSnapshot[0].SnapshotID)
+			for i, t := range o.FilestoreSnapshot {
+				if t.SnapshotID != rp.SnapshotID || t.Name != fmt.Sprintf("filestore-%d", i) || t.ResourceID.ContainerName != o.FilestoreSnapshot[0].ResourceID.ContainerName {
+					return fmt.Errorf("extent resume-publish snapshot_id %q does not match filestore target %q", rp.SnapshotID, t.Name)
+				}
 			}
 		} else {
 			for i := range o.FilestoreSnapshot {

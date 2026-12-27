@@ -954,7 +954,7 @@ func TestRestoreFailureClosesDonatedBaseline(t *testing.T) {
 	}
 	l := &Loader{}
 	l.restoreDone = sync.NewCond(&l.mu)
-	cm := containerManager{l: l, restorer: &restorer{filestoreBaselineFile: f}}
+	cm := containerManager{l: l, restorer: &restorer{filestoreBaselines: filestoreBaselines{{Path: "/"}: f}}}
 	cm.onRestoreFailed(fmt.Errorf("invalid state file"))
 	if _, err := f.Stat(); err == nil {
 		t.Errorf("restore failure left %s open", f.Name())

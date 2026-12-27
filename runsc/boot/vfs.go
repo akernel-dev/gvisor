@@ -1805,27 +1805,40 @@ func (c *containerMounter) makeMountPoint(
 
 // validateRestoreFDs mirrors prepareMounts and the host's filestore donation
 // order. A lazy root takes a second FD unless its baseline came with Restore.
-func (c *containerMounter) validateRestoreFDs(conf *config.Config, donated bool) error {
-	mounts := 1 // rootfs
+func (c *containerMounter) validateRestoreFDs(conf *config.Config, bases filestoreBaselines) error {
+	paths := []string{"/"}
 	for _, m := range c.mounts {
 		if specutils.HasMountConfig(m) {
-			mounts++
+			paths = append(paths, m.Destination)
 		}
 	}
-	if len(c.goferMountConfs) != mounts {
-		return fmt.Errorf("got %d gofer mount configurations, want %d", len(c.goferMountConfs), mounts)
+	if len(c.goferMountConfs) != len(paths) {
+		return fmt.Errorf("got %d gofer mount configurations, want %d", len(c.goferMountConfs), len(paths))
 	}
 	gofers, stores := 1, 0
+	var ids []checkpoint.ResourceID
 	for i, m := range c.goferMountConfs {
 		if i != 0 && (m.ShouldUseLisafs() || m.ShouldUseErofs()) {
 			gofers++
 		}
 		if m.IsFilestorePresent() {
 			stores++
+			if bases != nil {
+				id := checkpoint.ResourceID{ContainerName: c.containerName, Path: paths[i]}
+				if m.IsSelfBacked() || bases[id] == nil {
+					return fmt.Errorf("missing or incompatible filestore baseline for %v", id)
+				}
+				ids = append(ids, id)
+			}
 		}
 	}
-	if donated && (!c.goferMountConfs[0].IsFilestorePresent() || conf.FilestoreAdoptDir != "" || conf.FilestoreLazyRestore == config.RestoreLazy) {
-		return fmt.Errorf("donated baseline requires a disk-backed root without a create-time baseline")
+	if bases != nil {
+		if len(bases) != stores || conf.FilestoreAdoptDir != "" || conf.FilestoreLazyRestore == config.RestoreLazy {
+			return fmt.Errorf("donated filestores do not match restore mounts")
+		}
+		if err := ValidateImageFilestores(ids); err != nil {
+			return err
+		}
 	}
 	if conf.FilestoreLazyRestore == config.RestoreLazy {
 		if conf.FilestoreAdoptDir == "" || c.goferMountConfs[0].Upper != specutils.AnonOverlay || stores != 1 {
@@ -1840,7 +1853,7 @@ func (c *containerMounter) validateRestoreFDs(conf *config.Config, donated bool)
 }
 
 // configureRestore consumes the validated FDs for one restored member.
-func (c *containerMounter) configureRestore(restoreMnts *restoreMounts, conf *config.Config, deferredBase *os.File) error {
+func (c *containerMounter) configureRestore(restoreMnts *restoreMounts, conf *config.Config, bases filestoreBaselines) error {
 	// Compare createMountNamespace(); rootfs always consumes a gofer FD and a
 	// filestore FD is consumed if the rootfs GoferMountConf indicates so.
 	rootKey := checkpoint.ResourceID{ContainerName: c.containerName, Path: "/"}
@@ -1848,7 +1861,7 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts, conf *co
 
 	if rootfsConf := c.goferMountConfs[0]; rootfsConf.IsFilestorePresent() {
 		local := c.goferFilestoreFDs.removeAsFD().ReleaseToFile("overlay-filestore")
-		base := deferredBase
+		base := bases.take(rootKey)
 		if base == nil && conf.FilestoreLazyRestore == config.RestoreLazy {
 			base = c.goferFilestoreFDs.removeAsFD().ReleaseToFile("filestore-baseline")
 		}
@@ -1891,7 +1904,7 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts, conf *co
 			restoreMnts.fdmap[key] = submount.goferFD.Release()
 		}
 		if submount.filestoreFD != nil {
-			mf, loaded, err := createPrivateMemoryFile(submount.filestoreFD.ReleaseToFile("overlay-filestore"), key, c.containerID, c.l.fsRestore, conf.FilestoreAdoptDir != "", nil)
+			mf, loaded, err := createPrivateMemoryFile(submount.filestoreFD.ReleaseToFile("overlay-filestore"), key, c.containerID, c.l.fsRestore, conf.FilestoreAdoptDir != "", bases.take(key))
 			if err != nil {
 				return fmt.Errorf("failed to create private memory file for mount %q: %w", submount.mount.Destination, err)
 			}

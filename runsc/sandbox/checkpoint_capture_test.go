@@ -1016,7 +1016,7 @@ func TestPrivateOnlineCaptureOnlyPublishesCompleteImage(t *testing.T) {
 	syncDirFDFn = func(int, string) error { return fmt.Errorf("sync of disposable directory") }
 	work, out := t.TempDir(), t.TempDir()
 	opts := CheckpointOpts{Compression: "none", Resume: true}
-	targets := []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}}
+	targets := []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}, {ContainerName: "c", Path: "/data"}}
 	var head, next boot.CheckpointHead
 	defer next.Close()
 	opts.FilestoreSnapshotTargets = targets
@@ -1024,13 +1024,53 @@ func TestPrivateOnlineCaptureOnlyPublishesCompleteImage(t *testing.T) {
 	if err := sb.captureAutomatic(&config.Config{}, "c", work, &opts, nil, &head, &state); err != nil || state.retainStop || sb.Checkpointed || state.pending != opts.generation {
 		t.Fatalf("private capture: state=%+v, checkpointed=%t, err=%v", state, sb.Checkpointed, err)
 	}
-	im := imageManifest{Version: 1, Generation: opts.generation}
-	if err := opts.assembleImage(out, filepath.Join(work, "capture"), filepath.Join(work, "frozen"), &head, &im, &next, 0, nil, 0); err != nil {
+	im := imageManifest{Version: boot.ImageVersion, Generation: opts.generation}
+	if err := opts.assembleImage(out, filepath.Join(work, "capture"), filepath.Join(work, "frozen"), &head, &im, &next, nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
-	if !next.Root || im.Root == nil || im.Root.Delta != nil {
-		t.Fatal("missing or incomplete assembled root")
+	if len(next.Filestores) != 2 || len(im.Filestores) != 2 {
+		t.Fatal("missing assembled filestore")
 	}
+	for i, e := range im.Filestores {
+		if e.Delta != nil || next.Filestores[i] != targets[i] || e.ResourcePath != targets[i].Path || e.Written != int64(e.SizeBytes) || e.Inherited != 0 {
+			t.Fatalf("incomplete filestore %d: %+v", i, e)
+		}
+	}
+	// No partially assembled set can replace the current generation. The
+	// complete retry must validate every member in its restore position.
+	dest := t.TempDir()
+	if err := publishImage(out, filepath.Join(dest, automaticDir), &im, &next); err != nil {
+		t.Fatal(err)
+	}
+	var image boot.RestoreOpts
+	defer image.Close()
+	if err := restoreImage(dest, "", &image); err != nil {
+		t.Fatal(err)
+	}
+	if err := image.VerifyPublishedImage(im.Generation, &image); err != nil {
+		t.Fatal(err)
+	}
+	image.Files[4], image.Files[5] = image.Files[5], image.Files[4]
+	if err := image.VerifyPublishedImage(im.Generation, &image); err == nil {
+		t.Fatal("accepted a swapped data filestore")
+	}
+	image.Files[4], image.Files[5] = image.Files[5], image.Files[4]
+	var missing boot.RestoreOpts
+	missing.Files = image.Files[:5]
+	if err := missing.VerifyPublishedImage(im.Generation, &missing); err == nil {
+		t.Fatal("accepted missing data filestore")
+	}
+	im.Filestores[1].ResourcePath = "/"
+	manifest, err := json.Marshal(im)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invalid := boot.RestoreOpts{}
+	invalid.Files = append([]*os.File{testImageFile(t, manifest)}, image.Files[1:]...)
+	if err := invalid.VerifyPublishedImage(im.Generation, &invalid); err == nil {
+		t.Fatal("accepted duplicate root resource")
+	}
+
 }
 
 // An empty head is the first checkpoint of a fresh instance.

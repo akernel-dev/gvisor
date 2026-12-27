@@ -236,10 +236,13 @@ func TestRestoreMemberFilestores(t *testing.T) {
 		name                        string
 		rootLazy, childLazy, donate bool
 		extra                       int
+		mount                       string
 	}{
 		{name: "lazy-root-adopt-child", rootLazy: true},
 		{name: "adopt-root-lazy-child", childLazy: true},
 		{name: "donated-root-no-clone-child", donate: true},
+		{name: "donated-root-and-data", donate: true, mount: "/data"},
+		{name: "wrong-data-resource", donate: true, mount: "/other"},
 		{name: "missing-baseline", childLazy: true, extra: -1},
 		{name: "extra-filestore", donate: true, extra: 1},
 	} {
@@ -281,7 +284,14 @@ func TestRestoreMemberFilestores(t *testing.T) {
 			r := restorer{containers: []*containerInfo{&l.root, &child}}
 			if tc.donate {
 				l.root.conf.FilestoreAdoptDir = ""
-				r.filestoreBaselineFile = baseline().ReleaseToFile("donated")
+				r.filestoreBaselines = filestoreBaselines{{ContainerName: "root", Path: "/"}: baseline().ReleaseToFile("donated")}
+			}
+			if tc.mount != "" {
+				root := &l.root
+				root.spec.Mounts = []specs.Mount{{Destination: "/data", Source: dir, Type: "bind", Options: []string{"rbind", "rw"}}}
+				root.goferMountConfs = append(root.goferMountConfs, specutils.GoferMountConf{Lower: specutils.NoneLower, Upper: specutils.AnonOverlay})
+				root.goferFilestoreFDs = append(root.goferFilestoreFDs, open(dir+"/data", unix.O_CREAT|unix.O_RDWR))
+				r.filestoreBaselines[checkpoint.ResourceID{ContainerName: "root", Path: tc.mount}] = open(dir+"/data-base", unix.O_CREAT|unix.O_RDONLY).ReleaseToFile("data-base")
 			}
 			switch tc.extra {
 			case -1:
@@ -302,8 +312,12 @@ func TestRestoreMemberFilestores(t *testing.T) {
 			l.mu.Lock()
 			err := r.configureRestoreMounts(l, &rm)
 			l.mu.Unlock()
-			if tc.extra != 0 {
-				if err == nil || !strings.Contains(err.Error(), "filestore FDs") || len(rm.fdmap)+len(rm.mfmap) != 0 {
+			if tc.extra != 0 || tc.mount == "/other" {
+				want := "filestore FDs"
+				if tc.mount == "/other" {
+					want = "filestore baseline"
+				}
+				if err == nil || !strings.Contains(err.Error(), want) || len(rm.fdmap)+len(rm.mfmap) != 0 {
 					t.Fatalf("expected rejection before transfer, got %v, %s", err, &rm)
 				}
 				for _, n := range raw {
@@ -314,8 +328,14 @@ func TestRestoreMemberFilestores(t *testing.T) {
 			} else if err != nil {
 				t.Fatal(err)
 			}
+			if tc.mount == "/data" {
+				mf := rm.mfmap[checkpoint.ResourceID{ContainerName: "root", Path: tc.mount}]
+				if mf == nil || !mf.UsesLazyFilestore() || len(r.filestoreBaselines) != 0 {
+					t.Fatal("missing lazy private data layer")
+				}
+			}
 			for name, lazy := range map[string]bool{"root": tc.rootLazy || tc.donate, "child": tc.childLazy} {
-				if tc.extra == 0 {
+				if tc.extra == 0 && tc.mount != "/other" {
 					mf := rm.mfmap[checkpoint.ResourceID{ContainerName: name, Path: "/"}]
 					if mf == nil || mf.UsesLazyFilestore() != lazy {
 						t.Fatalf("%s: expected lazy=%t", name, lazy)

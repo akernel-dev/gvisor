@@ -8,6 +8,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
+	"os"
+	"path"
+	"slices"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/fd"
@@ -22,49 +26,77 @@ const (
 	ContMgrCommitCheckpointHead = "containerManager.CommitCheckpointHead"
 )
 
-// CheckpointHead is a bounded set of immutable references. Files are in order:
-// pages, optionally complete root, optionally previous frozen upper and its
-// ownership map, optionally the original read-only root used by lazy restore.
-// The last file stays fixed even when the tracking generation advances.
+// MaxImageFilestores bounds the descriptor and metadata payload of one
+// incremental image (root and up to sixteen private mount points).
+const MaxImageFilestores = 17
+
+// ValidateImageFilestores checks the mount identities before capture or restore.
+func ValidateImageFilestores(ids []checkpoint.ResourceID) error {
+	if len(ids) > MaxImageFilestores {
+		return fmt.Errorf("too many incremental filestores: %d", len(ids))
+	}
+	for i, id := range ids {
+		if id.ContainerName == "" || id.ContainerName != ids[0].ContainerName || !path.IsAbs(id.Path) || path.Clean(id.Path) != id.Path || (i == 0) != (id.Path == "/") || slices.Contains(ids[:i], id) {
+			return fmt.Errorf("invalid or duplicate filestore resource %d: %v", i, id)
+		}
+	}
+	return nil
+}
+
+// CheckpointHead owns pages, N published files, optionally N frozen local
+// files and their shared sidecar, then optionally N lazy origins. Only the
+// last group stays fixed when advancing to the next generation.
 type CheckpointHead struct {
 	urpc.FilePayload
 	Generation                             string
 	Digest, OriginDigest, OriginGeneration string
 	MainBytes                              int64
-	Root, Frozen, Origin                   bool
-	// OriginData identifies data in the immutable origin even if the
-	// storage provider does not implement SEEK_HOLE.
-	OriginData []checkpoint.FilestoreExtent
+	Filestores                             []checkpoint.ResourceID
+	Frozen                                 bool
+	// One data map per lazy origin. Empty files have non-nil empty maps.
+	OriginData [][]checkpoint.FilestoreExtent
+}
+
+// Origins returns borrowed references in Filestores order.
+func (h *CheckpointHead) Origins() []*os.File {
+	return h.Files[len(h.Files)-len(h.OriginData):]
 }
 
 // Validate checks the descriptor contract on both sides of the control socket.
 func (h *CheckpointHead) Validate() error {
+	n := len(h.Filestores)
+	if err := ValidateImageFilestores(h.Filestores); err != nil {
+		return err
+	}
 	if h.Generation == "" {
-		if len(h.Files) == 0 && !h.Root && !h.Frozen && !h.Origin && h.MainBytes == 0 {
+		if len(h.Files) == 0 && n == 0 && !h.Frozen && len(h.OriginData) == 0 && h.MainBytes == 0 {
 			return nil
 		}
 		return fmt.Errorf("files without a checkpoint generation")
 	}
-	n := 1
-	if h.Root {
-		n++
-	}
+	want := 1 + n
 	if h.Frozen {
-		n += 2
+		want += n + 1
 	}
-	if h.Origin {
-		n++
+	if len(h.OriginData) > 0 {
+		if len(h.OriginData) != n {
+			return fmt.Errorf("invalid origin count")
+		}
+		want += n
 	}
-	if (!h.Origin && len(h.OriginData) > 0) || len(h.OriginData) > MaxDataRanges {
-		return fmt.Errorf("invalid origin map")
-	}
-	if len(h.Files) != n || (!h.Root && (h.Frozen || h.Origin)) || h.MainBytes < 0 || h.MainBytes%4096 != 0 {
+	if len(h.Files) != want || n == 0 && h.Frozen || h.MainBytes < 0 || h.MainBytes%4096 != 0 {
 		return fmt.Errorf("invalid checkpoint baseline descriptor layout")
 	}
 	for i, f := range h.Files {
 		var st unix.Stat_t
 		if err := unix.Fstat(int(f.Fd()), &st); err != nil {
 			return err
+		}
+		if first := len(h.Files) - len(h.OriginData); i >= first {
+			data := h.OriginData[i-first]
+			if data == nil || len(data) > MaxDataRanges || checkpoint.ValidateFilestoreExtents(data, uint64(st.Size)) != nil {
+				return fmt.Errorf("invalid origin map for filestore %d", i-first)
+			}
 		}
 		flags, err := unix.FcntlInt(f.Fd(), unix.F_GETFL, 0)
 		if err != nil {
@@ -137,25 +169,24 @@ func (cm *containerManager) CommitCheckpointHead(in *CheckpointHead, _ *struct{}
 	if err != nil {
 		return err
 	}
-	if !l.root.conf.IncrementalCheckpoints() || h.Generation == "" || h.Origin || h.Root != h.Frozen {
+	if !l.root.conf.IncrementalCheckpoints() || h.Generation == "" || len(h.OriginData) != 0 || (len(h.Filestores) > 0) != h.Frozen {
 		return fmt.Errorf("invalid checkpoint baseline commit")
 	}
 	if err := h.Validate(); err != nil {
 		return err
 	}
 	old := l.checkpointHead
+	if old.Generation != "" && !slices.Equal(old.Filestores, h.Filestores) {
+		return fmt.Errorf("checkpoint filestore resources changed")
+	}
 	if old.Generation == h.Generation {
-		if old.Digest != h.Digest || old.MainBytes != h.MainBytes || old.Root != h.Root {
+		if old.Digest != h.Digest || old.MainBytes != h.MainBytes {
 			return fmt.Errorf("conflicting checkpoint replay")
 		}
 		return nil
 	}
-	if old.Origin {
-		if !h.Root {
-			return fmt.Errorf("missing lazy root")
-		}
-		h.Files = append(h.Files, old.Files[len(old.Files)-1])
-		h.Origin = true
+	if len(old.OriginData) > 0 {
+		h.Files = append(h.Files, old.Origins()...)
 		h.OriginData = old.OriginData
 		h.OriginGeneration, h.OriginDigest = old.OriginGeneration, old.OriginDigest
 	}
@@ -175,18 +206,29 @@ func (cm *containerManager) CommitCheckpointHead(in *CheckpointHead, _ *struct{}
 // When the limit is reached the last run can conservatively cover holes.
 const MaxDataRanges = 256
 
-// ImageManifest describes one complete split stream. No paths, references to other
-// generations or physical extent identities cross the publication boundary.
+// ImageVersion identifies the incremental manifest with a complete set
+// of independently bound filestores. A v1 root must not become an empty set.
+const ImageVersion = 2
+
+// ImageFilestore describes the complete published bytes for one mount.
+type ImageFilestore struct {
+	checkpoint.FilestoreSidecarEntry
+	Data      []checkpoint.FilestoreExtent `json:"data"`
+	Inherited int64                        `json:"inherited"`
+	Written   int64                        `json:"written"`
+}
+
+// ImageManifest describes one complete split stream. No physical paths,
+// dependencies on other generations or per-node extent identities are stored.
 type ImageManifest struct {
-	Version    int                               `json:"version"`
-	Generation string                            `json:"generation"`
-	MainBytes  int64                             `json:"main_logical_bytes"`
-	PagesBytes int64                             `json:"pages_bytes"`
-	StateBytes int64                             `json:"state_bytes"`
-	MetaBytes  int64                             `json:"meta_bytes"`
-	Root       *checkpoint.FilestoreSidecarEntry `json:"root,omitempty"`
-	RootData   []checkpoint.FilestoreExtent      `json:"root_data"`
-	Stats      CopyStats                         `json:"stats"`
+	Version    int              `json:"version"`
+	Generation string           `json:"generation"`
+	MainBytes  int64            `json:"main_logical_bytes"`
+	PagesBytes int64            `json:"pages_bytes"`
+	StateBytes int64            `json:"state_bytes"`
+	MetaBytes  int64            `json:"meta_bytes"`
+	Filestores []ImageFilestore `json:"filestores"`
+	Stats      CopyStats        `json:"stats"`
 }
 
 // CopyStats counts logical bytes moved during composition.
@@ -251,7 +293,7 @@ func (reader *RestoreOpts) VerifyPublishedImage(generation string, published *Re
 
 // unpackImage validates a complete image. The first file is the commit marker.
 func (o *RestoreOpts) unpackImage() error {
-	if o.HaveDeviceFile || o.SplitFSRestore || o.UseCheckpointGofer || o.memoryGeneration != "" || (len(o.Files) != 4 && len(o.Files) != 5) {
+	if o.HaveDeviceFile || o.SplitFSRestore || o.UseCheckpointGofer || o.memoryGeneration != "" || (len(o.Files) < 4 || len(o.Files) > 4+MaxImageFilestores) {
 		return fmt.Errorf("invalid automatic restore descriptors")
 	}
 	m := o.Files[0]
@@ -269,19 +311,27 @@ func (o *RestoreOpts) unpackImage() error {
 	if err := dec.Decode(&im); err != nil {
 		return err
 	}
-	if dec.Decode(new(any)) != io.EOF || im.Version != 1 || im.Generation == "" || im.MainBytes < 0 ||
+	if dec.Decode(new(any)) != io.EOF || im.Version != ImageVersion || im.Generation == "" || im.MainBytes < 0 ||
 		im.MainBytes%4096 != 0 || im.PagesBytes < im.MainBytes || im.PagesBytes%4096 != 0 || im.StateBytes <= 0 || im.MetaBytes <= 0 {
 		return fmt.Errorf("invalid checkpoint manifest")
 	}
 	sizes := []int64{im.StateBytes, im.MetaBytes, im.PagesBytes}
-	if im.Root != nil {
-		if im.Root.File != "filestore-0" || im.Root.ResourcePath != "/" || im.Root.Delta != nil {
-			return fmt.Errorf("invalid published filestore")
-		}
-		sizes = append(sizes, int64(im.Root.SizeBytes))
+	if len(im.Filestores)+4 != len(o.Files) {
+		return fmt.Errorf("checkpoint filestore descriptor mismatch")
 	}
-	if len(o.Files) != 1+len(sizes) {
-		return fmt.Errorf("checkpoint root descriptor mismatch")
+	for i, e := range im.Filestores {
+		if e.File != fmt.Sprintf("filestore-%d", i) || e.Delta != nil || e.SizeBytes > math.MaxInt64 || e.Data == nil || len(e.Data) > MaxDataRanges {
+			return fmt.Errorf("invalid published filestore %d", i)
+		}
+		if err := checkpoint.ValidateFilestoreExtents(e.Data, e.SizeBytes); err != nil {
+			return fmt.Errorf("invalid data map for %s: %w", e.File, err)
+		}
+		sizes = append(sizes, int64(e.SizeBytes))
+		o.filestores = append(o.filestores, checkpoint.ResourceID{ContainerName: e.ResourceContainer, Path: e.ResourcePath})
+		o.originData = append(o.originData, e.Data)
+	}
+	if err := ValidateImageFilestores(o.filestores); err != nil {
+		return err
 	}
 	for i, want := range sizes {
 		fi, err := o.Files[i+1].Stat()
@@ -292,27 +342,17 @@ func (o *RestoreOpts) unpackImage() error {
 			return fmt.Errorf("invalid checkpoint file %d", i)
 		}
 	}
-	if im.Root == nil && len(im.RootData) > 0 || len(im.RootData) > MaxDataRanges {
-		return fmt.Errorf("unexpected root data ranges")
-	}
-	if im.Root != nil {
-		if im.RootData == nil {
-			return fmt.Errorf("missing root data map")
-		}
-		if err := checkpoint.ValidateFilestoreExtents(im.RootData, im.Root.SizeBytes); err != nil {
-			return fmt.Errorf("invalid root data range: %w", err)
-		}
-		o.originData = im.RootData
-		fp, err := checkpoint.FingerprintReaderAt(o.Files[4], sizes[3])
+	for i, e := range im.Filestores {
+		fp, err := checkpoint.FingerprintReaderAt(o.Files[4+i], int64(e.SizeBytes))
 		if err != nil {
 			return err
 		}
-		if fp != im.Root.Fingerprint {
-			return fmt.Errorf("root filestore fingerprint mismatch")
+		if fp != e.Fingerprint {
+			return fmt.Errorf("filestore fingerprint mismatch for %s", e.ResourcePath)
 		}
 	}
 	o.Files = o.Files[1:]
-	o.FilestoreBaselineFile = im.Root != nil
+	o.FilestoreBaselineFile = len(im.Filestores) != 0
 	o.HavePagesFile = true
 	o.imageDigest = fmt.Sprintf("%x", sum.Sum(nil))
 	o.memoryGeneration = im.Generation

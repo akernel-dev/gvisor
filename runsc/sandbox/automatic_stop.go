@@ -21,14 +21,19 @@ import (
 // frozen upper is a comparison optimization, never an input to correctness.
 type stopIntent struct {
 	// Sources records immutable identities, never process-local descriptor numbers.
-	Sources     []sourceBinding
-	Generation  string
-	Parent      string
-	MainBytes   int64
-	OriginInode uint64
-	Data        []checkpoint.FilestoreExtent
-	ParentLink  *sourceID
-	OriginLink  *sourceID
+	Sources    []sourceBinding
+	Generation string
+	Parent     string
+	MainBytes  int64
+	Filestores []checkpoint.ResourceID
+	ParentLink *sourceID
+	Origins    []stopOrigin
+}
+
+type stopOrigin struct {
+	Inode uint64
+	Data  []checkpoint.FilestoreExtent
+	Link  *sourceID
 }
 
 // armStop syncs these directory entries before Save. An unlinked or
@@ -42,7 +47,7 @@ func stageStopInput(work, name string, src *os.File, copyInput func(*os.File) er
 }
 
 func prepareStop(work string, head *boot.CheckpointHead, gen string, sources []sourceBinding) error {
-	intent := stopIntent{Sources: sources, Generation: gen, Parent: head.Generation, MainBytes: head.MainBytes, Data: head.OriginData}
+	intent := stopIntent{Sources: sources, Generation: gen, Parent: head.Generation, MainBytes: head.MainBytes, Filestores: head.Filestores}
 	c := imageCopier{stats: &copyStats{}}
 	if sources == nil && head.Generation != "" {
 		var err error
@@ -53,16 +58,26 @@ func prepareStop(work string, head *boot.CheckpointHead, gen string, sources []s
 			return err
 		}
 	}
-	if sources != nil && head.Origin {
-		intent.OriginInode = sources[len(sources)-1].Reader.Ino
-	}
-	if sources == nil && head.Origin {
-		// Stage an exact origin for standalone replay, using the private
-		// generation for every range proven identical to the origin.
-		base, err := previousRoot(head)
+	var bases []rootBase
+	if len(head.OriginData) > 0 && sources == nil {
+		var err error
+		bases, err = previousRoots(head, head.Filestores)
 		if err != nil {
 			return err
 		}
+	}
+	for i, data := range head.OriginData {
+		// A retention provider reopens the precise input on replay. Avoid
+		// pulling any bytes from these lazy origins during preparation.
+		if sources != nil {
+			if len(sources) != 1+len(head.OriginData) {
+				return fmt.Errorf("missing retained filestore source")
+			}
+			intent.Origins = append(intent.Origins, stopOrigin{Inode: sources[1+i].Reader.Ino, Data: data})
+			continue
+		}
+		// Standalone replay must survive removal of every public path.
+		base := bases[i]
 		var st unix.Stat_t
 		if err := unix.Fstat(int(base.origin.Fd()), &st); err != nil {
 			return err
@@ -70,15 +85,14 @@ func prepareStop(work string, head *boot.CheckpointHead, gen string, sources []s
 		if st.Ino == 0 {
 			return fmt.Errorf("invalid filestore inode")
 		}
-		intent.OriginInode = st.Ino
-		intent.OriginLink, err = stageStopInput(work, "origin", base.origin, func(dst *os.File) error {
+		link, err := stageStopInput(work, fmt.Sprintf("origin-%d", i), base.origin, func(dst *os.File) error {
 			if err := dst.Truncate(st.Size); err != nil {
 				return err
 			}
 			copyGap := func(src *os.File, start, end int64) error {
 				return c.copyAt(dst, src, start, start, end-start)
 			}
-			for _, r := range head.OriginData {
+			for _, r := range data {
 				if err := base.walkGap(r.Offset, r.Offset+r.Length, copyGap); err != nil {
 					return err
 				}
@@ -88,6 +102,7 @@ func prepareStop(work string, head *boot.CheckpointHead, gen string, sources []s
 		if err != nil {
 			return err
 		}
+		intent.Origins = append(intent.Origins, stopOrigin{Inode: st.Ino, Data: data, Link: link})
 	}
 	return writeImageFile(work, "intent.tmp", func(f *os.File) error { return json.NewEncoder(f).Encode(intent) })
 }
@@ -170,6 +185,12 @@ func openStopInput(path string, linked *sourceID) (*os.File, error) {
 // bind restores the exact sources selected before stopping. It never
 // contacts the Sentry and is not needed once the output is committed.
 func (intent *stopIntent) bind(work, path string, provider sourceSpec, head *boot.CheckpointHead) error {
+	if err := boot.ValidateImageFilestores(intent.Filestores); err != nil {
+		return err
+	}
+	if len(intent.Origins) > 0 && (intent.Parent == "" || len(intent.Origins) != len(intent.Filestores)) {
+		return fmt.Errorf("invalid stopping origin count")
+	}
 	if intent.Sources != nil {
 		n := 0
 		if intent.Parent != "" {
@@ -178,11 +199,15 @@ func (intent *stopIntent) bind(work, path string, provider sourceSpec, head *boo
 				return fmt.Errorf("invalid stopping memory receipt")
 			}
 		}
-		if intent.OriginInode != 0 {
-			n++
-			if len(intent.Sources) != 2 || intent.Sources[1].Role != "filestore-0" || intent.Sources[1].Reader.Ino != intent.OriginInode {
-				return fmt.Errorf("invalid stopping root receipt")
+		for i, o := range intent.Origins {
+			if n >= len(intent.Sources) {
+				return fmt.Errorf("missing stopping filestore receipt")
 			}
+			b := intent.Sources[n]
+			if b.Role != fmt.Sprintf("filestore-%d", i) || b.Reader.Ino != o.Inode || b.Generation != intent.Sources[1].Generation || b.Digest != intent.Sources[1].Digest {
+				return fmt.Errorf("invalid stopping filestore receipt %d", i)
+			}
+			n++
 		}
 		if len(intent.Sources) != n {
 			return fmt.Errorf("invalid stopping receipt count")
@@ -195,12 +220,8 @@ func (intent *stopIntent) bind(work, path string, provider sourceSpec, head *boo
 	}
 	head.Generation = intent.Parent
 	head.MainBytes = intent.MainBytes
-	if intent.Sources != nil {
-		head.Origin = intent.OriginInode != 0
-		head.OriginData = intent.Data
-		return nil
-	}
-	if intent.Parent != "" {
+	head.Filestores = intent.Filestores
+	if intent.Parent != "" && intent.Sources == nil {
 		f, err := openStopInput(filepath.Join(work, "parent"), intent.ParentLink)
 		if err != nil {
 			return err
@@ -216,14 +237,22 @@ func (intent *stopIntent) bind(work, path string, provider sourceSpec, head *boo
 			return fmt.Errorf("stopping parent size changed")
 		}
 	}
-	if intent.OriginInode != 0 {
-		f, err := openStopInput(filepath.Join(work, "origin"), intent.OriginLink)
+	for i, o := range intent.Origins {
+		if intent.Sources == nil {
+			f, err := openStopInput(filepath.Join(work, fmt.Sprintf("origin-%d", i)), o.Link)
+			if err != nil {
+				return err
+			}
+			head.Files = append(head.Files, f)
+		}
+		st, err := head.Files[1+i].Stat()
 		if err != nil {
 			return err
 		}
-		head.Origin = true
-		head.OriginData = intent.Data
-		head.Files = append(head.Files, f)
+		if o.Inode == 0 || o.Data == nil || len(o.Data) > boot.MaxDataRanges || checkpoint.ValidateFilestoreExtents(o.Data, uint64(st.Size())) != nil {
+			return fmt.Errorf("invalid stopping filestore origin %d", i)
+		}
+		head.OriginData = append(head.OriginData, o.Data)
 	}
 	return nil
 }

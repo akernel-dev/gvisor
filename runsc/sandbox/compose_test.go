@@ -58,6 +58,15 @@ func TestComposePages(t *testing.T) {
 	}
 }
 
+// root exercises the one-mount case of the same composition path.
+func (c *imageCopier) root(dst, local *os.File, entry *checkpoint.FilestoreSidecarEntry, head *boot.CheckpointHead) error {
+	bases, err := previousRoots(head, []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}})
+	if err != nil {
+		return err
+	}
+	return c.composeRoot(dst, local, entry, bases[0])
+}
+
 func TestRootOwnedHole(t *testing.T) {
 	data := bytes.Repeat([]byte{7}, 3*4096)
 	origin := testImageFile(t, data)
@@ -69,7 +78,7 @@ func TestRootOwnedHole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	head := boot.CheckpointHead{Origin: true, OriginData: []checkpoint.FilestoreExtent{{Length: int64(len(data))}}}
+	head := boot.CheckpointHead{OriginData: [][]checkpoint.FilestoreExtent{{{Length: int64(len(data))}}}}
 	head.Files = []*os.File{origin}
 	local := testImageFile(t, nil)
 	if err := local.Truncate(st.Size); err != nil {
@@ -100,6 +109,37 @@ func TestRootOwnedHole(t *testing.T) {
 	}
 }
 
+func TestFrozenMountIdentity(t *testing.T) {
+	targets := []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}, {ContainerName: "c", Path: "/data"}}
+	// Resource order can differ from the order in the sidecar.
+	entries := []checkpoint.FilestoreSidecarEntry{
+		{File: "filestore-1", ResourcePath: "/data", ResourceContainer: "c"},
+		{File: "filestore-0", ResourcePath: "/", ResourceContainer: "c"},
+	}
+	load := func() ([]checkpoint.FilestoreSidecarEntry, error) {
+		data, err := checkpoint.MarshalFilestoreSidecar(entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return readFrozen(testImageFile(t, data), targets)
+	}
+	if got, err := load(); err != nil || got[0].ResourcePath != "/" || got[1].ResourcePath != "/data" {
+		t.Fatalf("read frozen mounts: %v, %v", got, err)
+	}
+	for _, bad := range []checkpoint.FilestoreSidecarEntry{
+		entries[1],
+		{File: "filestore-1", ResourcePath: "/data", ResourceContainer: "other"},
+		{File: "filestore-1", ResourcePath: "/wrong", ResourceContainer: "c"},
+		{File: "filestore-0", ResourcePath: "/data", ResourceContainer: "c"},
+		{File: "../filestore-1", ResourcePath: "/data", ResourceContainer: "c"},
+	} {
+		entries[0] = bad
+		if _, err := load(); err == nil {
+			t.Fatalf("accepted %+v", bad)
+		}
+	}
+}
+
 func TestRootCopySourceAfterLazyRestore(t *testing.T) {
 	const page = 4096
 	base := bytes.Repeat([]byte{7}, 6*page)
@@ -118,7 +158,7 @@ func TestRootCopySourceAfterLazyRestore(t *testing.T) {
 	}
 	entry := func(data []byte, local ...checkpoint.FilestoreExtent) checkpoint.FilestoreSidecarEntry {
 		return checkpoint.FilestoreSidecarEntry{
-			File: "filestore-0", ResourcePath: "/", SizeBytes: uint64(len(data)),
+			File: "filestore-0", ResourceContainer: "c", ResourcePath: "/", SizeBytes: uint64(len(data)),
 			Fingerprint: fingerprint(testImageFile(t, data)),
 			Delta: &checkpoint.FilestoreDelta{Frozen: &checkpoint.FrozenLayer{
 				SnapshotID: "frozen", BaseInode: st.Ino, BaseSize: st.Size,
@@ -140,9 +180,9 @@ func TestRootCopySourceAfterLazyRestore(t *testing.T) {
 	data := checkpoint.FilestoreExtent{Offset: page, Length: page}
 	hole := checkpoint.FilestoreExtent{Offset: 3 * page, Length: page}
 	head := boot.CheckpointHead{
-		Root: true, Frozen: true, Origin: true,
+		Filestores: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}}, Frozen: true,
 		Generation: "G1", OriginGeneration: "G0",
-		OriginData: []checkpoint.FilestoreExtent{{Length: st.Size}},
+		OriginData: [][]checkpoint.FilestoreExtent{{{Length: st.Size}}},
 	}
 	setHead := func(image []byte) {
 		t.Helper()
@@ -198,7 +238,7 @@ func TestRootCopySourceAfterLazyRestore(t *testing.T) {
 		if err := prepareStop(work, &head, "G2", nil); err != nil {
 			t.Fatal(err)
 		}
-		check(filepath.Join(work, "origin"), base)
+		check(filepath.Join(work, "origin-0"), base)
 	})
 }
 
@@ -222,8 +262,8 @@ func TestStandaloneStopInputs(t *testing.T) {
 		work := t.TempDir()
 		parent := testImageFile(t, bytes.Repeat([]byte{1}, 8192))
 		origin := testImageFile(t, bytes.Repeat([]byte{2}, 4096))
-		head := boot.CheckpointHead{Generation: "G1", MainBytes: 4096, Root: true, Origin: true,
-			OriginData: []checkpoint.FilestoreExtent{{Length: 4096}}}
+		head := boot.CheckpointHead{Generation: "G1", MainBytes: 4096, Filestores: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}},
+			OriginData: [][]checkpoint.FilestoreExtent{{{Length: 4096}}}}
 		head.Files = []*os.File{parent, origin, origin}
 		replace := func() {
 			t.Helper()
@@ -249,7 +289,7 @@ func TestStandaloneStopInputs(t *testing.T) {
 			replace()
 		}
 		intent, err := pendingStop(work)
-		if err != nil || intent == nil || (intent.ParentLink == nil) != unlinked || (intent.OriginLink == nil) != unlinked {
+		if err != nil || intent == nil || (intent.ParentLink == nil) != unlinked || (intent.Origins[0].Link == nil) != unlinked {
 			t.Fatalf("unlinked=%t: intent=%+v err=%v", unlinked, intent, err)
 		}
 		var replay boot.CheckpointHead
@@ -281,8 +321,8 @@ func TestStandaloneStopInputs(t *testing.T) {
 func TestOneChangedPageInDenseUpper(t *testing.T) {
 	data := bytes.Repeat([]byte{5}, 1024*1024)
 	prior := testImageFile(t, data)
-	head := boot.CheckpointHead{Root: true, Frozen: true}
-	side := testImageFile(t, []byte(`{"filestores":[{"file":"filestore-0","resource_path":"/","size_bytes":1048576}]}`))
+	head := boot.CheckpointHead{Frozen: true}
+	side := testImageFile(t, []byte(`{"filestores":[{"file":"filestore-0","resource_path":"/","resource_container":"c","size_bytes":1048576}]}`))
 	head.Files = []*os.File{nil, prior, prior, side}
 	clear(data[17*4096 : 18*4096])
 	cur := testImageFile(t, data)
@@ -293,7 +333,7 @@ func TestOneChangedPageInDenseUpper(t *testing.T) {
 	root := checkpoint.FilestoreSidecarEntry{SizeBytes: uint64(len(data)), Fingerprint: fp}
 	dst := testImageFile(t, nil)
 	c := imageCopier{stats: &copyStats{}}
-	if err := c.composeRoot(dst, cur, &root, &head); err != nil {
+	if err := c.root(dst, cur, &root, &head); err != nil {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(dst.Name())
@@ -319,8 +359,8 @@ func TestFragmentedRootOverlay(t *testing.T) {
 	if _, err := local.Write(data); err != nil {
 		t.Fatal(err)
 	}
-	side := testImageFile(t, []byte(`{"filestores":[{"file":"filestore-0","resource_path":"/","size_bytes":4206592}]}`))
-	head := boot.CheckpointHead{Root: true, Frozen: true}
+	side := testImageFile(t, []byte(`{"filestores":[{"file":"filestore-0","resource_path":"/","resource_container":"c","size_bytes":4206592}]}`))
+	head := boot.CheckpointHead{Frozen: true}
 	head.Files = []*os.File{nil, alias, parent, side}
 	c := imageCopier{stats: &copyStats{}, sources: map[*os.File]*os.File{alias: parent}}
 	fp, err := checkpoint.FingerprintFile(local)
@@ -444,12 +484,13 @@ func TestFrozenCopyAndPrivateWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	side := testImageFile(t, []byte(`{"filestores":[{"file":"filestore-0","resource_path":"/","size_bytes":1048576}]}`))
-	head := boot.CheckpointHead{Root: true, Frozen: true, Files: []*os.File{nil, before, before, side}}
+	side := testImageFile(t, []byte(`{"filestores":[{"file":"filestore-0","resource_path":"/","resource_container":"c","size_bytes":1048576}]}`))
+	head := boot.CheckpointHead{Frozen: true}
+	head.Files = []*os.File{nil, before, before, side}
 	root := checkpoint.FilestoreSidecarEntry{SizeBytes: uint64(len(data)), Fingerprint: fp}
 	dst := testImageFile(t, nil)
 	c := imageCopier{stats: &copyStats{}}
-	if err := c.composeRoot(dst, after, &root, &head); err != nil {
+	if err := c.root(dst, after, &root, &head); err != nil {
 		t.Fatal(err)
 	}
 	if c.stats.RootShared+c.stats.RootCompared != int64(len(data)) || c.stats.RootWritten != 4096 || len(shared) > 0 && c.stats.RootShared == 0 {
@@ -537,7 +578,7 @@ func TestComposeMixedOwnership(t *testing.T) {
 			}
 			layer.LocalRanges = append(layer.LocalRanges, checkpoint.FilestoreExtent{Offset: int64(off), Length: page})
 		}
-		head := boot.CheckpointHead{Origin: true, OriginData: []checkpoint.FilestoreExtent{{Length: size}}}
+		head := boot.CheckpointHead{OriginData: [][]checkpoint.FilestoreExtent{{{Length: size}}}}
 		head.Files = []*os.File{origin}
 		fp, err := checkpoint.FingerprintFile(testImageFile(t, expected))
 		if err != nil {
@@ -561,7 +602,7 @@ func TestStoppedReplayVerifiesImageBeforeCleanup(t *testing.T) {
 	if err := os.Mkdir(staged, 0700); err != nil {
 		t.Fatal(err)
 	}
-	im := imageManifest{Version: 1, Generation: "new", MainBytes: 4096, PagesBytes: 4096, StateBytes: 1, MetaBytes: 1}
+	im := imageManifest{Version: boot.ImageVersion, Generation: "new", MainBytes: 4096, PagesBytes: 4096, StateBytes: 1, MetaBytes: 1}
 	final := filepath.Join(dest, automaticDir)
 	for _, name := range []string{"checkpoint.img", "pages_meta.img", "pages.img"} {
 		if err := os.WriteFile(filepath.Join(staged, name), []byte{42}, 0600); err != nil {

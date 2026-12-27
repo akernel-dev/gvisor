@@ -139,7 +139,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	// Flags that control sandbox runtime behavior: MM related.
 	flagSet.String("checkpoint-page-dir", "", "select at create or restore a private local directory for temporary online incremental RAM pages (requires O_TMPFILE)")
 	flagSet.String("checkpoint-pin-dir", "", "private root for automatic checkpoints when open files may not survive unlink")
-	flagSet.String("checkpoint-mode", "full", "checkpoint policy: full (default) or incremental (Systrap manages the baseline)")
+	flagSet.String("checkpoint-mode", "full", "checkpoint policy: full (default) or incremental (Systrap manages the baseline, filestores-v2)")
 	flagSet.Bool("app-huge-pages", true, "enable use of huge pages for application memory; requires /sys/kernel/mm/transparent_hugepage/shmem_enabled = advise")
 
 	// Flags that control sandbox runtime behavior: FS related.

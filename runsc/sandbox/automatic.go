@@ -13,9 +13,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
 	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/runsc/boot"
@@ -66,9 +69,16 @@ func restoreImage(path, pins string, opt *boot.RestoreOpts) error {
 		return err
 	}
 	defer dir.Close()
-	for i, name := range []string{"manifest.json", "checkpoint.img", "pages_meta.img", "pages.img", "filestore-0"} {
+	names := []string{"manifest.json", "checkpoint.img", "pages_meta.img", "pages.img"}
+	for i := 0; i < len(names)+boot.MaxImageFilestores; i++ {
+		var name string
+		if i < len(names) {
+			name = names[i]
+		} else {
+			name = fmt.Sprintf("filestore-%d", i-len(names))
+		}
 		f, _, err := openRegularAtNoFollow(int(dir.Fd()), name, filepath.Join(dir.Name(), name))
-		if i == 4 && errors.Is(err, os.ErrNotExist) {
+		if i >= len(names) && errors.Is(err, os.ErrNotExist) {
 			break
 		}
 		if err != nil {
@@ -82,7 +92,7 @@ func restoreImage(path, pins string, opt *boot.RestoreOpts) error {
 		}
 	}
 	opt.AutoHead = true
-	opt.FilestoreBaselineFile = len(opt.Files) == 5
+	opt.FilestoreBaselineFile = len(opt.Files) > 4
 	return nil
 }
 
@@ -90,8 +100,15 @@ func restoreImage(path, pins string, opt *boot.RestoreOpts) error {
 // Each invocation borrows the committed baseline directly from the Sentry.
 func (s *Sandbox) automaticCheckpoint(conf *config.Config, cid, path string, opts CheckpointOpts, state *captureState) error {
 	targets := opts.FilestoreSnapshotTargets
-	if len(targets) > 1 || len(targets) == 1 && targets[0].Path != "/" {
-		return fmt.Errorf("automatic checkpoint supports at most one root filestore")
+	// OCI bind mount order can change across restores. Keep the published
+	// slots stable by resource path, independently of the host source paths.
+	if len(targets) > 1 {
+		targets = slices.Clone(targets)
+		slices.SortFunc(targets, func(a, b checkpoint.ResourceID) int { return strings.Compare(a.Path, b.Path) })
+		opts.FilestoreSnapshotTargets = targets
+	}
+	if err := boot.ValidateImageFilestores(targets); err != nil {
+		return err
 	}
 	if opts.FilestoreSnapshotDir != "" || opts.SkipFilestorePages || len(opts.SplitFSCheckpointPaths) > 0 || opts.Compression != statefile.CompressionLevelNone {
 		return fmt.Errorf("automatic checkpoint requires an uncompressed image without external capture options")
@@ -116,7 +133,7 @@ func (s *Sandbox) automaticCheckpoint(conf *config.Config, cid, path string, opt
 	}
 	var head boot.CheckpointHead
 	defer head.Close()
-	var originalInode uint64
+	var replay []stopOrigin
 	var receipts []sourceBinding
 	var aliases map[*os.File]*os.File
 	// The root state lock excludes other publishers. A killed online CLI
@@ -168,7 +185,7 @@ func (s *Sandbox) automaticCheckpoint(conf *config.Config, cid, path string, opt
 		for _, f := range aliases {
 			defer f.Close()
 		}
-		if head.Generation != "" && head.Root != (len(targets) > 0) {
+		if head.Generation != "" && !slices.Equal(head.Filestores, targets) {
 			return fmt.Errorf("checkpoint mounts changed")
 		}
 		if opts.Resume {
@@ -194,12 +211,12 @@ func (s *Sandbox) automaticCheckpoint(conf *config.Config, cid, path string, opt
 		if err := intent.bind(work, path, provider, &head); err != nil {
 			return fmt.Errorf("reopen stopping checkpoint sources at %s: %w", work, err)
 		}
-		originalInode = intent.OriginInode
+		replay = intent.Origins
 		opts.automatic = true
 		opts.generation = intent.Generation
 		opts.parent = intent.Parent
 		opts.FilestoreSnapshotDir = frozen
-		opts.extentSnapshot = originalInode != 0
+		opts.extentSnapshot = len(replay) > 0
 		opts.ExpectedSandboxID = s.ID
 		opts.ExpectedContainerID = cid
 		opts.ExpectedContainerCreatedAt = opts.ContainerCreatedAt
@@ -218,21 +235,15 @@ func (s *Sandbox) automaticCheckpoint(conf *config.Config, cid, path string, opt
 			return err
 		}
 	}
-	im := imageManifest{Version: 1, Generation: opts.generation}
+	im := imageManifest{Version: boot.ImageVersion, Generation: opts.generation}
 	var next boot.CheckpointHead
 	defer next.Close()
-	if err := opts.assembleImage(out, raw, frozen, &head, &im, &next, originalInode, aliases, provider.VerifyDirFD); err != nil {
+	if err := opts.assembleImage(out, raw, frozen, &head, &im, &next, replay, aliases, provider.VerifyDirFD); err != nil {
 		return fmt.Errorf("compose checkpoint: %w", err)
-	}
-	if next.Root != (len(targets) != 0) || (next.Root && im.Root.ResourceContainer != targets[0].ContainerName) {
-		return fmt.Errorf("frozen filestore does not match checkpoint mounts")
 	}
 	if opts.Resume && s.CheckpointPins != "" {
 		pin := filepath.Join(s.CheckpointPins, "head-"+im.Generation)
-		files := next.Files[:1]
-		if next.Root {
-			files = next.Files[:2]
-		}
+		files := next.Files[:1+len(next.Filestores)]
 		if err := retainFiles(pin, files); err != nil {
 			return err
 		}
@@ -270,7 +281,7 @@ func (s *Sandbox) captureAutomatic(conf *config.Config, cid, work string, opts *
 	opts.parent = head.Generation
 	opts.SkipFilestorePages = true
 	opts.FilestoreSnapshotDir = frozen
-	opts.extentSnapshot = head.Origin
+	opts.extentSnapshot = len(head.OriginData) > 0
 	if !opts.Resume {
 		opts.stopDir = work
 		if err := prepareStop(work, head, opts.generation, receipts); err != nil {
@@ -345,8 +356,8 @@ func (opts *CheckpointOpts) openOnlinePages(dir, parent string) error {
 	return nil
 }
 
-func (opts *CheckpointOpts) assembleImage(out, raw, frozen string, head *boot.CheckpointHead, im *imageManifest, next *boot.CheckpointHead, originalInode uint64, aliases map[*os.File]*os.File, verifyDirFD int) error {
-	c := imageCopier{verifyDirFD: verifyDirFD, sources: aliases, stats: &im.Stats, originalInode: originalInode}
+func (opts *CheckpointOpts) assembleImage(out, raw, frozen string, head *boot.CheckpointHead, im *imageManifest, next *boot.CheckpointHead, replay []stopOrigin, aliases map[*os.File]*os.File, verifyDirFD int) error {
+	c := imageCopier{verifyDirFD: verifyDirFD, sources: aliases, stats: &im.Stats}
 	for name, size := range map[string]*int64{"checkpoint.img": &im.StateBytes, "pages_meta.img": &im.MetaBytes} {
 		src, err := os.Open(filepath.Join(raw, name))
 		if err != nil {
@@ -389,23 +400,45 @@ func (opts *CheckpointOpts) assembleImage(out, raw, frozen string, head *boot.Ch
 		return err
 	}
 	defer rootSide.Close()
-	im.Root, err = readFrozen(rootSide)
+	targets := opts.FilestoreSnapshotTargets
+	entries, err := readFrozen(rootSide, targets)
 	if err != nil {
 		return err
 	}
+	bases, err := previousRoots(head, targets)
+	if err != nil {
+		return err
+	}
+	if len(replay) > 0 && len(replay) != len(entries) {
+		return fmt.Errorf("invalid stopping filestore count")
+	}
+	// One descriptor layout for the entire generation. The sidecar is shared
+	// by all frozen files and stays private to the live Sentry.
 	paths := []string{filepath.Join(out, "pages.img")}
-	if im.Root != nil {
-		local, err := os.Open(filepath.Join(frozen, "filestore-0"))
+	im.Filestores = make([]boot.ImageFilestore, len(entries))
+	for i, e := range entries {
+		local, err := os.Open(filepath.Join(frozen, e.File))
 		if err != nil {
 			return err
 		}
-		defer local.Close()
-		if err := writeImageFile(out, "filestore-0", func(dst *os.File) error { return c.root(dst, local, im.Root, head) }); err != nil {
-			return err
+		if len(replay) > 0 {
+			bases[i].originalInode = replay[i].Inode
 		}
-		paths = append(paths, filepath.Join(out, "filestore-0"), local.Name(), rootSide.Name())
-		im.RootData = c.data
-		next.Root = true
+		before := im.Stats
+		err = writeImageFile(out, e.File, func(dst *os.File) error { return c.composeRoot(dst, local, &e, bases[i]) })
+		local.Close()
+		if err != nil {
+			return fmt.Errorf("compose filestore %s: %w", e.ResourcePath, err)
+		}
+		im.Filestores[i] = boot.ImageFilestore{FilestoreSidecarEntry: e, Data: c.data, Inherited: im.Stats.RootInherited - before.RootInherited, Written: im.Stats.RootWritten - before.RootWritten}
+		paths = append(paths, filepath.Join(out, e.File))
+	}
+	if len(entries) > 0 {
+		for _, e := range entries {
+			paths = append(paths, filepath.Join(frozen, e.File))
+		}
+		paths = append(paths, rootSide.Name())
+		next.Filestores = targets
 		next.Frozen = true
 	}
 	next.Generation = im.Generation

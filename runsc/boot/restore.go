@@ -289,8 +289,8 @@ type restorer struct {
 	// rootFsOutputTar is the file to write the rootfs upper layer tar archive to.
 	rootFsOutputTar *os.File
 
-	// Optional root baseline donated at restore time.
-	filestoreBaselineFile *os.File
+	// Nil for a restore without donated filestore baselines.
+	filestoreBaselines filestoreBaselines
 }
 
 func closeRestoreFDs(stdios, gofers, stores []*fd.FD, device *fd.FD) {
@@ -346,11 +346,20 @@ func (r *restorer) abort() {
 	}
 }
 
+type filestoreBaselines map[checkpoint.ResourceID]*os.File
+
+// take transfers one baseline to createPrivateMemoryFile, including on error.
+func (b filestoreBaselines) take(id checkpoint.ResourceID) *os.File {
+	f := b[id]
+	delete(b, id)
+	return f
+}
+
 func (r *restorer) closeFilestoreBaselines() {
-	if r.filestoreBaselineFile != nil {
-		_ = r.filestoreBaselineFile.Close()
-		r.filestoreBaselineFile = nil
+	for _, f := range r.filestoreBaselines {
+		f.Close()
 	}
+	r.filestoreBaselines = nil
 }
 
 // registerRoot publishes admission only after the metadata and root are ready.
@@ -436,20 +445,21 @@ func (r *restorer) configureRestoreMounts(l *Loader, rm *restoreMounts) error {
 		}
 	})
 	defer cu.Clean()
+	baselines := func(cont *containerInfo) filestoreBaselines {
+		if cont == &l.root {
+			return r.filestoreBaselines
+		}
+		return nil
+	}
 	mounters := make([]*containerMounter, len(r.containers))
 	for i, cont := range r.containers {
 		mounters[i] = l.newContainerMounter(cont)
-		if err := mounters[i].validateRestoreFDs(cont.conf, cont == &l.root && r.filestoreBaselineFile != nil); err != nil {
+		if err := mounters[i].validateRestoreFDs(cont.conf, baselines(cont)); err != nil {
 			return fmt.Errorf("invalid restore mounts for %q: %w", cont.cid, err)
 		}
 	}
 	for i, cont := range r.containers {
-		var deferredBase *os.File
-		if cont == &l.root {
-			deferredBase = r.filestoreBaselineFile
-			r.filestoreBaselineFile = nil
-		}
-		if err := mounters[i].configureRestore(rm, cont.conf, deferredBase); err != nil {
+		if err := mounters[i].configureRestore(rm, cont.conf, baselines(cont)); err != nil {
 			return fmt.Errorf("configuring filesystem restore: %v", err)
 		}
 
@@ -461,6 +471,9 @@ func (r *restorer) configureRestoreMounts(l *Loader, rm *restoreMounts) error {
 			key := host.MakeResourceID(cont.containerName, customFD.guest)
 			rm.fdmap[key] = customFD.host.FD()
 		}
+	}
+	if len(r.filestoreBaselines) != 0 {
+		return fmt.Errorf("unused filestore baselines")
 	}
 	cu.Release()
 	return nil

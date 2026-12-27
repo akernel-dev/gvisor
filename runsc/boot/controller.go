@@ -603,7 +603,8 @@ type RestoreOpts struct {
 	// AutoHead marks a complete incremental image. Only unpackImage may
 	// derive the generation and page layout from its manifest.
 	AutoHead         bool
-	originData       []checkpoint.FilestoreExtent
+	filestores       []checkpoint.ResourceID
+	originData       [][]checkpoint.FilestoreExtent
 	imageDigest      string
 	mainBytes        int64
 	memoryGeneration string
@@ -611,17 +612,16 @@ type RestoreOpts struct {
 	// 1. checkpoint state file.
 	// 2. optional checkpoint pages metadata file.
 	// 3. optional checkpoint pages file.
-	// 4. optional root filestore baseline.
+	// 4. optional filestore baselines in manifest order.
 	// 5. optional platform device file (always last when HaveDeviceFile is true).
 	urpc.FilePayload
 	HavePagesFile  bool
 	HaveDeviceFile bool
 	Background     bool
 
-	// FilestoreBaselineFile indicates that a single read-only complete
-	// filestore-0 baseline FD is supplied in RestoreOpts.FilePayload
-	// (immediately after pages FDs), enabling deferred baseline binding for
-	// pre-warmed sandboxes.
+	// FilestoreBaselineFile indicates read-only file descriptors after the
+	// pages stream. For incremental images the manifest binds each descriptor
+	// to a resource. An explicit baseline for a full image names the root.
 	FilestoreBaselineFile bool `json:"filestore_baseline_file"`
 
 	// If UseCheckpointGofer is true, the first file in FilePayload is a Unix
@@ -656,7 +656,7 @@ func (o *RestoreOpts) validate(conf *config.Config) error {
 		want += 2
 	}
 	if baseline {
-		want++
+		want += max(1, len(o.filestores))
 	}
 	if o.HaveDeviceFile {
 		want++
@@ -716,12 +716,13 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error) 
 		if !o.HavePagesFile || o.UseCheckpointGofer || o.memoryGeneration == "" || !cm.l.root.conf.IncrementalCheckpoints() {
 			return fmt.Errorf("invalid automatic checkpoint restore")
 		}
-		head := CheckpointHead{Generation: o.memoryGeneration, MainBytes: o.mainBytes, Root: o.FilestoreBaselineFile, Origin: o.FilestoreBaselineFile, OriginData: o.originData}
+		head := CheckpointHead{Generation: o.memoryGeneration, MainBytes: o.mainBytes, Filestores: o.filestores, OriginData: o.originData}
 		head.Digest = o.imageDigest
 		head.Files = append(head.Files, o.Files[2])
-		if head.Root {
+		if len(head.Filestores) > 0 {
 			head.OriginGeneration, head.OriginDigest = head.Generation, head.Digest
-			head.Files = append(head.Files, o.Files[3], o.Files[3])
+			head.Files = append(head.Files, o.Files[3:]...) // published files
+			head.Files = append(head.Files, o.Files[3:]...) // immutable origins
 		}
 		if err := head.Validate(); err != nil {
 			return err
@@ -754,16 +755,23 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error) 
 		timer:      timer,
 	}
 
-	if o.FilestoreBaselineFile {
+	if o.AutoHead || o.FilestoreBaselineFile {
+		ids := o.filestores
+		if !o.AutoHead {
+			ids = []checkpoint.ResourceID{{ContainerName: cm.l.root.containerName, Path: "/"}}
+		}
 		nextFDIdx := 1
 		if o.HavePagesFile {
 			nextFDIdx = 3
 		}
-		baseFD, err := o.ReleaseFD(nextFDIdx)
-		if err != nil {
-			return fmt.Errorf("releasing filestore baseline FD: %w", err)
+		cm.restorer.filestoreBaselines = make(filestoreBaselines, len(ids))
+		for i, id := range ids {
+			baseFD, err := o.ReleaseFD(nextFDIdx + i)
+			if err != nil {
+				return fmt.Errorf("releasing filestore baseline FD for %v: %w", id, err)
+			}
+			cm.restorer.filestoreBaselines[id] = baseFD.ReleaseToFile("filestore-baseline")
 		}
-		cm.restorer.filestoreBaselineFile = baseFD.ReleaseToFile("filestore-baseline")
 	}
 
 	// Create the main MemoryFile.

@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
@@ -22,12 +23,11 @@ type imageManifest = boot.ImageManifest
 type copyStats = boot.CopyStats
 
 type imageCopier struct {
-	verifyDirFD   int
-	sources       map[*os.File]*os.File
-	stats         *copyStats
-	buf           []byte
-	data          []checkpoint.FilestoreExtent
-	originalInode uint64
+	verifyDirFD int
+	sources     map[*os.File]*os.File
+	stats       *copyStats
+	buf         []byte
+	data        []checkpoint.FilestoreExtent
 }
 
 // recordData receives monotonically increasing output ranges. A coarsened
@@ -216,22 +216,28 @@ func moveCapture(src *os.File, st os.FileInfo, path string) (bool, error) {
 	return true, src.Sync()
 }
 
-func readFrozen(side *os.File) (*checkpoint.FilestoreSidecarEntry, error) {
+// The Sentry may return entries in lexical filename order. Rebuild the
+// descriptor order and check both the filename and the resource at each slot.
+func readFrozen(side *os.File, targets []checkpoint.ResourceID) ([]checkpoint.FilestoreSidecarEntry, error) {
 	var sc checkpoint.FilestoreSidecar
-	if err := json.NewDecoder(io.NewSectionReader(side, 0, math.MaxInt64)).Decode(&sc); err != nil {
+	dec := json.NewDecoder(io.NewSectionReader(side, 0, math.MaxInt64))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&sc); err != nil {
 		return nil, err
 	}
-	if len(sc.Filestores) == 0 {
-		return nil, nil
+	if dec.Decode(new(any)) != io.EOF || len(sc.Filestores) != len(targets) {
+		return nil, fmt.Errorf("invalid frozen filestore manifest")
 	}
-	if len(sc.Filestores) != 1 {
-		return nil, fmt.Errorf("expected a single root filestore")
+	out := make([]checkpoint.FilestoreSidecarEntry, len(targets))
+	for _, e := range sc.Filestores {
+		id := checkpoint.ResourceID{ContainerName: e.ResourceContainer, Path: e.ResourcePath}
+		i := slices.Index(targets, id)
+		if i < 0 || e.File != fmt.Sprintf("filestore-%d", i) || out[i].File != "" || e.SizeBytes > math.MaxInt64 {
+			return nil, fmt.Errorf("invalid frozen filestore %q", e.File)
+		}
+		out[i] = e
 	}
-	e := &sc.Filestores[0]
-	if e.ResourcePath != "/" || e.File != "filestore-0" || e.SizeBytes > math.MaxInt64 {
-		return nil, fmt.Errorf("invalid frozen root")
-	}
-	return e, nil
+	return out, nil
 }
 
 // owned describes what must come from the local frozen inode. In particular,
@@ -267,47 +273,45 @@ func owned(e *checkpoint.FilestoreSidecarEntry, origin *os.File, originalInode u
 	return f.LocalRanges, nil
 }
 
-func (c *imageCopier) root(dst, local *os.File, e *checkpoint.FilestoreSidecarEntry, head *boot.CheckpointHead) error {
-	size := int64(e.SizeBytes)
-	st, err := local.Stat()
-	if err != nil {
-		return err
-	}
-	if st.Size() != size {
-		return fmt.Errorf("wrong frozen size")
-	}
-	return c.composeRoot(dst, local, e, head)
-}
-
-// rootBase selects a copy source for bytes whose logical value comes from
-// the lazy origin. The previously published root has the same value only
-// within its old size and outside its old upper, including owned holes.
+// rootBase selects a copy source for one writable layer. Its published
+// version matches the origin only within its old size and outside the old
+// private upper, including owned holes.
 type rootBase struct {
-	origin, published *os.File
-	size              int64
-	owned             []checkpoint.FilestoreExtent
+	origin, published, frozen *os.File
+	data, owned               []checkpoint.FilestoreExtent
+	size                      int64
+	originalInode             uint64 // before a stopping replay materialized a local copy
 }
 
-func previousRoot(head *boot.CheckpointHead) (rootBase, error) {
-	var b rootBase
-	if head.Origin {
-		b.origin = head.Files[len(head.Files)-1]
+// previousRoots decodes the single ownership sidecar once for all mounts.
+func previousRoots(head *boot.CheckpointHead, targets []checkpoint.ResourceID) ([]rootBase, error) {
+	if (head.Generation != "" && !slices.Equal(head.Filestores, targets)) || len(head.OriginData) != 0 && len(head.OriginData) != len(targets) {
+		return nil, fmt.Errorf("checkpoint mounts changed")
+	}
+	n := len(targets)
+	bases := make([]rootBase, n)
+	for i, f := range head.Origins() {
+		bases[i].origin = f
+		bases[i].data = head.OriginData[i]
 	}
 	if !head.Frozen {
-		// First save after restore, or replay without the previous upper.
-		return b, nil
+		return bases, nil
 	}
-	prev, err := readFrozen(head.Files[3])
+	entries, err := readFrozen(head.Files[1+2*n], targets)
 	if err != nil {
-		return b, err
+		return nil, err
 	}
-	if prev == nil {
-		return b, fmt.Errorf("missing previous root manifest")
+	for i, e := range entries {
+		b := &bases[i]
+		b.published = head.Files[1+i]
+		b.frozen = head.Files[1+n+i]
+		b.size = int64(e.SizeBytes)
+		b.owned, err = owned(&e, b.origin, 0)
+		if err != nil {
+			return nil, err
+		}
 	}
-	b.published = head.Files[1]
-	b.size = int64(prev.SizeBytes)
-	b.owned, err = owned(prev, b.origin, 0)
-	return b, err
+	return bases, nil
 }
 
 // walkGap consumes ascending intervals. Prefer this sandbox's complete head
@@ -386,13 +390,16 @@ func (c *imageCopier) copyRootRuns(dst, local *os.File, runs []rootRun) error {
 	return nil
 }
 
-func (c *imageCopier) composeRoot(dst, local *os.File, e *checkpoint.FilestoreSidecarEntry, head *boot.CheckpointHead) error {
+func (c *imageCopier) composeRoot(dst, local *os.File, e *checkpoint.FilestoreSidecarEntry, base rootBase) error {
 	size := int64(e.SizeBytes)
-	base, err := previousRoot(head)
+	st, err := local.Stat()
 	if err != nil {
 		return err
 	}
-	ranges, err := owned(e, base.origin, c.originalInode)
+	if st.Size() != size {
+		return fmt.Errorf("wrong frozen size")
+	}
+	ranges, err := owned(e, base.origin, base.originalInode)
 	if err != nil {
 		return err
 	}
@@ -429,7 +436,7 @@ func (c *imageCopier) composeRoot(dst, local *os.File, e *checkpoint.FilestoreSi
 		runs = append(runs, rootRun{src, start, end})
 		return nil
 	}
-	remaining := head.OriginData
+	remaining := base.data
 	var pos int64
 	gap := func(end int64) error {
 		for len(remaining) > 0 && remaining[0].Offset < end {
@@ -452,7 +459,7 @@ func (c *imageCopier) composeRoot(dst, local *os.File, e *checkpoint.FilestoreSi
 	var cur, old []byte
 	var shared []frozenSpan
 	if len(previous) > 0 {
-		shared = sharedFrozen(local, head.Files[2])
+		shared = sharedFrozen(local, base.frozen)
 	}
 	for _, r := range ranges {
 		if err := gap(r.Offset); err != nil {
@@ -485,7 +492,7 @@ func (c *imageCopier) composeRoot(dst, local *os.File, e *checkpoint.FilestoreSi
 					span := shared[0]
 					if span.start <= off {
 						to := min(limit, span.end)
-						if err := emit(head.Files[1], off, to); err != nil {
+						if err := emit(base.published, off, to); err != nil {
 							return err
 						}
 						c.stats.RootShared += to - off
@@ -502,11 +509,11 @@ func (c *imageCopier) composeRoot(dst, local *os.File, e *checkpoint.FilestoreSi
 				if _, err := local.ReadAt(cur[:n], off); err != nil {
 					return err
 				}
-				if _, err := head.Files[2].ReadAt(old[:n], off); err != nil {
+				if _, err := base.frozen.ReadAt(old[:n], off); err != nil {
 					return err
 				}
 				if bytes.Equal(cur[:n], old[:n]) {
-					if err := emit(head.Files[1], off, off+n); err != nil {
+					if err := emit(base.published, off, off+n); err != nil {
 						return err
 					}
 				} else {
@@ -514,7 +521,7 @@ func (c *imageCopier) composeRoot(dst, local *os.File, e *checkpoint.FilestoreSi
 						next := min(i+checkpointPageSize, n)
 						src := local
 						if bytes.Equal(cur[i:next], old[i:next]) {
-							src = head.Files[1]
+							src = base.published
 						}
 						if err := emit(src, off+i, off+next); err != nil {
 							return err
@@ -549,11 +556,11 @@ func (c *imageCopier) verifyComposedRoot(dst *os.File, e *checkpoint.FilestoreSi
 			return err
 		}
 		defer unix.Close(dir)
-		fd, err := unix.Openat(dir, "filestore-0", unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		fd, err := unix.Openat(dir, e.File, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 		if err != nil {
 			return err
 		}
-		view := os.NewFile(uintptr(fd), "filestore-0")
+		view := os.NewFile(uintptr(fd), e.File)
 		defer view.Close()
 		id, err := sourceIdentity(view)
 		if err != nil || id.Size != int64(e.SizeBytes) {

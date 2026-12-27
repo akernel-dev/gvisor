@@ -34,10 +34,10 @@ func TestCopySources(t *testing.T) {
 	}
 	write("manifest.json", "manifest")
 	digest := fmt.Sprintf("%x", sha256.Sum256([]byte("manifest")))
-	h := boot.CheckpointHead{Generation: "G2", OriginGeneration: "G0", Digest: digest, OriginDigest: digest, Origin: true, Root: true}
+	h := boot.CheckpointHead{Generation: "G2", OriginGeneration: "G0", Digest: digest, OriginDigest: digest, Filestores: []checkpoint.ResourceID{{ContainerName: "c", Path: "/"}, {ContainerName: "c", Path: "/data"}}, OriginData: [][]checkpoint.FilestoreExtent{{}, {}}}
 	var spec = sourceSpec{Version: 1}
 	d := open(".")
-	for i, name := range []string{"pages.img", "filestore-0"} {
+	for i, name := range []string{"pages.img", "filestore-0", "filestore-1"} {
 		write(name, "copy")
 		write(name+".reader", "read")
 		reader := open(name + ".reader")
@@ -50,9 +50,9 @@ func TestCopySources(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		spec.Candidates = append(spec.Candidates, sourceCandidate{DirFD: int(d.Fd()), sourceBinding: sourceBinding{Role: name, Generation: []string{"G2", "G0"}[i], Digest: digest, Reader: rid, Copier: cid}})
+		spec.Candidates = append(spec.Candidates, sourceCandidate{DirFD: int(d.Fd()), sourceBinding: sourceBinding{Role: name, Generation: []string{"G2", "G0", "G0"}[i], Digest: digest, Reader: rid, Copier: cid}})
 	}
-	h.Files = append(h.Files, h.Files[1])
+	h.Files = append(h.Files, h.Files[1:]...)
 	raw := func(s sourceSpec) string {
 		b, err := json.Marshal(s)
 		if err != nil {
@@ -90,7 +90,7 @@ func TestCopySources(t *testing.T) {
 	for _, f := range aliases {
 		defer f.Close()
 	}
-	if len(aliases) != 2 {
+	if len(aliases) != 3 {
 		t.Fatalf("got %d aliases", len(aliases))
 	}
 	c := imageCopier{sources: aliases, stats: &copyStats{}}
@@ -112,7 +112,7 @@ func TestCopySources(t *testing.T) {
 	if err := prepareStop(work, &h, "G3", receipts); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"origin", "parent"} {
+	for _, name := range []string{"origin-0", "origin-1", "parent"} {
 		if _, err := os.Stat(filepath.Join(work, name)); !os.IsNotExist(err) {
 			t.Fatalf("unexpected cold materialization: %s", name)
 		}
@@ -129,10 +129,16 @@ func TestCopySources(t *testing.T) {
 	if err := intent.bind(work, dir, decoded, &restored); err != nil {
 		t.Fatal(err)
 	}
-	if len(restored.Files) != 2 || restored.Generation != "G2" || intent.Generation != "G3" {
+	if len(restored.Files) != 3 || restored.Generation != "G2" || intent.Generation != "G3" {
 		t.Fatal("bad replay")
 	}
 	check(restored.Files[1], "copy")
+	check(restored.Files[2], "copy")
+	intent.Sources[1], intent.Sources[2] = intent.Sources[2], intent.Sources[1]
+	if err := intent.bind(work, dir, decoded, &boot.CheckpointHead{}); err == nil {
+		t.Fatal("accepted reordered stopping inputs")
+	}
+	intent.Sources[1], intent.Sources[2] = intent.Sources[2], intent.Sources[1]
 	write("manifest.json", "replaced")
 	if err := intent.bind(work, dir, decoded, &boot.CheckpointHead{}); err == nil {
 		t.Fatal("replayed from a replaced manifest")
@@ -165,7 +171,7 @@ func TestVerificationView(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	entry := checkpoint.FilestoreSidecarEntry{SizeBytes: 4, Fingerprint: fp}
+	entry := checkpoint.FilestoreSidecarEntry{File: "filestore-0", SizeBytes: 4, Fingerprint: fp}
 	c := imageCopier{verifyDirFD: int(dir.Fd())}
 	if err := c.verifyComposedRoot(dst, &entry); err != nil {
 		t.Fatal(err)

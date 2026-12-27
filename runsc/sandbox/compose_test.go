@@ -612,13 +612,13 @@ func TestStoppedReplayVerifiesImageBeforeCleanup(t *testing.T) {
 	if err := publishImage(staged, final, &im, &boot.CheckpointHead{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := finishStoppedImage(dest, work, "new", 0); err == nil {
+	if err := finishStoppedImage(dest, work, "new", nil, 0); err == nil {
 		t.Fatal("accepted truncated RAM image")
 	}
 	if err := os.Truncate(filepath.Join(final, "pages.img"), 4096); err != nil {
 		t.Fatal(err)
 	}
-	if err := finishStoppedImage(dest, work, "previous", 0); err == nil {
+	if err := finishStoppedImage(dest, work, "previous", nil, 0); err == nil {
 		t.Fatal("accepted stale generation")
 	}
 	// A retained verification FD can still see the original directory
@@ -632,7 +632,7 @@ func TestStoppedReplayVerifiesImageBeforeCleanup(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(other, automaticDir), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := finishStoppedImage(other, work, "new", int(ro.Fd())); err == nil {
+	if err := finishStoppedImage(other, work, "new", nil, int(ro.Fd())); err == nil {
 		t.Fatal("accepted an empty publication through a stale verification view")
 	}
 	// A complete replacement can have identical file sizes.
@@ -649,7 +649,7 @@ func TestStoppedReplayVerifiesImageBeforeCleanup(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := finishStoppedImage(other, work, "new", int(ro.Fd())); err == nil {
+	if err := finishStoppedImage(other, work, "new", nil, int(ro.Fd())); err == nil {
 		t.Fatal("accepted a different publication with the same member sizes")
 	}
 	manifest, err := os.ReadFile(filepath.Join(final, "manifest.json"))
@@ -662,7 +662,7 @@ func TestStoppedReplayVerifiesImageBeforeCleanup(t *testing.T) {
 	if err := os.Truncate(filepath.Join(otherImage, "pages.img"), 1); err != nil {
 		t.Fatal(err)
 	}
-	if err := finishStoppedImage(other, work, "new", int(ro.Fd())); err == nil {
+	if err := finishStoppedImage(other, work, "new", nil, int(ro.Fd())); err == nil {
 		t.Fatal("accepted a truncated replacement")
 	}
 	if _, err := os.Stat(work); err != nil {
@@ -672,7 +672,7 @@ func TestStoppedReplayVerifiesImageBeforeCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Independent clients need not expose the same inode numbers.
-	if err := finishStoppedImage(other, work, "new", int(ro.Fd())); err != nil {
+	if err := finishStoppedImage(other, work, "new", nil, int(ro.Fd())); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(work); !os.IsNotExist(err) {

@@ -1047,17 +1047,31 @@ func TestPrivateOnlineCaptureOnlyPublishesCompleteImage(t *testing.T) {
 	if err := restoreImage(dest, "", &image); err != nil {
 		t.Fatal(err)
 	}
-	if err := image.VerifyPublishedImage(im.Generation, &image); err != nil {
+	if err := image.VerifyPublishedImage(im.Generation, targets, &image); err != nil {
 		t.Fatal(err)
 	}
+	// Both views can agree on a well-formed image that names a different
+	// mount. A lost stop reply must not cause us to discard the retry data.
+	ro, err := openImageDir(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	other := []checkpoint.ResourceID{targets[0], {ContainerName: "c", Path: "/other"}}
+	if err := finishStoppedImage(dest, work, im.Generation, other, int(ro.Fd())); err == nil {
+		t.Fatal("accepted a different data mount")
+	}
+	if _, err := os.Stat(filepath.Join(work, "frozen", "filestore-1")); err != nil {
+		t.Fatalf("lost retry data for the second mount: %v", err)
+	}
 	image.Files[4], image.Files[5] = image.Files[5], image.Files[4]
-	if err := image.VerifyPublishedImage(im.Generation, &image); err == nil {
+	if err := image.VerifyPublishedImage(im.Generation, targets, &image); err == nil {
 		t.Fatal("accepted a swapped data filestore")
 	}
 	image.Files[4], image.Files[5] = image.Files[5], image.Files[4]
 	var missing boot.RestoreOpts
 	missing.Files = image.Files[:5]
-	if err := missing.VerifyPublishedImage(im.Generation, &missing); err == nil {
+	if err := missing.VerifyPublishedImage(im.Generation, targets, &missing); err == nil {
 		t.Fatal("accepted missing data filestore")
 	}
 	im.Filestores[1].ResourcePath = "/"
@@ -1067,10 +1081,25 @@ func TestPrivateOnlineCaptureOnlyPublishesCompleteImage(t *testing.T) {
 	}
 	invalid := boot.RestoreOpts{}
 	invalid.Files = append([]*os.File{testImageFile(t, manifest)}, image.Files[1:]...)
-	if err := invalid.VerifyPublishedImage(im.Generation, &invalid); err == nil {
+	if err := invalid.VerifyPublishedImage(im.Generation, targets, &invalid); err == nil {
 		t.Fatal("accepted duplicate root resource")
 	}
-
+	// Equal file bytes and valid, distinct paths alone do not make a
+	// permutation of the published slots valid.
+	im.Filestores[1].ResourcePath = "/data"
+	extra := im.Filestores[1]
+	extra.ResourcePath, extra.File = "/backup", "filestore-2"
+	im.Filestores = append(im.Filestores, extra)
+	manifest, err = json.Marshal(im)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invalid.Files = append([]*os.File{testImageFile(t, manifest)}, image.Files[1:]...)
+	invalid.Files = append(invalid.Files, image.Files[5])
+	ids := append(targets, checkpoint.ResourceID{ContainerName: "c", Path: "/backup"})
+	if err := invalid.VerifyPublishedImage(im.Generation, ids, &invalid); err == nil {
+		t.Fatal("accepted noncanonical image slots")
+	}
 }
 
 // An empty head is the first checkpoint of a fresh instance.

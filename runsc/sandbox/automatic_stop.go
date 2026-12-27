@@ -259,7 +259,7 @@ func (intent *stopIntent) bind(work, path string, provider sourceSpec, head *boo
 
 // A previous invocation may have died after rename or before a successful
 // directory sync. A matching generation string alone is insufficient.
-func finishStoppedImage(path, work, generation string, verifyDirFD int) error {
+func finishStoppedImage(path, work, generation string, targets []checkpoint.ResourceID, verifyDirFD int) error {
 	var published, verify boot.RestoreOpts
 	defer published.Close()
 	if err := restoreImage(path, "", &published); err != nil {
@@ -275,7 +275,7 @@ func finishStoppedImage(path, work, generation string, verifyDirFD int) error {
 		}
 		reader = &verify
 	}
-	if err := reader.VerifyPublishedImage(generation, &published); err != nil {
+	if err := reader.VerifyPublishedImage(generation, targets, &published); err != nil {
 		return fmt.Errorf("invalid existing stopped image: %w", err)
 	}
 	if err := syncImageDir(path); err != nil {

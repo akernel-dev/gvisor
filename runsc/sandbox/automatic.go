@@ -152,7 +152,7 @@ func (s *Sandbox) automaticCheckpoint(conf *config.Config, cid, path string, opt
 	}
 	if _, err := os.Lstat(final); err == nil {
 		if intent != nil {
-			if err := finishStoppedImage(path, work, intent.Generation, provider.VerifyDirFD); err != nil {
+			if err := finishStoppedImage(path, work, intent.Generation, targets, provider.VerifyDirFD); err != nil {
 				return err
 			}
 			s.Checkpointed = true

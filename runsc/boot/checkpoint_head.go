@@ -252,13 +252,16 @@ type CopyStats struct {
 // forgets its only retry inputs. The two views may have different device and
 // inode numbers. Match the manifest bytes and file sizes without reading
 // pages or the root through the publication mount.
-func (reader *RestoreOpts) VerifyPublishedImage(generation string, published *RestoreOpts) error {
+func (reader *RestoreOpts) VerifyPublishedImage(generation string, targets []checkpoint.ResourceID, published *RestoreOpts) error {
 	o := *reader // unpackImage consumes the manifest in the copy only.
 	if err := o.unpackImage(); err != nil {
 		return err
 	}
 	if generation == "" || o.memoryGeneration != generation {
 		return fmt.Errorf("unexpected published generation")
+	}
+	if !slices.Equal(o.filestores, targets) {
+		return fmt.Errorf("published filestore resources do not match checkpoint targets")
 	}
 	if reader == published {
 		return nil
@@ -322,6 +325,11 @@ func (o *RestoreOpts) unpackImage() error {
 	for i, e := range im.Filestores {
 		if e.File != fmt.Sprintf("filestore-%d", i) || e.Delta != nil || e.SizeBytes > math.MaxInt64 || e.Data == nil || len(e.Data) > MaxDataRanges {
 			return fmt.Errorf("invalid published filestore %d", i)
+		}
+		// Only the image slots have a canonical order. The OCI mounts may
+		// arrive in any order and are matched by resource identity.
+		if i > 0 && im.Filestores[i-1].ResourcePath >= e.ResourcePath {
+			return fmt.Errorf("out-of-order filestore resource %d", i)
 		}
 		if err := checkpoint.ValidateFilestoreExtents(e.Data, e.SizeBytes); err != nil {
 			return fmt.Errorf("invalid data map for %s: %w", e.File, err)

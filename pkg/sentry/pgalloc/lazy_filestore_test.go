@@ -17,8 +17,10 @@ package pgalloc
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"testing"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
@@ -108,13 +110,14 @@ func TestLazyFilestoreCaptureModes(t *testing.T) {
 	}
 }
 
-func TestDualFilestorePageSources(t *testing.T) {
+func dualFilestore(t *testing.T) (*MemoryFile, []byte) {
+	t.Helper()
 	const size = 3 * hostarch.PageSize
 	base, err := os.CreateTemp(t.TempDir(), "g0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer base.Close()
+	t.Cleanup(func() { base.Close() })
 	data := bytes.Repeat([]byte{0x47}, size)
 	clear(data[:hostarch.PageSize])
 	if _, err := base.Write(data); err != nil {
@@ -124,13 +127,86 @@ func TestDualFilestorePageSources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer local.Close()
+	t.Cleanup(func() { local.Close() })
 	if err := local.Truncate(size); err != nil {
 		t.Fatal(err)
 	}
 	f := &MemoryFile{file: local}
 	l := &lazyFilestore{baseline: base, mapping: data, size: size, source: baselineFile{f}, pages: make(map[uint64]struct{})}
 	f.lazy = l
+	return f, data
+}
+
+func TestOverwriteInheritedPageShortWrite(t *testing.T) {
+	// RLIMIT_FSIZE applies to the whole process, including unrelated tests.
+	const child = "GVISOR_TEST_SHORT_OVERWRITE"
+	if os.Getenv(child) == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(exe, "-test.run=^TestOverwriteInheritedPageShortWrite$")
+		cmd.Env = append(os.Environ(), child+"=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("short write subprocess: %v\n%s", err, out)
+		}
+		return
+	}
+
+	f, data := dualFilestore(t)
+	const off = hostarch.PageSize
+	buf := bytes.Repeat([]byte{0x95}, hostarch.PageSize)
+	src := safemem.BlockSeqOf(safemem.BlockFromSafeSlice(buf))
+	var old unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_FSIZE, &old); err != nil {
+		t.Fatal(err)
+	}
+	limit := unix.Rlimit{Cur: off + hostarch.PageSize/2, Max: old.Max}
+	if err := unix.Setrlimit(unix.RLIMIT_FSIZE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	err := f.OverwriteInheritedPage(off, src)
+	if reset := unix.Setrlimit(unix.RLIMIT_FSIZE, &old); reset != nil {
+		t.Fatal(reset)
+	}
+	if err != unix.EIO {
+		t.Fatalf("short overwrite returned %v, want EIO", err)
+	}
+	partial := make([]byte, hostarch.PageSize)
+	if _, err := f.file.ReadAt(partial, off); err != nil || !bytes.Equal(partial[:len(buf)/2], buf[:len(buf)/2]) || partial[len(buf)/2] != 0 {
+		t.Fatalf("expected a partial write into the private layer: %v", err)
+	}
+	check := func(want *os.File) {
+		t.Helper()
+		file, _ := f.ReadBacking(memmap.FileRange{Start: off, End: off + hostarch.PageSize})
+		if file.FD() != int(want.Fd()) {
+			t.Fatal("wrong page owner")
+		}
+		image, err := os.CreateTemp(t.TempDir(), "full")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer image.Close()
+		if _, _, _, err := f.SnapshotToFd(image, ""); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(image.Name()); err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("snapshot contents differ from the visible pages: %v", err)
+		}
+	}
+	check(f.lazy.baseline)
+	if err := f.OverwriteInheritedPage(off, src); err != nil {
+		t.Fatal(err)
+	}
+	data = bytes.Clone(data)
+	copy(data[off:], buf)
+	check(f.file)
+}
+
+func TestDualFilestorePageSources(t *testing.T) {
+	const size = 3 * hostarch.PageSize
+	f, data := dualFilestore(t)
+	l, base, local := f.lazy, f.lazy.baseline, f.file
 	whole := memmap.FileRange{Start: 0, End: size}
 	ro, run := f.ReadBacking(whole)
 	if ro.FD() != int(base.Fd()) || run != whole {

@@ -200,7 +200,7 @@ func (f *MemoryFile) OverwriteInheritedPage(offset uint64, src safemem.BlockSeq)
 		return err
 	}
 	if n != hostarch.PageSize {
-		return io.ErrShortWrite
+		return unix.EIO
 	}
 	l.pages[offset] = struct{}{}
 	return nil

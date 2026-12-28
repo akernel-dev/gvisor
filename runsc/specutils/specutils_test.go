@@ -28,6 +28,43 @@ import (
 	"gvisor.dev/gvisor/runsc/config"
 )
 
+func TestRestoreEROFSMount(t *testing.T) {
+	old := specs.Mount{
+		Destination: "/data",
+		Type:        "erofs",
+		Source:      "/node-a/data.img",
+		Options:     []string{"ro", "nosuid"},
+	}
+	for _, tc := range []struct {
+		name      string
+		mountType string
+		options   []string
+		wantError bool
+	}{
+		{"Relocated", "erofs", []string{"nosuid", "ro"}, false},
+		{"ChangedType", "tmpfs", old.Options, true},
+		{"ChangedOptions", "erofs", []string{"ro"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			restored := old
+			restored.Source = "/node-b/data.img"
+			restored.Type = tc.mountType
+			restored.Options = tc.options
+			before := map[string]*specs.Spec{"app": {Mounts: []specs.Mount{old}}}
+			after := map[string]*specs.Spec{"app": {Mounts: []specs.Mount{restored}}}
+			conf := &config.Config{RestoreSpecValidation: config.RestoreSpecValidationEnforce}
+			err := RestoreValidateSpec(before, after, conf)
+			if tc.wantError {
+				if err == nil || !strings.Contains(err.Error(), `"Mounts"`) {
+					t.Errorf("RestoreValidateSpec() = %v, want mount mismatch", err)
+				}
+			} else if err != nil {
+				t.Errorf("RestoreValidateSpec() = %v, want success", err)
+			}
+		})
+	}
+}
+
 func TestIsProcessRunning(t *testing.T) {
 	for _, tc := range []struct {
 		pid  int

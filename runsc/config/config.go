@@ -19,6 +19,7 @@ package config
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"reflect"
@@ -28,6 +29,7 @@ import (
 	"strings"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
@@ -115,20 +117,12 @@ type Config struct {
 	// the private MemoryFile contents that the checkpoint does not carry.
 	FilestoreAdoptDir string `flag:"filestore-adopt-dir"`
 
-	// FilestoreCloneOnAdopt makes restore adopt a reflink (FICLONE) private
-	// copy of each filestore artifact instead of the artifact itself. This
-	// keeps the artifact an immutable template: multiple restores from the
-	// same directory get write-isolated copies at O(1) cost, and the restored
-	// sandbox's truncation/mutation never touches the template. It requires a
-	// reflink-capable filesystem; set it to false for a consuming restore that
-	// mutates the artifacts in place (e.g. fd-hold fallbacks on ext4).
-	FilestoreCloneOnAdopt bool `flag:"filestore-clone-on-adopt"`
+	// FilestoreLazyRestore uses the adopted root filestore as an immutable
+	// source for a separate local backing file.
+	FilestoreLazyRestore FilestoreRestoreMode `flag:"filestore-lazy-restore"`
 
-	// FilestoreParentMountNS creates anonymous filestores in the runsc
-	// launcher's mount namespace. Older kernels require source and destination
-	// descriptors to reference the same mount for FICLONE, even when both mounts
-	// expose the same filesystem. This permits checkpoints outside the gofer
-	// namespace, but the backing mount remains pinned until the sandbox exits.
+	// FilestoreParentMountNS keeps anonymous overlays on the launcher's
+	// mount for range copies. It pins the mount until sandbox exit.
 	FilestoreParentMountNS bool `flag:"filestore-parent-mountns"`
 
 	// FSGoferHostUDS is deprecated: use host-uds=all.
@@ -394,6 +388,16 @@ type Config struct {
 	// exists, but is mostly idle. Not supported in rootless mode.
 	DirectFS bool `flag:"directfs"`
 
+	// CheckpointMode selects standalone generation management for Systrap.
+	CheckpointMode string `flag:"checkpoint-mode"`
+
+	// CheckpointPageDir optionally stages disposable online incremental RAM
+	// in an operator-provisioned local directory supporting O_TMPFILE.
+	CheckpointPageDir string `flag:"checkpoint-page-dir"`
+
+	// CheckpointPinDir is an optional private root for retaining live files.
+	CheckpointPinDir string `flag:"checkpoint-pin-dir"`
+
 	// AppHugePages enables support for application huge pages.
 	AppHugePages bool `flag:"app-huge-pages"`
 
@@ -473,6 +477,21 @@ type Config struct {
 	// RestoreSpecValidation indicates the level of spec validation to be
 	// performed during restore.
 	RestoreSpecValidation RestoreSpecValidationPolicy `flag:"restore-spec-validation"`
+
+	// RestorePagePrefetch selects all-page background loading or demand-only
+	// loading. Empty preserves all-page loading for callers constructing Config.
+	RestorePagePrefetch string `flag:"restore-page-prefetch"`
+	// RestoreIOParallelism and RestoreIOReadSize tune local pages-file reads.
+	// Zero preserves the historical defaults of 12 reads and 4 MiB per read.
+	RestoreIOParallelism int    `flag:"restore-io-parallelism"`
+	RestoreIOReadSize    uint64 `flag:"restore-io-read-size"`
+	// RestoreParentPages permits read-only Systrap mappings of immutable
+	// published split pages. The operator guarantees inode immutability.
+	RestoreParentPages string `flag:"restore-parent-pages"`
+
+	// RestoreMapUnit bounds asynchronous restore overmapping. Zero selects
+	// one page in demand mode and 32 MiB during prefetch.
+	RestoreMapUnit uint64 `flag:"restore-map-unit"`
 
 	// GVisorMarkerFile enables the /proc/gvisor/kernel_is_gvisor marker file.
 	GVisorMarkerFile bool `flag:"gvisor-marker-file"`
@@ -583,6 +602,47 @@ func (c *Config) PlatformDeviceFor(platform string) string {
 // Config.Override does not validate, so callers must call Validate once they
 // are done overriding.
 func (c *Config) Validate() error {
+	switch c.RestoreParentPages {
+	case "", "off", "immutable":
+	default:
+		return fmt.Errorf("restore-parent-pages must be off or immutable")
+	}
+	if unit := c.RestoreMapUnit; unit != 0 && (unit < uint64(hostarch.PageSize) || unit > 1<<30 || unit&(unit-1) != 0) {
+		return fmt.Errorf("restore-map-unit must be zero or a power of two between %d and 1073741824 bytes", hostarch.PageSize)
+	}
+	if c.RestorePagePrefetch != "" && c.RestorePagePrefetch != "all" && c.RestorePagePrefetch != "none" {
+		return fmt.Errorf("restore-page-prefetch must be all or none")
+	}
+	if c.RestoreIOParallelism < 0 || c.RestoreIOParallelism > 128 {
+		return fmt.Errorf("restore-io-parallelism must be zero or between 1 and 128")
+	}
+	if size := c.RestoreIOReadSize; size != 0 && (size < uint64(hostarch.PageSize) || size > 64<<20 || size%uint64(hostarch.PageSize) != 0) {
+		return fmt.Errorf("restore-io-read-size must be zero or a page-aligned size between %d and 67108864 bytes", hostarch.PageSize)
+	}
+	if c.FilestoreLazyRestore == RestoreLazy && (c.Platform != "systrap" || c.FilestoreAdoptDir == "") {
+		return fmt.Errorf("lazy filestore adoption requires systrap and --filestore-adopt-dir")
+	}
+	if c.CheckpointPageDir != "" && !filepath.IsAbs(c.CheckpointPageDir) {
+		return fmt.Errorf("checkpoint-page-dir must be absolute")
+	}
+	if c.CheckpointPinDir != "" && !filepath.IsAbs(c.CheckpointPinDir) {
+		return fmt.Errorf("checkpoint-pin-dir must be absolute")
+	}
+	switch c.CheckpointMode {
+	case "", "full":
+	case checkpointIncremental:
+		if c.Platform != "systrap" {
+			return fmt.Errorf("incremental checkpoints require systrap")
+		}
+		if c.NVProxy || c.TPUProxy || c.RDMAProxy {
+			return fmt.Errorf("memory dirty tracking does not cover device DMA")
+		}
+		if c.FilestoreAdoptDir != "" {
+			return fmt.Errorf("incremental checkpoints require a fresh writable layer")
+		}
+	default:
+		return fmt.Errorf("invalid checkpoint mode %q", c.CheckpointMode)
+	}
 	if _, err := parsePlatformDevicePaths(c.PlatformDevicePath); err != nil {
 		return err
 	}
@@ -651,6 +711,18 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("--nvproxy-allowed-driver-capabilities=%q: unsupported capabilities: %v", c.NVProxyAllowedDriverCapabilities, unsupported)
 	}
 	return nil
+}
+
+// RestorePageReadParams returns the local pages-file read limits.
+func (c *Config) RestorePageReadParams() (uint64, int) {
+	size, parallelism := c.RestoreIOReadSize, c.RestoreIOParallelism
+	if size == 0 {
+		size = 4 << 20
+	}
+	if parallelism == 0 {
+		parallelism = 12
+	}
+	return size, parallelism
 }
 
 // Log logs important aspects of the configuration to the given log function.
@@ -1537,6 +1609,69 @@ func (p HostSettingsPolicy) String() string {
 	default:
 		panic(fmt.Sprintf("Invalid host settings policy %d", p))
 	}
+}
+
+// FilestoreRestoreMode selects how the root filestore is adopted on restore.
+type FilestoreRestoreMode string
+
+// RestoreDefault retains the default adoption behavior. RestoreStandard explicitly
+// selects it. RestoreLazy uses a read-only base and a local writable backing.
+const (
+	RestoreDefault  FilestoreRestoreMode = ""
+	RestoreStandard FilestoreRestoreMode = "standard"
+	RestoreLazy     FilestoreRestoreMode = "lazy"
+)
+
+func (m FilestoreRestoreMode) String() string {
+	if m == RestoreDefault {
+		return "default"
+	}
+	return string(m)
+}
+
+// Get implements flag.Getter.
+func (m *FilestoreRestoreMode) Get() any { return *m }
+
+// IsBoolFlag preserves the original bare --filestore-lazy-restore invocation.
+func (*FilestoreRestoreMode) IsBoolFlag() bool { return true }
+
+// Set implements flag.Value.
+func (m *FilestoreRestoreMode) Set(v string) error {
+	switch v {
+	case "default":
+		*m = RestoreDefault
+	case "standard":
+		*m = RestoreStandard
+	case "lazy":
+		*m = RestoreLazy
+	default:
+		enabled, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("unknown filestore restore mode %q", v)
+		}
+		if enabled {
+			*m = RestoreLazy
+		} else {
+			*m = RestoreStandard
+		}
+	}
+	return nil
+}
+
+// UnmarshalJSON also accepts configurations saved with the original boolean flag.
+func (m *FilestoreRestoreMode) UnmarshalJSON(raw []byte) error {
+	var value string
+	if string(raw) == "true" || string(raw) == "false" {
+		return m.Set(string(raw))
+	}
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return err
+	}
+	if value == "" {
+		*m = RestoreDefault
+		return nil
+	}
+	return m.Set(value)
 }
 
 // SidecarReleasePolicy controls sidecar release version enforcement policy.

@@ -89,8 +89,20 @@ func (e *ErrState) Unwrap() error {
 
 // Save saves the given object state.
 func Save(ctx context.Context, w io.Writer, rootPtr any) (Stats, error) {
+	var stats Stats
+	err := save(ctx, w, rootPtr, &stats)
+	return stats, err
+}
+
+// SaveWithoutStats is like Save but omits per-type timing.
+func SaveWithoutStats(ctx context.Context, w io.Writer, rootPtr any) error {
+	return save(ctx, w, rootPtr, nil)
+}
+
+func save(ctx context.Context, w io.Writer, rootPtr any, stats *Stats) error {
 	// Create the encoding state.
 	es := encodeState{
+		stats:          stats,
 		ctx:            ctx,
 		w:              wire.Writer{Writer: w},
 		types:          makeTypeEncodeDatabase(),
@@ -100,10 +112,9 @@ func Save(ctx context.Context, w io.Writer, rootPtr any) (Stats, error) {
 	}
 
 	// Perform the encoding.
-	err := safely(func() {
+	return safely(func() {
 		es.Save(reflect.ValueOf(rootPtr).Elem())
 	})
-	return es.stats, err
 }
 
 // Load loads a checkpoint.

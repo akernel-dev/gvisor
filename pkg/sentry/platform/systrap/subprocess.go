@@ -1112,6 +1112,17 @@ func (s *subprocess) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRa
 	if err != nil {
 		return err
 	}
+	return s.mapFD(addr, fd, fr, at, precommit)
+}
+
+// MapReadOnlyParent maps an immutable snapshot extent into the stub. Never
+// accept permissions from the caller, even when the VMA is writable.
+func (s *subprocess) MapReadOnlyParent(addr hostarch.Addr, fd int, off, length uint64) error {
+	return s.mapFD(addr, fd, memmap.FileRange{Start: off, End: off + length}, hostarch.Read, false)
+}
+
+func (s *subprocess) mapFD(addr hostarch.Addr, fd int, fr memmap.FileRange, at hostarch.AccessType, precommit bool) error {
+	var err error
 	var flags int
 	if precommit {
 		flags |= unix.MAP_POPULATE

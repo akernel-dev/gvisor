@@ -16,6 +16,7 @@
 package sandbox
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -48,7 +49,6 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/pinring"
 	"gvisor.dev/gvisor/pkg/prometheus"
-	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/control"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/fscheckpoint"
@@ -156,6 +156,18 @@ func (p *Pid) MarshalJSON() ([]byte, error) {
 // are synchronized within each instance. Saving or loading an instance
 // requires exclusive access to its serialized fields.
 type Sandbox struct {
+	// CheckpointPins is private to this instance, independent of public images.
+	CheckpointPins string `json:"checkpointPins,omitempty"`
+
+	// CheckpointRecovery is the instance-private stopping capture directory.
+	CheckpointRecovery string `json:"checkpointRecovery,omitempty"`
+
+	// CheckpointPageDir is selected at creation and reused by later CLI calls.
+	CheckpointPageDir string `json:"checkpointPageDir,omitempty"`
+
+	// CheckpointWork is the private capture location for automatic mode.
+	CheckpointWork string `json:"checkpointWork,omitempty"`
+
 	// ID is the id of the sandbox (immutable). By convention, this is the same
 	// ID as the first container run in the sandbox.
 	ID string `json:"id"`
@@ -367,6 +379,15 @@ func New(conf *config.Config, args *Args) (*Sandbox, error) {
 		StartTime:           starttime.Get(),
 		NoRootContainer:     args.NoRootContainer,
 	}
+	if conf.IncrementalCheckpoints() {
+		s.CheckpointWork = conf.RootDir
+		s.CheckpointPageDir = conf.CheckpointPageDir
+		o := conf.GetOverlay2()
+		if m := o.RootOverlayMedium(); m.IsBackedByAnon() {
+			s.CheckpointWork = m.HostFileDir()
+		}
+		s.CheckpointRecovery = filepath.Join(s.CheckpointWork, ".runsc-stop-"+rand.Text())
+	}
 	if args.Spec != nil && args.Spec.Annotations != nil {
 		s.PodName = args.Spec.Annotations[podNameAnnotation]
 		s.Namespace = args.Spec.Annotations[namespaceAnnotation]
@@ -380,6 +401,17 @@ func New(conf *config.Config, args *Args) (*Sandbox, error) {
 		}
 	})
 	defer c.Clean()
+
+	if s.CheckpointWork != "" && conf.CheckpointPinDir != "" {
+		if err := os.MkdirAll(conf.CheckpointPinDir, 0700); err != nil {
+			return nil, err
+		}
+		pins, err := os.MkdirTemp(conf.CheckpointPinDir, ".runsc-")
+		if err != nil {
+			return nil, err
+		}
+		s.CheckpointPins = pins
+	}
 
 	if len(conf.PodInitConfig) > 0 {
 		initConf, err := boot.LoadInitConfig(conf.PodInitConfig)
@@ -564,15 +596,25 @@ func (s *Sandbox) StartSubcontainer(spec *specs.Spec, conf *config.Config, cid s
 	return nil
 }
 
+// RestoreFiles supplies the optional file-backed root of a flat image.
+type RestoreFiles struct {
+	FilestoreBaseline string
+}
+
 // Restore sends the restore call for a container in the sandbox.
 func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, imagePath string, direct, background bool, networkArgs *boot.CreateLinksAndRoutesArgs) error {
+	return s.RestoreWithFiles(conf, spec, cid, imagePath, direct, background, networkArgs, RestoreFiles{})
+}
+
+// RestoreWithFiles restores a published image.
+func (s *Sandbox) RestoreWithFiles(conf *config.Config, spec *specs.Spec, cid string, imagePath string, direct, background bool, networkArgs *boot.CreateLinksAndRoutesArgs, files RestoreFiles) error {
 	if err := hostsettings.Handle(conf); err != nil {
 		return fmt.Errorf("host settings: %w (use --host-settings=ignore to bypass)", err)
 	}
 
 	log.Debugf("Restore sandbox %q from path %q", s.ID, imagePath)
 
-	if !s.FSRestore && HasFSCheckpointManifest(imagePath) {
+	if s.CheckpointWork == "" && !s.FSRestore && HasFSCheckpointManifest(imagePath) {
 		return fmt.Errorf("cannot restore split filesystem checkpoint: sandbox was created without filesystem restore support")
 	}
 
@@ -585,7 +627,14 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 			_ = f.Close()
 		}
 	}()
-	if err := s.setRestoreOpts(conf, imagePath, direct, &opt); err != nil {
+	if s.CheckpointWork != "" {
+		if files.FilestoreBaseline != "" || s.FSRestore {
+			return fmt.Errorf("automatic restore cannot use external capture options")
+		}
+		if err := restoreImage(imagePath, s.CheckpointPins, &opt); err != nil {
+			return err
+		}
+	} else if err := s.setRestoreOpts(conf, imagePath, direct, files, &opt); err != nil {
 		return err
 	}
 
@@ -637,21 +686,34 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 	return nil
 }
 
-func (s *Sandbox) setRestoreOpts(conf *config.Config, imagePath string, direct bool, opt *boot.RestoreOpts) error {
+func (s *Sandbox) setRestoreOpts(conf *config.Config, imagePath string, direct bool, files RestoreFiles, opt *boot.RestoreOpts) error {
 	clientSockFile, err := s.maybeStartCheckpointGoferAndGetSocket(conf, s.CgroupJSON.Cgroup, imagePath, "-allow-checkpoint-reads")
 	if err != nil {
 		return err
 	}
 	if clientSockFile == nil {
-		return s.setRestoreOptsForLocalCheckpointFiles(conf, imagePath, direct, opt)
+		return s.setRestoreOptsForLocalCheckpointFiles(conf, imagePath, direct, files, opt)
 	}
 	log.Infof("Restoring from GCS via checkpoint gofer")
 	opt.FilePayload.Files = append(opt.FilePayload.Files, clientSockFile)
 	opt.UseCheckpointGofer = true
+	if files.FilestoreBaseline != "" {
+		return fmt.Errorf("filestore baselines require a local image")
+	}
 	return nil
 }
 
-func (s *Sandbox) setRestoreOptsForLocalCheckpointFiles(conf *config.Config, imagePath string, direct bool, opt *boot.RestoreOpts) error {
+func (s *Sandbox) setRestoreOptsForLocalCheckpointFiles(conf *config.Config, imagePath string, direct bool, files RestoreFiles, opt *boot.RestoreOpts) error {
+	if err := checkLocalCaptureAt(unix.AT_FDCWD, imagePath, nil); err != nil {
+		return fmt.Errorf("cannot restore a private capture or incremental image as a flat checkpoint: %w", err)
+	}
+
+	if files.FilestoreBaseline != "" && conf.Platform != "systrap" {
+		return fmt.Errorf("a donated filestore baseline requires systrap")
+	}
+	if files.FilestoreBaseline != "" && conf.FilestoreAdoptDir != "" {
+		return fmt.Errorf("a donated filestore baseline requires a fresh local root filestore")
+	}
 	stateFileName := path.Join(imagePath, checkpointfiles.StateFileName)
 	sf, err := os.Open(stateFileName)
 	if err != nil {
@@ -680,6 +742,14 @@ func (s *Sandbox) setRestoreOptsForLocalCheckpointFiles(conf *config.Config, ima
 		return fmt.Errorf("opening pages metadata file %q failed: %w", pagesMetadataFileName, err)
 	} else {
 		log.Infof("Using single checkpoint file for sandbox %q", s.ID)
+	}
+	if files.FilestoreBaseline != "" {
+		base, err := os.Open(files.FilestoreBaseline)
+		if err != nil {
+			return err
+		}
+		opt.Files = append(opt.Files, base)
+		opt.FilestoreBaselineFile = true
 	}
 	return nil
 }
@@ -918,6 +988,10 @@ func (s *Sandbox) connError(err error) error {
 
 type sandboxProcessEnvOptions struct {
 	sentryUsesCgo bool
+	// startupCPUs is the same CPU hint passed to boot. Applying it before
+	// exec avoids initializing a many-core Go scheduler before Loader.New
+	// applies the sandbox's much smaller scheduler base.
+	startupCPUs int
 }
 
 func sandboxProcessEnv(conf *config.Config, opts sandboxProcessEnvOptions) []string {
@@ -935,6 +1009,26 @@ func sandboxProcessEnv(conf *config.Config, opts sandboxProcessEnvOptions) []str
 		}
 	}
 	env = gvisorbinaries.WithEnforceRelease(env)
+	if opts.startupCPUs > 0 && !conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
+		env = append(env, "GOMAXPROCS="+strconv.Itoa(opts.startupCPUs))
+	}
+	var debug []string
+	// TODO(b/151157106): syscall tests time out without asyncpreemptoff.
+	if conf.Platform == "kvm" || conf.Platform == "slimvm" {
+		debug = append(debug, "asyncpreemptoff=1")
+	}
+	if conf.Network == config.NetworkPlugin {
+		debug = append(debug, "cgocheck=0")
+	}
+	if len(debug) != 0 {
+		if conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
+			env = slices.DeleteFunc(env, func(e string) bool { return strings.HasPrefix(e, "GODEBUG=") })
+			if inherited := os.Getenv("GODEBUG"); inherited != "" {
+				debug = append([]string{inherited}, debug...)
+			}
+		}
+		env = append(env, "GODEBUG="+strings.Join(debug, ","))
+	}
 	if opts.sentryUsesCgo {
 		// Platforms that use stub processes are not compatible with
 		// the glibc rseq, because they unmap everything from a process
@@ -1167,16 +1261,6 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args, startSyn
 		return fmt.Errorf("opening device file for platform %q: %v", conf.Platform, err)
 	} else if deviceFile != nil {
 		donations.DonateAndClose("device-fd", deviceFile.ReleaseToFile("device file"))
-	}
-
-	// TODO(b/151157106): syscall tests fail by timeout if asyncpreemptoff
-	// isn't set.
-	if conf.Platform == "kvm" || conf.Platform == "slimvm" {
-		cmd.Env = append(cmd.Env, "GODEBUG=asyncpreemptoff=1")
-	}
-
-	if conf.Network == config.NetworkPlugin {
-		cmd.Env = append(cmd.Env, "GODEBUG=cgocheck=0")
 	}
 
 	// nss is the set of namespaces to join or create before starting the sandbox
@@ -1417,6 +1501,10 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args, startSyn
 			return err
 		}
 		cmd.Args = append(cmd.Args, "--cpu-num", strconv.Itoa(cpuNum))
+		cmd.Env = sandboxProcessEnv(conf, sandboxProcessEnvOptions{
+			sentryUsesCgo: sentryUsesCgo,
+			startupCPUs:   cpuNum,
+		})
 		if cpuQuota > 0 {
 			cmd.Args = append(cmd.Args, "--cpu-quota", strconv.FormatInt(cpuQuota, 10))
 		}
@@ -1702,6 +1790,14 @@ func (s *Sandbox) IsRootContainer(cid string) bool {
 	return s.ID == cid
 }
 
+// onlineCaptureDir reuses the instance nonce from the persisted recovery
+// path. The two directories are siblings so deleting scratch can never
+// discard a stopping capture, even after a CLI restart or container ID reuse.
+func (s *Sandbox) onlineCaptureDir() string {
+	nonce := strings.TrimPrefix(filepath.Base(s.CheckpointRecovery), ".runsc-stop-")
+	return filepath.Join(s.CheckpointWork, ".runsc-capture-"+nonce)
+}
+
 // Destroy frees all resources associated with the sandbox. It fails fast and
 // is idempotent.
 func (s *Sandbox) destroy() error {
@@ -1724,7 +1820,14 @@ func (s *Sandbox) destroy() error {
 		}
 	}
 
-	return nil
+	var err error
+	if s.CheckpointRecovery != "" {
+		err = os.RemoveAll(s.onlineCaptureDir())
+	}
+	if s.CheckpointPins != "" {
+		err = errors.Join(err, os.RemoveAll(s.CheckpointPins))
+	}
+	return err
 }
 
 // SignalContainer sends the signal to a container in the sandbox. If all is
@@ -1789,247 +1892,47 @@ func (s *Sandbox) SignalProcessGroup(cid string, pgid int32, sig unix.Signal) er
 	return nil
 }
 
-// CheckpointOpts contains the options for checkpointing a sandbox.
-type CheckpointOpts struct {
-	Compression               statefile.CompressionLevel
-	Resume                    bool
-	Direct                    bool
-	ExcludeCommittedZeroPages bool
-	CudaCheckpointPath        string
-	CudaCheckpointSequential  bool
-
-	// SkipFilestorePages causes private (disk-backed) MemoryFiles to save
-	// only segment metadata; their backing host files (gofer filestore files)
-	// must be captured out-of-band and adopted on restore.
-	SkipFilestorePages bool
-
-	// FilestoreSnapshotDir internalizes the filestore capture: inside the
-	// checkpoint's freeze window, each private MemoryFile's backing file is
-	// reflink-cloned to FilestoreSnapshotFiles[i] (created by the container
-	// process under this directory), and the filestores.json manifest is
-	// written to FilestoreSidecarFile and renamed into place on success.
-	// Requires SkipFilestorePages.
-	FilestoreSnapshotDir     string
-	FilestoreSnapshotTargets []checkpoint.ResourceID
-	FilestoreSnapshotFiles   []*os.File
-	FilestoreSidecarFile     *os.File
-
-	// Save/restore exec options.
-	SaveRestoreExecArgv        string
-	SaveRestoreExecTimeout     time.Duration
-	SaveRestoreExecContainerID string
-	SplitFSCheckpointPaths     []string
+// rpcNotSentError indicates the control connection failed before any RPC
+// request was sent to Sentry.
+type rpcNotSentError struct {
+	err error
 }
 
-// Checkpoint sends the checkpoint call for a container in the sandbox.
-// The statefile will be written to f.
-func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, opts CheckpointOpts) error {
-	log.Debugf("Checkpoint sandbox %q, imagePath %q, opts %+v", s.ID, imagePath, opts)
+func (e rpcNotSentError) Error() string { return e.err.Error() }
+func (e rpcNotSentError) Unwrap() error { return e.err }
 
-	bundles, err := fscheckpoint.ParseBundles(opts.SplitFSCheckpointPaths)
+func (s *Sandbox) verifyPeerCredentials(conn *urpc.Client) error {
+	expectedPID := s.Pid.Load()
+	if expectedPID <= 0 || conn == nil || conn.Socket == nil {
+		return nil
+	}
+	ucred, err := unix.GetsockoptUcred(conn.Socket.FD(), unix.SOL_SOCKET, unix.SO_PEERCRED)
 	if err != nil {
-		return fmt.Errorf("parsing filesystem checkpoint paths: %w", err)
+		return fmt.Errorf("verifying control socket peer credentials for sandbox %q (expected PID %d): %w", s.ID, expectedPID, err)
 	}
-	for i := range bundles {
-		if bundles[i].Prefix == "" {
-			bundles[i].Prefix = checkpointfiles.FSCheckpointDir
-		}
+	if int(ucred.Pid) != expectedPID {
+		return fmt.Errorf("control socket peer PID %d does not match sandbox %q expected PID %d", ucred.Pid, s.ID, expectedPID)
 	}
-	if len(bundles) > 0 {
-		// Verify we are not using GCS/gofer.
-		gcsOptsPath := filepath.Join(imagePath, checkpointGCSOptsFileName)
-		if _, err := os.Stat(gcsOptsPath); err == nil {
-			return fmt.Errorf("split filesystem checkpoint is not supported with GCS/gofer")
-		}
-	}
-
-	opt := control.SaveOpts{
-		Metadata:                       opts.Compression.ToMetadata(),
-		AppMFExcludeCommittedZeroPages: opts.ExcludeCommittedZeroPages,
-		PrivateMFExternalContent:       opts.SkipFilestorePages,
-		Resume:                         opts.Resume,
-		CudaCheckpointPath:             opts.CudaCheckpointPath,
-		CudaCheckpointSequential:       opts.CudaCheckpointSequential,
-		SplitFSCheckpointPaths:         bundles,
-		ExecOpts: control.SaveRestoreExecOpts{
-			Argv:        opts.SaveRestoreExecArgv,
-			Timeout:     opts.SaveRestoreExecTimeout,
-			ContainerID: opts.SaveRestoreExecContainerID,
-		},
-	}
-	defer opt.FilePayload.Close()
-	if err := s.setCheckpointOptsFiles(conf, imagePath, opts, bundles, &opt); err != nil {
-		return err
-	}
-
-	if opts.FilestoreSnapshotDir != "" {
-		if !opts.SkipFilestorePages {
-			return fmt.Errorf("--filestore-snapshot-dir requires --skip-filestore-pages")
-		}
-		if opt.UseCheckpointGofer {
-			return fmt.Errorf("--filestore-snapshot-dir is not supported with the checkpoint gofer")
-		}
-		// The snapshot destination FDs (and the sidecar temp file, last) are
-		// donated after the save files; the sentry FICLONEs into them inside
-		// the save freeze window.
-		base := len(opt.FilePayload.Files)
-		for i, dest := range opts.FilestoreSnapshotFiles {
-			opt.FilestoreSnapshot = append(opt.FilestoreSnapshot, control.FilestoreSnapshotTarget{
-				ResourceID: opts.FilestoreSnapshotTargets[i],
-				Name:       fmt.Sprintf("filestore-%d", i),
-				FDIndex:    base + i,
-			})
-			opt.FilePayload.Files = append(opt.FilePayload.Files, dest)
-		}
-		opt.FilestoreSidecarFDIndex = base + len(opts.FilestoreSnapshotFiles)
-		opt.FilePayload.Files = append(opt.FilePayload.Files, opts.FilestoreSidecarFile)
-	}
-
-	if err := s.call(boot.ContMgrCheckpoint, &opt, nil); err != nil {
-		// Remove the partial snapshot artifacts: without the sidecar rename,
-		// the directory is not a valid adoption target anyway.
-		if opts.FilestoreSnapshotDir != "" {
-			for _, f := range opts.FilestoreSnapshotFiles {
-				f.Close()
-				os.Remove(f.Name())
-			}
-			opts.FilestoreSidecarFile.Close()
-			os.Remove(opts.FilestoreSidecarFile.Name())
-		}
-		if opt.UseCheckpointGofer {
-			if target := getGCSURIFromImagePath(imagePath); target != "" {
-				return fmt.Errorf("checkpointing container %q to %s: %w", cid, target, err)
-			}
-		}
-		return fmt.Errorf("checkpointing container %q: %w", cid, err)
-	}
-	if opts.FilestoreSnapshotDir != "" {
-		// The sentry wrote the sidecar manifest during the freeze window;
-		// make it durable and visible atomically (tmp+rename). With zero
-		// filestore mounts the sentry writes nothing; emit an empty (but
-		// valid) manifest ourselves.
-		if len(opts.FilestoreSnapshotFiles) == 0 {
-			if err := checkpoint.WriteFilestoreSidecar(opts.FilestoreSidecarFile, nil); err != nil {
-				return fmt.Errorf("failed to write empty filestores.json: %w", err)
-			}
-		}
-		if err := opts.FilestoreSidecarFile.Sync(); err != nil {
-			return fmt.Errorf("failed to fsync filestores.json: %w", err)
-		}
-		if err := opts.FilestoreSidecarFile.Close(); err != nil {
-			return fmt.Errorf("failed to close filestores.json.tmp: %w", err)
-		}
-		final := filepath.Join(opts.FilestoreSnapshotDir, "filestores.json")
-		if err := os.Rename(opts.FilestoreSidecarFile.Name(), final); err != nil {
-			return fmt.Errorf("failed to rename filestores.json into place: %w", err)
-		}
-		// fsync the snapshot directory itself so the rename is durable too;
-		// the artifact files were already fsynced inside the freeze window.
-		snapDir, err := os.Open(opts.FilestoreSnapshotDir)
-		if err != nil {
-			return fmt.Errorf("failed to open filestore snapshot dir %q for fsync: %w", opts.FilestoreSnapshotDir, err)
-		}
-		if err := snapDir.Sync(); err != nil {
-			snapDir.Close()
-			return fmt.Errorf("failed to fsync filestore snapshot dir %q: %w", opts.FilestoreSnapshotDir, err)
-		}
-		if err := snapDir.Close(); err != nil {
-			return fmt.Errorf("failed to close filestore snapshot dir %q: %w", opts.FilestoreSnapshotDir, err)
-		}
-	}
-	s.Checkpointed = true
 	return nil
 }
 
-func (s *Sandbox) setCheckpointOptsFiles(conf *config.Config, imagePath string, opts CheckpointOpts, bundles []fscheckpoint.Bundle, opt *control.SaveOpts) error {
-	clientSockFile, err := s.maybeStartCheckpointGoferAndGetSocket(conf, s.CgroupJSON.Cgroup, imagePath, "-allow-checkpoint-writes")
+func (s *Sandbox) callWithSendStatus(method string, arg, result any) error {
+	conn, err := sandboxConnectFn(s)
 	if err != nil {
-		return err
+		return rpcNotSentError{err: err}
 	}
-	if clientSockFile == nil {
-		return setCheckpointOptsFilesForLocalCheckpoint(conf, imagePath, opts, bundles, opt)
+	defer conn.Close()
+	if err := s.verifyPeerCredentials(conn); err != nil {
+		return rpcNotSentError{err: err}
 	}
-	log.Infof("Saving to GCS via checkpoint gofer")
-	opt.FilePayload.Files = append(opt.FilePayload.Files, clientSockFile)
-	opt.UseCheckpointGofer = true
-	opt.HavePagesFile = opts.Compression == statefile.CompressionLevelNone
-	return nil
-}
-
-func setCheckpointOptsFilesForLocalCheckpoint(conf *config.Config, imagePath string, opts CheckpointOpts, bundles []fscheckpoint.Bundle, opt *control.SaveOpts) error {
-	files, err := createSaveFiles(imagePath, opts.Direct, opts.Compression)
+	err = conn.Call(method, arg, result)
 	if err != nil {
-		return err
+		var notSent urpc.NotSentError
+		if errors.Is(err, urpc.ErrTooManyFiles) || errors.As(err, &notSent) {
+			return rpcNotSentError{err: err}
+		}
 	}
-	opt.FilePayload.Files = files
-	opt.HavePagesFile = len(files) > 1
-
-	if len(bundles) > 0 {
-		cleanLocalFiles := cleanup.Make(func() {
-			for _, f := range files {
-				_ = f.Close()
-				_ = os.Remove(f.Name())
-			}
-		})
-		defer cleanLocalFiles.Clean()
-
-		fsFiles, err := openFSCheckpointLocalFiles(imagePath, bundles[0].Prefix, os.O_CREATE|os.O_EXCL|os.O_RDWR, opts.Direct)
-		if err != nil {
-			return fmt.Errorf("creating fs checkpoint files: %w", err)
-		}
-		opt.FilePayload.Files = append(opt.FilePayload.Files, fsFiles...)
-		cleanLocalFiles.Release()
-	}
-
-	return nil
-}
-
-// createSaveFiles creates the files used by checkpoint to save the state. They are returned in
-// the following order: sentry state, page metadata, page file. This is the same order expected by
-// RPCs and argument passing to the sandbox.
-func createSaveFiles(path string, direct bool, compression statefile.CompressionLevel) ([]*os.File, error) {
-	var files []*os.File
-	clean := cleanup.Make(func() {
-		for _, f := range files {
-			_ = f.Close()
-			_ = os.Remove(f.Name())
-		}
-	})
-	defer clean.Clean()
-
-	stateFilePath := filepath.Join(path, checkpointfiles.StateFileName)
-	f, err := os.OpenFile(stateFilePath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0644)
-	if err != nil {
-		return nil, fmt.Errorf("creating checkpoint state file %q: %w", stateFilePath, err)
-	}
-	files = append(files, f)
-
-	// When there is no compression, MemoryFile contents are page-aligned.
-	// It is beneficial to store them separately so certain optimizations can be
-	// applied during restore. See Restore().
-	if compression == statefile.CompressionLevelNone {
-		pagesMetadataFilePath := filepath.Join(path, checkpointfiles.PagesMetadataFileName)
-		f, err = os.OpenFile(pagesMetadataFilePath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0644)
-		if err != nil {
-			return nil, fmt.Errorf("creating checkpoint pages metadata file %q: %w", pagesMetadataFilePath, err)
-		}
-		files = append(files, f)
-
-		pagesFilePath := filepath.Join(path, checkpointfiles.PagesFileName)
-		pagesWriteFlags := os.O_CREATE | os.O_EXCL | os.O_RDWR
-		if direct {
-			// The writes will be page-aligned, so it can be opened with O_DIRECT.
-			pagesWriteFlags |= syscall.O_DIRECT
-		}
-		f, err := os.OpenFile(pagesFilePath, pagesWriteFlags, 0644)
-		if err != nil {
-			return nil, fmt.Errorf("creating checkpoint pages file %q: %w", pagesFilePath, err)
-		}
-		files = append(files, f)
-	}
-
-	clean.Release()
-	return files, nil
+	return err
 }
 
 // HasFSCheckpointManifest returns true if dir contains any filesystem
@@ -2207,81 +2110,105 @@ func setFSSaveArgsForLocalCheckpointFiles(conf *config.Config, imagePath string,
 }
 
 func openFSCheckpointLocalFiles(imagePath, prefix string, openFlags int, direct bool) ([]*os.File, error) {
-	var files [4]*os.File
+	if openFlags&os.O_CREATE != 0 {
+		cleanPath, err := ValidateConsistentDirPath(imagePath)
+		if err != nil {
+			return nil, fmt.Errorf("checking fs checkpoint image directory %q: %w", imagePath, err)
+		}
+		imagePath = cleanPath
+	}
+	artifacts, err := localFiles(imagePath, -1)
+	if err != nil {
+		return nil, err
+	}
+	defer artifacts.close()
+	if openFlags&os.O_CREATE != 0 {
+		if err := checkLocalCaptureAt(artifacts.dirFD, "", []fscheckpoint.Bundle{{Prefix: prefix}}); err != nil {
+			return nil, err
+		}
+	}
+	files, err := openFSCheckpointLocalFilesAt(artifacts, prefix, openFlags, direct)
+	if err != nil {
+		if openFlags&os.O_CREATE != 0 {
+			err = errors.Join(err, artifacts.cleanup())
+		}
+		return nil, err
+	}
+	artifacts.release()
+	return files, nil
+}
+
+func openFSCheckpointLocalFilesAt(artifacts *localUncommittedArtifacts, prefix string, openFlags int, direct bool) (_ []*os.File, retErr error) {
+	var files []*os.File
 	closeCleanup := cleanup.Make(func() {
 		for _, f := range files {
-			if f != nil {
-				_ = f.Close()
-				if openFlags&os.O_CREATE != 0 {
-					_ = os.Remove(f.Name())
-				}
-			}
+			retErr = errors.Join(retErr, f.Close())
 		}
 	})
 	defer closeCleanup.Clean()
 
-	// Use of O_DIRECT ~requires that I/O operations are aligned to some
-	// unspecified [1] granularity that (as of this writing) is, in practice,
-	// less than or equal to page size. Performance and memory pressure
-	// benefits of O_DIRECT where applicable (avoiding page cache when it won't
-	// be used) scale linearly with file size.
-	// - Manifest file: no alignment guarantee, very small size
-	// - Multi-tar files: no alignment guarantee, relatively small size
-	// - Pages metadata file: no alignment guarantee, relatively small size
-	// - Pages file: page-aligned I/O, relatively large size
-	// Thus currently O_DIRECT is only used for pages file.
-	//
-	// [1] Obtainable via STATX_DIOALIGN / STATX_DIO_READ_ALIGN; "support
-	// varies by filesystem". But we don't need to deal with this unless we
-	// start having checkpoints stored on devices where the direct I/O size is
-	// greater than page size.
-	//
-	// TODO: NOLINT - If multi-tar or pages metadata files get big, we can
-	// guarantee alignment and enable async I/O by using
-	// stateio.BufReader/Writer(stateio.FDReader/Writer) rather than
-	// bufio.Reader/Writer(os.File) in the sentry.
-	maybeODirect := 0
-	if direct {
-		maybeODirect = unix.O_DIRECT
-	}
-
-	if openFlags&os.O_CREATE != 0 && strings.HasSuffix(prefix, "/") {
-		subDir := filepath.Join(imagePath, prefix)
-		if err := os.MkdirAll(subDir, 0755); err != nil {
-			return nil, fmt.Errorf("creating fs checkpoint directory %q: %w", subDir, err)
+	creating := openFlags&os.O_CREATE != 0
+	parentFD := artifacts.dirFD
+	inSubdir := strings.HasSuffix(prefix, "/")
+	if inSubdir {
+		sub := strings.TrimSuffix(prefix, "/")
+		display := filepath.Join(artifacts.displayDir, sub)
+		flags := unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC
+		created := false
+		if creating {
+			err := unix.Mkdirat(parentFD, sub, 0755)
+			if err != nil && !errors.Is(err, unix.EEXIST) {
+				return nil, fmt.Errorf("creating fs checkpoint directory %q: %w", display, err)
+			}
+			created = err == nil
+			flags |= unix.O_NOFOLLOW
+		}
+		fd, err := unix.Openat(parentFD, sub, flags, 0)
+		if err != nil {
+			return nil, fmt.Errorf("opening fs checkpoint directory %q: %w", display, err)
+		}
+		artifacts.splitSubdirFD, parentFD = fd, fd
+		if created {
+			var st unix.Stat_t
+			statErr := unix.Fstat(fd, &st)
+			if statErr != nil {
+				if retryErr := unix.Fstat(fd, &st); retryErr != nil {
+					return nil, fmt.Errorf("leaving directory %q in place: unable to verify ownership: %w", display, errors.Join(statErr, retryErr))
+				}
+			}
+			artifacts.splitSubdirName = sub
+			artifacts.splitSubdirDev, artifacts.splitSubdirIno = st.Dev, st.Ino
+			if statErr != nil {
+				return nil, fmt.Errorf("stating fs checkpoint directory %q: %w", display, statErr)
+			}
 		}
 	}
-
-	manifestFilePath := filepath.Join(imagePath, checkpointfiles.PrefixFileName(prefix, checkpointfiles.FSCheckpointManifestFileName))
-	manifestFile, err := os.OpenFile(manifestFilePath, openFlags, 0644)
-	if err != nil {
-		return nil, fmt.Errorf("opening manifest file %q: %w", manifestFilePath, err)
+	for _, base := range []string{checkpointfiles.FSCheckpointManifestFileName, checkpointfiles.FSCheckpointMultiTarFileName, checkpointfiles.PagesMetadataFileName, checkpointfiles.PagesFileName} {
+		name := checkpointfiles.PrefixFileName(prefix, base)
+		path := filepath.Join(artifacts.displayDir, name)
+		if inSubdir {
+			name = base
+		}
+		flags := openFlags | unix.O_CLOEXEC
+		if direct && base == checkpointfiles.PagesFileName {
+			flags |= unix.O_DIRECT
+		}
+		if creating {
+			f, err := artifacts.createAt(parentFD, name, path, flags, 0644)
+			if err != nil {
+				return nil, err
+			}
+			files = append(files, f)
+		} else {
+			fd, err := unix.Openat(parentFD, name, flags, 0644)
+			if err != nil {
+				return nil, &os.PathError{Op: "open", Path: path, Err: err}
+			}
+			files = append(files, os.NewFile(uintptr(fd), path))
+		}
 	}
-	files[0] = manifestFile
-
-	multiTarFilePath := filepath.Join(imagePath, checkpointfiles.PrefixFileName(prefix, checkpointfiles.FSCheckpointMultiTarFileName))
-	multiTarFile, err := os.OpenFile(multiTarFilePath, openFlags, 0644)
-	if err != nil {
-		return nil, fmt.Errorf("opening multi-tar file %q: %w", multiTarFilePath, err)
-	}
-	files[1] = multiTarFile
-
-	pagesMetadataFilePath := filepath.Join(imagePath, checkpointfiles.PrefixFileName(prefix, checkpointfiles.PagesMetadataFileName))
-	pagesMetadataFile, err := os.OpenFile(pagesMetadataFilePath, openFlags, 0644)
-	if err != nil {
-		return nil, fmt.Errorf("opening pages metadata file %q: %w", pagesMetadataFilePath, err)
-	}
-	files[2] = pagesMetadataFile
-
-	pagesFilePath := filepath.Join(imagePath, checkpointfiles.PrefixFileName(prefix, checkpointfiles.PagesFileName))
-	pagesFileFD, err := unix.Open(pagesFilePath, openFlags|maybeODirect, 0644)
-	if err != nil {
-		return nil, fmt.Errorf("opening pages file %q: %w", pagesFilePath, err)
-	}
-	files[3] = os.NewFile(uintptr(pagesFileFD), pagesFilePath)
-
 	closeCleanup.Release()
-	return files[:], nil
+	return files, nil
 }
 
 // getGCSURIFromImagePath returns the GCS URI (e.g. "gs://bucket" or "gs://bucket/prefix")

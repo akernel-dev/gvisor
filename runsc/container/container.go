@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -35,6 +36,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/control"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/erofs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
@@ -222,7 +224,7 @@ type Args struct {
 func New(conf *config.Config, args Args) (*Container, error) {
 	log.Debugf("Create container, cid: %s, rootDir: %q", args.ID, conf.RootDir)
 
-	if specutils.IsRootContainer(args.Spec) && args.FSRestoreImagePath == "" && args.CheckpointDirPath != "" {
+	if specutils.IsRootContainer(args.Spec) && !conf.IncrementalCheckpoints() && args.FSRestoreImagePath == "" && args.CheckpointDirPath != "" {
 		if sandbox.HasFSCheckpointManifest(args.CheckpointDirPath) {
 			args.FSRestoreImagePath = args.CheckpointDirPath
 		}
@@ -517,13 +519,18 @@ func (c *Container) Start(conf *config.Config) error {
 // Restore takes a container and replaces its kernel and file system
 // to restore a container from its state file.
 func (c *Container) Restore(conf *config.Config, imagePath string, direct, background bool, networkArgs *boot.CreateLinksAndRoutesArgs) error {
+	return c.RestoreWithFiles(conf, imagePath, direct, background, networkArgs, sandbox.RestoreFiles{})
+}
+
+// RestoreWithFiles accepts an optional immutable root for a flat checkpoint.
+func (c *Container) RestoreWithFiles(conf *config.Config, imagePath string, direct, background bool, networkArgs *boot.CreateLinksAndRoutesArgs, files sandbox.RestoreFiles) error {
 	log.Debugf("Restore container, cid: %s", c.ID)
 	if err := c.checkpointRestoreSupported("restore"); err != nil {
 		return err
 	}
 
 	restore := func(conf *config.Config, spec *specs.Spec) error {
-		return c.Sandbox.Restore(conf, spec, c.ID, imagePath, direct, background, networkArgs)
+		return c.Sandbox.RestoreWithFiles(conf, spec, c.ID, imagePath, direct, background, networkArgs, files)
 	}
 	return c.startImpl(conf, "restore", restore, c.Sandbox.RestoreSubcontainer)
 }
@@ -969,19 +976,216 @@ func (c *Container) Checkpoint(conf *config.Config, imagePath string, opts sandb
 	if err := c.checkpointRestoreSupported("checkpoint"); err != nil {
 		return err
 	}
-	if err := c.requireStatus("checkpoint", Created, Running, Paused); err != nil {
+	if err := c.requireStatus("checkpoint", Created, Running, Paused); err != nil && (opts.Resume || c.Sandbox == nil || c.Sandbox.CheckpointWork == "" || c.Status != Stopped) {
 		return err
 	}
-	if opts.FilestoreSnapshotDir != "" {
-		targets, destFiles, sidecar, err := c.prepareFilestoreSnapshot(opts.FilestoreSnapshotDir)
+	cleanImgPath, err := sandbox.ValidateConsistentDirPath(imagePath)
+	if err != nil {
+		return fmt.Errorf("checking image directory %q: %w", imagePath, err)
+	}
+	imagePath = cleanImgPath
+
+	// Serialize with concurrent ResumeCheckpointPublish and container state
+	// mutations on the same container instance via Saver.lock. For
+	// subcontainers, lock and verify the root sandbox state file first (strict
+	// lock order: root -> subcontainer) so a stale subcontainer handle cannot
+	// stop a newly created same-ID root sandbox.
+	target := c
+	if c.Saver.RootDir != "" {
+		if c.Sandbox != nil && c.Saver.ID.SandboxID != "" && c.Saver.ID.ContainerID != c.Saver.ID.SandboxID {
+			rootSaver := StateFile{
+				RootDir: c.Saver.RootDir,
+				ID:      FullID{SandboxID: c.Sandbox.ID, ContainerID: c.Sandbox.ID},
+			}
+			freshRoot, unlockRoot, err := lockAndReloadStateFile(&rootSaver)
+			if err != nil {
+				return fmt.Errorf("reloading root sandbox %q state for container %q: %w", c.Sandbox.ID, c.ID, err)
+			}
+			defer func() {
+				unlockRoot()
+				_ = rootSaver.close()
+			}()
+			if freshRoot.Sandbox == nil {
+				return fmt.Errorf("root sandbox %q for container %q has no active sandbox instance", c.Sandbox.ID, c.ID)
+			}
+			if err := verifySameSandboxInstance(c.ID, c.Sandbox, freshRoot.Sandbox); err != nil {
+				return err
+			}
+		}
+
+		fresh, unlock, err := lockAndReloadStateFile(&c.Saver)
 		if err != nil {
+			return fmt.Errorf("reloading container %q state: %w", c.ID, err)
+		}
+		defer unlock()
+		if err := verifySameContainerInstance(c, fresh); err != nil {
 			return err
 		}
-		opts.FilestoreSnapshotTargets = targets
-		opts.FilestoreSnapshotFiles = destFiles
-		opts.FilestoreSidecarFile = sidecar
+		if err := fresh.checkpointRestoreSupported("checkpoint"); err != nil {
+			return err
+		}
+		if err := fresh.requireStatus("checkpoint", Created, Running, Paused); err != nil && (opts.Resume || fresh.Sandbox == nil || fresh.Sandbox.CheckpointWork == "" || fresh.Status != Stopped) {
+			return err
+		}
+		target = fresh
 	}
-	return c.Sandbox.Checkpoint(conf, c.ID, imagePath, opts)
+
+	automatic := target.Sandbox.CheckpointWork != ""
+	if !automatic && opts.CopySources != "" {
+		return fmt.Errorf("--copy-sources requires automatic checkpoints")
+	}
+	created := false
+	if !automatic && opts.FilestoreSnapshotDir != "" {
+		if err := sandbox.CheckLocalCapture(imagePath, opts.SplitFSCheckpointPaths); err != nil {
+			return err
+		}
+		cleanSnapDir, err := sandbox.ValidateConsistentDirPath(opts.FilestoreSnapshotDir)
+		if err != nil {
+			return fmt.Errorf("checking filestore snapshot directory %q: %w", opts.FilestoreSnapshotDir, err)
+		}
+		opts.FilestoreSnapshotDir = cleanSnapDir
+		if !filepath.IsAbs(opts.FilestoreSnapshotDir) {
+			return fmt.Errorf("--filestore-snapshot-dir %q must be an absolute path", opts.FilestoreSnapshotDir)
+		}
+		if err := os.MkdirAll(filepath.Dir(opts.FilestoreSnapshotDir), 0700); err != nil {
+			return fmt.Errorf("failed to create filestore snapshot parent directory %q: %w", opts.FilestoreSnapshotDir, err)
+		}
+		mkErr := os.Mkdir(opts.FilestoreSnapshotDir, 0700)
+		if mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+			return fmt.Errorf("failed to create filestore snapshot directory %q: %w", opts.FilestoreSnapshotDir, mkErr)
+		}
+		created = mkErr == nil
+	}
+	if automatic || opts.FilestoreSnapshotDir != "" {
+		if len(target.GoferMountConfs) == 0 {
+			err = fmt.Errorf("checkpoint requires root mount configuration")
+		} else {
+			opts.FilestoreSnapshotTargets, err = target.filestoreSnapshotTargets()
+		}
+	}
+	if err == nil {
+		opts.ContainerCreatedAt = target.CreatedAt
+		err = target.Sandbox.Checkpoint(conf, target.ID, imagePath, opts)
+	}
+	if err != nil && created {
+		// A stopping capture or a visible publication may retain files.
+		if rmErr := os.Remove(opts.FilestoreSnapshotDir); rmErr != nil && !errors.Is(rmErr, unix.ENOTEMPTY) && !errors.Is(rmErr, os.ErrNotExist) {
+			err = errors.Join(err, rmErr)
+		}
+	}
+	if c.Sandbox != nil && target.Sandbox != nil {
+		c.Sandbox.Checkpointed = target.Sandbox.Checkpointed
+	}
+	return err
+}
+
+func lockAndReloadStateFile(s *StateFile) (*Container, func(), error) {
+	if _, err := s.Stat(); err != nil {
+		return nil, nil, err
+	}
+	if err := s.lock(); err != nil {
+		return nil, nil, err
+	}
+	fresh := &Container{}
+	if err := s.loadLocked(fresh); err != nil {
+		s.UnlockOrDie()
+		return nil, nil, err
+	}
+	if fresh.Sandbox != nil {
+		fresh.Sandbox.SetRootDir(s.RootDir)
+	}
+	return fresh, s.UnlockOrDie, nil
+}
+
+func verifySameSandboxInstance(cid string, cached, fresh *sandbox.Sandbox) error {
+	if fresh.ID != cached.ID ||
+		!fresh.StartTime.Equal(cached.StartTime) ||
+		fresh.Pid.Load() != cached.Pid.Load() ||
+		fresh.PidIdentity != cached.PidIdentity ||
+		fresh.ControlSocketPath != cached.ControlSocketPath {
+		return fmt.Errorf("container %q sandbox instance changed while acquiring state lock", cid)
+	}
+	return nil
+}
+
+// verifySameContainerInstance ensures the freshly reloaded state file still
+// represents the exact container instance that was loaded before acquiring
+// Saver.lock, preventing a deleted or replaced container from being resurrected
+// or overwritten.
+func verifySameContainerInstance(cached, fresh *Container) error {
+	if fresh.ID != cached.ID || fresh.Saver.RootDir != cached.Saver.RootDir || fresh.Saver.ID != cached.Saver.ID {
+		return fmt.Errorf("container %q identity changed while acquiring state lock", cached.ID)
+	}
+	if !fresh.CreatedAt.Equal(cached.CreatedAt) {
+		return fmt.Errorf("container %q was replaced with a newer instance (createdAt changed)", cached.ID)
+	}
+	if (fresh.Sandbox == nil) != (cached.Sandbox == nil) {
+		return fmt.Errorf("container %q sandbox association changed while acquiring state lock", cached.ID)
+	}
+	if fresh.Sandbox != nil {
+		if err := verifySameSandboxInstance(cached.ID, cached.Sandbox, fresh.Sandbox); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ResumeCheckpointPublish completes host-side filestore manifest publication
+// for an already-stopped checkpoint capture without contacting the sandbox.
+func (c *Container) ResumeCheckpointPublish(imagePath string, opts sandbox.CheckpointOpts) error {
+	c.requireAllowWrite()
+	log.Debugf("ResumeCheckpointPublish container, cid: %s", c.ID)
+	// Reload an independent fresh Container under Saver.lock so we never
+	// resurrect a deleted state file or overwrite a recreated container with
+	// stale data cached during FetchSpec.
+	fresh, unlock, err := lockAndReloadStateFile(&c.Saver)
+	if err != nil {
+		return fmt.Errorf("reloading container %q state: %w", c.ID, err)
+	}
+	defer unlock()
+	fresh.allowWrite = true
+	if err := verifySameContainerInstance(c, fresh); err != nil {
+		return err
+	}
+
+	if fresh.Sandbox != nil {
+		running, err := fresh.Sandbox.IsRunning()
+		if err != nil {
+			return fmt.Errorf("checking if sandbox %q is running: %w", fresh.Sandbox.ID, err)
+		}
+		if running {
+			return fmt.Errorf("cannot resume checkpoint publication while container %q (sandbox %q) is still running", fresh.ID, fresh.Sandbox.ID)
+		}
+	} else if fresh.Status != Stopped {
+		return fmt.Errorf("cannot resume checkpoint publication for container %q in state %v", fresh.ID, fresh.Status)
+	}
+
+	opts.ExpectedContainerID = fresh.ID
+	opts.ExpectedContainerCreatedAt = fresh.CreatedAt
+	if fresh.Sandbox != nil {
+		opts.ExpectedSandboxID = fresh.Sandbox.ID
+		opts.ExpectedSandboxStartTime = fresh.Sandbox.StartTime
+	} else {
+		opts.ExpectedSandboxID = fresh.Saver.ID.SandboxID
+	}
+
+	published, err := sandbox.ResumeCheckpointPublish(imagePath, opts)
+	if published {
+		if fresh.Status != Stopped {
+			fresh.changeStatus(Stopped)
+		}
+		if fresh.Sandbox != nil {
+			fresh.Sandbox.Checkpointed = true
+		}
+		if saveErr := c.Saver.SaveLocked(fresh); saveErr != nil {
+			err = errors.Join(err, saveErr)
+		}
+		c.Status = fresh.Status
+		if c.Sandbox != nil && fresh.Sandbox != nil {
+			c.Sandbox.Checkpointed = fresh.Sandbox.Checkpointed
+		}
+	}
+	return err
 }
 
 // FSSave sends the filesystem checkpointing call to the container.
@@ -1292,14 +1496,10 @@ func (c *Container) createGoferFilestores(conf *config.Config, ovlConf config.Ov
 	// unmounted from the host's mount namespace. We will use /proc/pid/root
 	// to access gofer's mount namespace. See proc_pid_root(5). The explicit
 	// FilestoreParentMountNS option instead pins the launcher mount for
-	// same-mount reflink snapshots on kernels that reject namespace copies.
+	// same-mount sidecar snapshots on kernels that reject namespace copies.
 	goferRootfs := fmt.Sprintf("/proc/%d/root", c.GoferPid.Load())
 
-	// If set, adopt pre-existing host files (from a checkpoint artifact) as
-	// the filestores instead of creating new anonymous ones, in mount order
-	// (root first). Artifacts are selected by sidecar resource identity when
-	// a runsc-issued filestores.json is present, and reflink-cloned when
-	// --filestore-clone-on-adopt is enabled (default).
+	// Match external files by resource ID and keep the input immutable.
 	var adopter *filestoreAdopter
 	if conf.FilestoreAdoptDir != "" {
 		var aerr error
@@ -1311,6 +1511,28 @@ func (c *Container) createGoferFilestores(conf *config.Config, ovlConf config.Ov
 
 	// Handle rootfs first.
 	rootfsConf := c.GoferMountConfs[0]
+	if conf.FilestoreLazyRestore == config.RestoreLazy {
+		if adopter == nil || rootfsConf.Upper != specutils.AnonOverlay {
+			return nil, fmt.Errorf("--filestore-lazy-restore requires --filestore-adopt-dir and a root overlay2 dir")
+		}
+		for _, mountConf := range c.GoferMountConfs[1:] {
+			if mountConf.IsFilestorePresent() {
+				return nil, fmt.Errorf("--filestore-lazy-restore supports only a root filestore")
+			}
+		}
+		base, err := adopter.adopt(c, "/")
+		if err != nil {
+			return nil, err
+		}
+		local, err := c.createGoferFilestore(goferRootfs, ovlConf, rootfsConf, c.Spec.Root.Path, "/", mountHints, nil, conf.FilestoreParentMountNS)
+		if err != nil {
+			base.Close()
+			return nil, err
+		}
+		hostmm.IMAWorkAroundForMemFile(local.Fd())
+		// Keep the base next to the root backing file on the existing FD channel.
+		return []*os.File{local, base}, nil
+	}
 	filestore, err := c.createGoferFilestore(goferRootfs, ovlConf, rootfsConf, c.Spec.Root.Path, "/", mountHints, adopter, conf.FilestoreParentMountNS)
 	if err != nil {
 		return nil, err
@@ -1358,16 +1580,27 @@ func (c *Container) createGoferFilestore(goferRootfs string, ovlConf config.Over
 	case specutils.SelfOverlay:
 		return c.createGoferFilestoreInSelf(goferRootfs, mountSrc, mountHints)
 	case specutils.AnonOverlay:
-		if adopter != nil {
-			return adopter.adopt(c, mountDest)
-		}
 		if parentMountNS {
 			// Match the mount used by the host-side checkpoint destinations.
 			// The usual gofer-root lookup retains a distinct mount object on
-			// older kernels and makes FICLONE fail with EXDEV on the same XFS.
+			// older kernels and can make copy_file_range fail with EXDEV on the same XFS.
 			goferRootfs = ""
 		}
-		return c.createGoferFilestoreInDir(goferRootfs, ovlConf.Medium().HostFileDir())
+		file, err := c.createGoferFilestoreInDir(goferRootfs, ovlConf.Medium().HostFileDir())
+		if err != nil || adopter == nil {
+			return file, err
+		}
+		base, err := adopter.adopt(c, mountDest)
+		if err != nil {
+			file.Close()
+			return nil, err
+		}
+		defer base.Close()
+		if _, _, err := checkpoint.CopySparse(file, base); err != nil {
+			file.Close()
+			return nil, fmt.Errorf("copy filestore for %q: %w", mountDest, err)
+		}
+		return file, nil
 	default:
 		return nil, fmt.Errorf("unexpected upper layer with filestore %s", goferConf)
 	}

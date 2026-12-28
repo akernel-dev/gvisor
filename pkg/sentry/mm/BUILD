@@ -182,7 +182,10 @@ go_library(
 go_test(
     name = "mm_test",
     size = "small",
-    srcs = ["mm_test.go"],
+    srcs = [
+        "demand_test.go",
+        "mm_test.go",
+    ],
     embed = [":mm"],
     deps = [
         "//pkg/context",
@@ -197,6 +200,7 @@ go_test(
         "//pkg/sentry/memmap",
         "//pkg/sentry/pgalloc",
         "//pkg/sentry/platform",
+        "//pkg/sentry/state/stateio",
         "//pkg/usermem",
         "@org_golang_x_sys//unix:go_default_library",
     ],

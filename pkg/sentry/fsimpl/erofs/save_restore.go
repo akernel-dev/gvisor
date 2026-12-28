@@ -31,6 +31,7 @@ func (fs *filesystem) afterLoad(ctx context.Context) {
 	if !ok {
 		panic(fmt.Sprintf("no image FD available for filesystem with unique ID %q, map: %#v", fs.iopts.UniqueID, fdmap))
 	}
+	vfs.AdoptRestoreFD(ctx, fd)
 	newImage, err := erofs.OpenImage(os.NewFile(uintptr(fd), "EROFS image file"))
 	if err != nil {
 		panic(fmt.Sprintf("erofs.OpenImage failed: %v", err))

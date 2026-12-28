@@ -10,6 +10,7 @@ go_library(
         "checkpoint.go",
         "filestore_snapshot.go",
     ],
+    deps = ["@org_golang_x_sys//unix:go_default_library"],
     importpath = "gvisor.dev/gvisor/pkg/sentry/checkpoint",
     visibility = ["//pkg/sentry:internal"],
 )
@@ -19,4 +20,5 @@ go_test(
     size = "small",
     srcs = ["checkpoint_test.go"],
     embed = [":checkpoint"],
+    deps = ["@org_golang_x_sys//unix:go_default_library"],
 )

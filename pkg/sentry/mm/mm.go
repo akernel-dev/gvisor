@@ -416,6 +416,11 @@ type pma struct {
 	// needCOW is true if writes to the mapping must be propagated to a copy.
 	needCOW bool
 
+	// parentCOW implies private && needCOW. The platform may have a
+	// read-only alias of immutable restore data, even after the loader
+	// finishes. Revoke that alias before taking exclusive ownership.
+	parentCOW bool `state:"nosave"`
+
 	// private is true if this pma represents private memory.
 	//
 	// If private is true, file must be MemoryManager.mfp.MemoryFile(), and

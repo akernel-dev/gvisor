@@ -15,7 +15,9 @@
 package systrap
 
 import (
+	"fmt"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -186,4 +188,68 @@ func TestSpinningQueueLayout(t *testing.T) {
 	if stubSpinningThreadQueueAddr < queueStart || stubSpinningThreadQueueAddr+sysmsg.SpinningQueueMemSize > stubContextRegion {
 		t.Errorf("spinning queue %#x not in [%#x, %#x)", stubSpinningThreadQueueAddr, queueStart, stubContextRegion)
 	}
+}
+
+// A parent FD is borrowed only during mmap. Closing it and replacing the
+// alias in one real Systrap address space must not affect the other.
+func TestReadOnlyParentStubs(t *testing.T) {
+	s, first, _, _ := newSystrapTest(t)
+	second, err := s.NewAddressSpace(platform.AddressSpaceOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Release()
+	path := t.TempDir() + "/pages.img"
+	if err := os.WriteFile(path, make([]byte, 2*hostarch.PageSize), 0600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	addr := userCodeAddr + 4*hostarch.PageSize
+	for _, as := range []platform.AddressSpace{first, second} {
+		if err := as.(*subprocess).MapReadOnlyParent(addr, int(file.Fd()), hostarch.PageSize, hostarch.PageSize); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check := func(as platform.AddressSpace, want bool) {
+		t.Helper()
+		sp := as.(*subprocess)
+		maps, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", sp.syscallThread.thread.tgid))
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, line := range strings.Split(string(maps), "\n") {
+			if strings.HasSuffix(line, "/pages.img") {
+				fields := strings.Fields(line)
+				if fields[1] != "r--s" || fields[2] != fmt.Sprintf("%08x", hostarch.PageSize) {
+					t.Fatalf("bad stub mapping %s", line)
+				}
+				found = true
+			}
+		}
+		if found != want {
+			t.Fatalf("mapped=%v, want %v", found, want)
+		}
+	}
+	check(first, true)
+	check(second, true)
+	fr, err := s.memoryFile.Allocate(hostarch.PageSize, pgalloc.AllocOpts{Kind: usage.System})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.memoryFile.DecRef(fr)
+	first.Unmap(addr, hostarch.PageSize)
+	if err := first.MapFile(addr, s.memoryFile, fr, hostarch.ReadWrite, false); err != nil {
+		t.Fatal(err)
+	}
+	defer first.Unmap(addr, hostarch.PageSize)
+	check(first, false)
+	check(second, true)
 }

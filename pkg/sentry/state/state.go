@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -44,6 +45,10 @@ const (
 
 // SaveOpts contains save-related options.
 type SaveOpts struct {
+	MemoryDelta                    io.WriteCloser
+	MemoryGeneration, MemoryParent string
+	SkipColdPages                  bool
+	DeferMemoryDeltaCommit         bool
 	// Destination is the save target.
 	Destination io.Writer
 
@@ -75,7 +80,7 @@ type SaveOpts struct {
 	// FilestoreSnapshots, if non-empty, requests in-window snapshots of the
 	// private MemoryFiles: inside the save freeze window (after Pause, before
 	// memory-file metadata serialization), each MemoryFile identified by ID
-	// has its backing file FICLONE'd to Dest. This makes the snapshot and the
+	// has its backing file copied to Dest. This makes the snapshot and the
 	// saved metadata describe the same instant, so it is correct even with
 	// Resume (leave-running). Name is the artifact file name recorded in the
 	// sidecar. The type lives in pkg/sentry/checkpoint to avoid an import
@@ -84,8 +89,16 @@ type SaveOpts struct {
 
 	// FilestoreSidecar, if non-nil, receives a JSON manifest describing the
 	// FilestoreSnapshots artifacts (names, resource IDs, sizes, sampled
-	// fingerprints) written during the freeze window.
+	// fingerprints) written after all required checkpoint writers close.
 	FilestoreSidecar io.Writer
+
+	// ResumePublish, if non-nil, requests Sentry-authored completion receipts
+	// in both directories after all required writers close and FilestoreSidecar
+	// is written.
+	ResumePublish *checkpoint.ResumePublishTarget
+
+	// Only descriptors explicitly transferred by the control RPC are owned.
+	filestoreFiles []*os.File
 
 	// Resume indicates if the statefile is used for save-resume.
 	Resume bool
@@ -108,9 +121,36 @@ type SaveOpts struct {
 	FSSaveOpts *kernel.FSSaveOpts
 }
 
+// OwnFilestoreFile transfers a donated snapshot or sidecar file to opts.
+func (opts *SaveOpts) OwnFilestoreFile(f *os.File) *os.File {
+	opts.filestoreFiles = append(opts.filestoreFiles, f)
+	return f
+}
+
 // Close releases resources owned by opts.
 func (opts *SaveOpts) Close() error {
 	var err error
+	for _, f := range opts.filestoreFiles {
+		err = errors.Join(err, f.Close())
+	}
+	opts.filestoreFiles = nil
+	opts.FilestoreSnapshots = nil
+	opts.FilestoreSidecar = nil
+	if opts.ResumePublish != nil {
+		if opts.ResumePublish.ImageReceipt != nil {
+			err = errors.Join(err, opts.ResumePublish.ImageReceipt.Close())
+			opts.ResumePublish.ImageReceipt = nil
+		}
+		if opts.ResumePublish.SnapshotReceipt != nil {
+			err = errors.Join(err, opts.ResumePublish.SnapshotReceipt.Close())
+			opts.ResumePublish.SnapshotReceipt = nil
+		}
+		opts.ResumePublish = nil
+	}
+	if opts.MemoryDelta != nil {
+		err = errors.Join(err, opts.MemoryDelta.Close())
+		opts.MemoryDelta = nil
+	}
 	if c, ok := opts.Destination.(io.Closer); ok {
 		err = errors.Join(err, c.Close())
 		opts.Destination = nil
@@ -148,11 +188,12 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 	}
 
 	log.Infof("Sandbox save started, pausing all tasks.")
+	pauseStart := time.Now()
 	k.Pause()
 	k.ReceiveTaskStates()
 	defer func() {
 		k.Unpause()
-		log.Infof("Tasks resumed after save.")
+		log.Infof("Tasks resumed after save. pause=%s generation=%q", time.Since(pauseStart), opts.MemoryGeneration)
 	}()
 
 	w.Stop()
@@ -182,6 +223,12 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 	}
 	addSaveMetadata(opts.Metadata)
 
+	// A tracked stopping checkpoint still needs the live sandbox if any
+	// capture writer fails. Serialize without removing NICs or disconnecting
+	// sockets, as for an online save. Stop only after SaveTo has completed
+	// all writers, including the receipts and final sidecar.
+	tracked := opts.MemoryGeneration != ""
+
 	// Open the statefile.
 	wc, err := statefile.NewWriter(opts.Destination, opts.Key, opts.Metadata) // transfers ownership of opts.Destination to wc if err == nil
 	if err != nil {
@@ -190,12 +237,16 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		opts.Destination = nil
 		// Save the kernel.
 		err = k.SaveTo(ctx, wc, opts.PagesMetadata, opts.PagesFile, &kernel.SaveOpts{
+			MemoryDelta: opts.MemoryDelta, MemoryGeneration: opts.MemoryGeneration, MemoryParent: opts.MemoryParent, SkipColdPages: opts.SkipColdPages,
+			DeferMemoryDeltaCommit:         opts.DeferMemoryDeltaCommit,
 			AppMFExcludeCommittedZeroPages: opts.AppMFExcludeCommittedZeroPages,
 			PrivateMFExternalContent:       opts.PrivateMFExternalContent,
 			FilestoreSnapshots:             opts.FilestoreSnapshots,
 			FilestoreSidecar:               opts.FilestoreSidecar,
-			Resume:                         opts.Resume,
+			ResumePublish:                  opts.ResumePublish,
+			Resume:                         opts.Resume || tracked,
 		}, opts.FSSaveOpts) // transfers ownership of wc, opts.PagesMetadata, opts.PagesFile, opts.FSSaveOpts
+		opts.MemoryDelta = nil
 		opts.PagesMetadata = nil
 		opts.PagesFile = nil
 		opts.FSSaveOpts = nil
@@ -206,11 +257,14 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 	if err == nil {
 		log.Infof("Save succeeded: exiting...")
 		k.SetSaveSuccess(opts.Autosave)
+	} else if tracked {
+		// A failed attempt is not the terminal save status of this kernel.
+		log.Warningf("Incremental capture failed, resuming sandbox: %v", err)
 	} else {
 		log.Warningf("Save failed: exiting... %v", err)
 		k.SetSaveError(err)
 	}
-	if opts.Resume {
+	if opts.Resume || (tracked && err != nil) {
 		k.BeforeResume(ctx)
 	} else {
 		// Kill the sandbox.

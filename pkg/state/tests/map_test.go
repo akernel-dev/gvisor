@@ -55,6 +55,27 @@ var fullMaps = combine(allMapKeys, allMapValues, func(v1, v2 any) any {
 	return m.Interface()
 })
 
+func TestSaveWithoutStats(t *testing.T) {
+	original := mapContainer{v: map[int]any{7: int64(42)}}
+	var profiled, plain bytes.Buffer
+	if _, err := state.Save(t.Context(), &profiled, &original); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.SaveWithoutStats(t.Context(), &plain, &original); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(profiled.Bytes(), plain.Bytes()) {
+		t.Fatal("per-type timing changed the state stream")
+	}
+	var restored mapContainer
+	if _, err := state.Load(t.Context(), &plain, &restored); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(original, restored) {
+		t.Fatalf("restored %+v, want %+v", restored, original)
+	}
+}
+
 func TestMapAliasing(t *testing.T) {
 	v := make(map[int]int)
 	ptrToV := &v

@@ -38,6 +38,36 @@ type containerManager struct {
 
 	// +checkatomic
 	requests atomic.Int64
+
+	checkpointFn       func(*control.SaveOpts) error
+	checkpointResultFn func(*control.SaveOpts, *control.SaveResult) error
+	commitDeltaFn      func(*boot.MemoryDeltaArgs) error
+	discardDeltaFn     func(*boot.MemoryDeltaArgs) error
+}
+
+func (cm *containerManager) Checkpoint(o *control.SaveOpts, res *control.SaveResult) error {
+	defer o.FilePayload.Close()
+	if cm.checkpointResultFn != nil {
+		return cm.checkpointResultFn(o, res)
+	}
+	if cm.checkpointFn != nil {
+		return cm.checkpointFn(o)
+	}
+	return nil
+}
+
+func (cm *containerManager) CommitCheckpointHead(args *boot.CheckpointHead, _ *struct{}) error {
+	if cm.commitDeltaFn != nil {
+		return cm.commitDeltaFn(&boot.MemoryDeltaArgs{MemoryGeneration: args.Generation})
+	}
+	return nil
+}
+
+func (cm *containerManager) DiscardMemoryDelta(args *boot.MemoryDeltaArgs, _ *struct{}) error {
+	if cm.discardDeltaFn != nil {
+		return cm.discardDeltaFn(args)
+	}
+	return nil
 }
 
 func (cm *containerManager) GetSavings(_ *struct{}, savings *boot.Savings) error {

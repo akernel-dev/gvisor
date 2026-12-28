@@ -36,6 +36,7 @@
 package kernel
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -787,6 +788,10 @@ func savePrivateMFs(ctx context.Context, w io.Writer, mfsToSave map[checkpoint.R
 
 // SaveOpts contains options for Kernel.SaveTo().
 type SaveOpts struct {
+	MemoryDelta                    io.WriteCloser
+	MemoryGeneration, MemoryParent string
+	SkipColdPages                  bool
+	DeferMemoryDeltaCommit         bool
 	// AppMFExcludeCommittedZeroPages is the value of
 	// pgalloc.SaveOpts.ExcludeCommittedZeroPages for the application
 	// MemoryFile. It is expected to reflect application memory usage
@@ -803,22 +808,27 @@ type SaveOpts struct {
 	// FilestoreSnapshots, if non-empty, requests in-freeze-window snapshots
 	// of the private MemoryFiles: after the kernel pauses and before
 	// memory-file metadata is serialized, each MemoryFile identified by ID
-	// has its backing file FICLONE'd (reflink-cloned) to Dest, so the
+	// has its backing file copied to Dest, so the
 	// snapshot and the saved metadata describe the same instant (valid with
 	// Resume/leave-running).
 	FilestoreSnapshots []checkpoint.FilestoreSnapshot
 
 	// FilestoreSidecar, if non-nil, receives a JSON manifest describing the
 	// FilestoreSnapshots artifacts (names, resource IDs, sizes, sampled
-	// fingerprints) written during the freeze window.
+	// fingerprints) written after all required checkpoint writers close.
 	FilestoreSidecar io.Writer
+
+	// ResumePublish, if non-nil, requests Sentry-authored completion receipts
+	// in both directories after all required writers close and FilestoreSidecar
+	// is written.
+	ResumePublish *checkpoint.ResumePublishTarget
 
 	// Resume indicates if the statefile is used for save-resume.
 	Resume bool
 }
 
 // SaveTo saves the state of k to stateFile. It takes ownership of stateFile,
-// pagesMetadata, pagesFile, and fsOpts, even if it returns a non-nil error.
+// pagesMetadata, pagesFile, opts.MemoryDelta and fsOpts, even on error.
 //
 // Preconditions: The kernel must be paused throughout the call to SaveTo.
 //
@@ -826,6 +836,11 @@ type SaveOpts struct {
 // +checklocksexclude:k.runningTasksMu
 // +checklocksexclude:k.tasks.mu
 func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, opts *SaveOpts, fsOpts *FSSaveOpts) error {
+	defer func() {
+		if opts.MemoryDelta != nil {
+			opts.MemoryDelta.Close()
+		}
+	}()
 	stateFileCleanup := cleanup.Make(func() { stateFile.Close() })
 	defer stateFileCleanup.Clean()
 
@@ -894,15 +909,16 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 	// fingerprint) on the MemoryFiles so that their ExternalContent save
 	// embeds values describing the snapshot rather than the original
 	// file, which may diverge after the window (leave-running).
-	if len(opts.FilestoreSnapshots) > 0 {
-		entries, err := k.snapshotFilestores(mfsToSave, opts.FilestoreSnapshots)
+	//
+	// Writing opts.FilestoreSidecar is deferred until every required
+	// checkpoint writer closes at the end of saveToLocked so a mid-save
+	// failure never emits a complete sidecar next to a truncated state file.
+	var filestoreEntries []checkpoint.FilestoreSidecarEntry
+	if len(opts.FilestoreSnapshots) > 0 || opts.FilestoreSidecar != nil {
+		var err error
+		filestoreEntries, err = k.snapshotFilestores(mfsToSave, opts.FilestoreSnapshots)
 		if err != nil {
 			return err
-		}
-		if opts.FilestoreSidecar != nil {
-			if err := checkpoint.WriteFilestoreSidecar(opts.FilestoreSidecar, entries); err != nil {
-				return fmt.Errorf("failed to write filestores.json sidecar: %w", err)
-			}
 		}
 	}
 
@@ -913,6 +929,10 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 		mfsToSaveActual = filterMFsToSave(mfsToSave, matchCtx)
 	}
 
+	var delta *pgalloc.MemoryDelta
+	if opts.MemoryDelta != nil {
+		delta = &pgalloc.MemoryDelta{Generation: opts.MemoryGeneration, Parent: opts.MemoryParent}
+	}
 	parallelMFSave := pagesMetadata != nil
 	var (
 		mfSaveWg  sync.WaitGroup
@@ -923,7 +943,7 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 		mfSaveWg.Add(1)
 		go func() {
 			defer mfSaveWg.Done()
-			mfSaveErr = k.saveMemoryFiles(ctx, nil, pagesMetadata, pagesFile, mfsToSaveActual, opts) // transfers ownership
+			mfSaveErr = k.saveMemoryFiles(ctx, nil, pagesMetadata, pagesFile, mfsToSaveActual, opts, delta) // transfers ownership
 		}()
 		pagesCleanup.Release()
 		// Defer a Wait() so we wait for k.saveMemoryFiles() to complete even if we
@@ -977,11 +997,16 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 
 	// Save the kernel state.
 	kernelStart := time.Now()
-	stats, err := state.Save(ctx, stateFile, k)
-	if err != nil {
+	// Per-type profiling and formatting run while tasks are paused.
+	if log.IsLogging(log.Debug) {
+		stats, err := state.Save(ctx, stateFile, k)
+		if err != nil {
+			return err
+		}
+		log.Debugf("Kernel save stats: %s", stats.String())
+	} else if err := state.SaveWithoutStats(ctx, stateFile, k); err != nil {
 		return err
 	}
-	log.Infof("Kernel save stats: %s", stats.String())
 	log.Infof("Kernel save took [%s].", time.Since(kernelStart))
 
 	if fsOpts != nil {
@@ -1006,7 +1031,7 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 			return mfSaveErr
 		}
 	} else {
-		mfSaveErr = k.saveMemoryFiles(ctx, stateFile, nil, nil, mfsToSaveActual, opts)
+		mfSaveErr = k.saveMemoryFiles(ctx, stateFile, nil, nil, mfsToSaveActual, opts, delta)
 		if mfSaveErr != nil {
 			return mfSaveErr
 		}
@@ -1019,6 +1044,34 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 		}
 	}
 
+	// Publish the next epoch only after all independent writers succeeded.
+	if delta != nil {
+		if err := json.NewEncoder(opts.MemoryDelta).Encode(delta); err != nil {
+			return err
+		}
+		err := opts.MemoryDelta.Close()
+		opts.MemoryDelta = nil
+		if err != nil {
+			return fmt.Errorf("closing memory delta failed: %w", err)
+		}
+		if err := k.visitMemoryManagers((*mm.MemoryManager).WriteProtectForDirtyTracking); err != nil {
+			return err
+		}
+	}
+	if opts.FilestoreSidecar != nil {
+		if err := checkpoint.WritePostCoreFilestoreMetadata(opts.FilestoreSidecar, filestoreEntries, opts.ResumePublish); err != nil {
+			return err
+		}
+	}
+	// Still paused: a failed sidecar must never leave a committable
+	// generation, and a successful live save must track writes on resume.
+	if delta != nil {
+		if opts.DeferMemoryDeltaCommit {
+			k.mf.StageMemoryDelta(delta)
+		} else {
+			k.mf.CommitMemoryDelta(delta)
+		}
+	}
 	log.Infof("Overall save took [%s].", time.Since(saveStart))
 	return nil
 }
@@ -1034,7 +1087,7 @@ func (k *Kernel) BeforeResume(ctx context.Context) {
 // pagesFile must be non-nil, saveMemoryFiles takes ownership of both
 // pagesMetadata and pagesFile (even if it returns a non-nil error), and
 // MemoryFile state will be saved to pagesMetadata and pagesFile.
-func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, mfsToSave map[checkpoint.ResourceID]*pgalloc.MemoryFile, opts *SaveOpts) error {
+func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, mfsToSave map[checkpoint.ResourceID]*pgalloc.MemoryFile, opts *SaveOpts, delta *pgalloc.MemoryDelta) error {
 	memoryStart := time.Now()
 
 	pmw := w
@@ -1070,11 +1123,16 @@ func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata
 		mfOpts.PagesFile = apfs
 	}
 
+	mfOpts.MemoryDelta = delta
+	mfOpts.SkipColdPages = opts.SkipColdPages
 	if err := k.mf.SaveTo(ctx, pmw, &mfOpts); err != nil {
 		return err
 	}
 	// AppMFExcludeCommittedZeroPages is expected to reflect application memory
 	// usage behavior, but not necessarily usage of private MemoryFiles.
+	mfOpts.MemoryDelta = nil
+	mfOpts.SkipColdPages = false
+	mfOpts.ColdPassthrough = nil
 	mfOpts.ExcludeCommittedZeroPages = false
 	// If PrivateMFExternalContent is set, private MemoryFiles only save
 	// segment metadata; their contents are expected to be captured out-of-band
@@ -1104,22 +1162,39 @@ func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata
 
 // Preconditions: The kernel must be paused.
 func (k *Kernel) invalidateUnsavableMappings(ctx context.Context) error {
-	invalidated := make(map[*mm.MemoryManager]struct{})
+	return k.visitMemoryManagers(func(memMgr *mm.MemoryManager) error { return memMgr.InvalidateUnsavable(ctx) })
+}
+
+// ResetFilestoreMappings drops translations from older checkpoints that
+// serialized writable local-file PMAs. The restored file may now inherit G0.
+// The caller must have loaded private MF metadata and not started the tasks.
+func (k *Kernel) ResetFilestoreMappings() error {
+	return k.visitMemoryManagers((*mm.MemoryManager).ResetFilestoreMappings)
+}
+
+// ArmParentCOW protects private restore PMAs before starting tasks.
+func (k *Kernel) ArmParentCOW() error {
+	return k.visitMemoryManagers((*mm.MemoryManager).ArmParentCOW)
+}
+
+// The caller must keep the kernel paused.
+func (k *Kernel) visitMemoryManagers(visit func(*mm.MemoryManager) error) error {
+	visited := make(map[*mm.MemoryManager]struct{})
 	k.tasks.mu.RLock()
 	defer k.tasks.mu.RUnlock()
 	for t := range k.tasks.Root.tids {
 		// We can skip locking Task.mu here since the kernel is paused.
 		if memMgr := t.image.MemoryManager; memMgr != nil {
-			if _, ok := invalidated[memMgr]; !ok {
-				if err := memMgr.InvalidateUnsavable(ctx); err != nil {
+			if _, ok := visited[memMgr]; !ok {
+				if err := visit(memMgr); err != nil {
 					return err
 				}
-				invalidated[memMgr] = struct{}{}
+				visited[memMgr] = struct{}{}
 			}
 		}
 		// I really wish we just had a sync.Map of all MMs...
 		if r, ok := t.runState.(*runExecveAfterSiblingExitStop); ok {
-			if err := r.image.MemoryManager.InvalidateUnsavable(ctx); err != nil {
+			if err := visit(r.image.MemoryManager); err != nil {
 				return err
 			}
 		}
@@ -1171,6 +1246,7 @@ func (k *Kernel) LoadFrom(ctx context.Context, r io.Reader, asyncMFLoader *Async
 	if err != nil {
 		return err
 	}
+	pgalloc.AdoptRestoreMemoryFile(ctx, k.mf)
 	log.Infof("Kernel load stats: %s", stats.String())
 	log.Infof("Kernel load took [%s].", time.Since(kernelStart))
 	timeline.Reached("Kernel loaded")
@@ -1283,6 +1359,7 @@ func (k *Kernel) ExtractRootfsUpperLayer(ctx context.Context, r io.Reader, async
 	if err != nil {
 		return err
 	}
+	pgalloc.AdoptRestoreMemoryFile(ctx, k.mf)
 	log.Infof("Kernel load stats: %s", stats.String())
 	log.Infof("Kernel load took [%s].", time.Since(kernelStart))
 
@@ -2784,6 +2861,13 @@ func (k *Kernel) RegisterContainerName(cid, containerName string) {
 	k.extMu.Lock()
 	defer k.extMu.Unlock()
 	k.containerNames[cid] = containerName
+}
+
+// UnregisterContainerName removes any container name mapping for cid.
+func (k *Kernel) UnregisterContainerName(cid string) {
+	k.extMu.Lock()
+	defer k.extMu.Unlock()
+	delete(k.containerNames, cid)
 }
 
 // RestoreContainerMapping remaps old container IDs to new ones after a restore.

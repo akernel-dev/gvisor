@@ -23,8 +23,93 @@ import (
 	"strings"
 	"testing"
 
+	"gvisor.dev/gvisor/runsc/boot"
 	"gvisor.dev/gvisor/runsc/cgroup"
+	"gvisor.dev/gvisor/runsc/config"
 )
+
+func TestSandboxProcessEnvStartupCPUHint(t *testing.T) {
+	t.Setenv("GOMAXPROCS", "99")
+	t.Setenv("RUNSC_HOST_SENTINEL", "must-not-reach-sentry")
+	for _, unsafe := range []bool{false, true} {
+		for _, cpus := range []int{0, 2, 112} {
+			t.Run(fmt.Sprintf("unsafe=%t/cpus=%d", unsafe, cpus), func(t *testing.T) {
+				conf := &config.Config{TestOnlyAllowRunAsCurrentUserWithoutChroot: unsafe}
+				env := sandboxProcessEnv(conf, sandboxProcessEnvOptions{startupCPUs: cpus, sentryUsesCgo: true})
+				values := make(map[string]string)
+				for _, entry := range env {
+					key, value, ok := strings.Cut(entry, "=")
+					if ok {
+						if _, exists := values[key]; exists {
+							t.Fatalf("duplicate environment key %q", key)
+						}
+						values[key] = value
+					}
+				}
+				if unsafe {
+					if values["GOMAXPROCS"] != "99" || values["RUNSC_HOST_SENTINEL"] != "must-not-reach-sentry" {
+						t.Fatal("unsafe test environment changed its scheduler setting or sentinel")
+					}
+				} else {
+					if _, leaked := values["RUNSC_HOST_SENTINEL"]; leaked {
+						t.Fatal("host environment leaked into Sentry")
+					}
+					want := ""
+					if cpus > 0 {
+						want = fmt.Sprint(cpus)
+					}
+					if values["GOMAXPROCS"] != want {
+						t.Fatalf("startup GOMAXPROCS = %q, want %q", values["GOMAXPROCS"], want)
+					}
+				}
+				if values["GLIBC_TUNABLES"] != "glibc.pthread.rseq=0" {
+					t.Fatal("lost cgo rseq protection")
+				}
+			})
+		}
+	}
+}
+
+func TestSandboxProcessEnvStartupDebug(t *testing.T) {
+	t.Setenv("GODEBUG", "gctrace=0")
+	for _, tc := range []struct {
+		platform string
+		network  config.NetworkType
+		want     string
+	}{
+		{"kvm", config.NetworkSandbox, "asyncpreemptoff=1"},
+		{"slimvm", config.NetworkSandbox, "asyncpreemptoff=1"},
+		{"systrap", config.NetworkPlugin, "cgocheck=0"},
+		{"kvm", config.NetworkPlugin, "asyncpreemptoff=1,cgocheck=0"},
+	} {
+		t.Run(fmt.Sprintf("%s/%v", tc.platform, tc.network), func(t *testing.T) {
+			conf := &config.Config{Platform: tc.platform, Network: tc.network}
+			env := sandboxProcessEnv(conf, sandboxProcessEnvOptions{startupCPUs: 2})
+			var debug, procs []string
+			for _, entry := range env {
+				key, val, _ := strings.Cut(entry, "=")
+				switch key {
+				case "GODEBUG":
+					debug = append(debug, val)
+				case "GOMAXPROCS":
+					procs = append(procs, val)
+				}
+			}
+			if len(debug) != 1 || debug[0] != tc.want || len(procs) != 1 || procs[0] != "2" {
+				t.Fatalf("env = %q, want GODEBUG=%s and GOMAXPROCS=2", env, tc.want)
+			}
+		})
+	}
+}
+
+func TestLocalRestoreBaselineRequiresSystrap(t *testing.T) {
+	files := RestoreFiles{FilestoreBaseline: "base"}
+	var opt boot.RestoreOpts
+	err := (&Sandbox{}).setRestoreOptsForLocalCheckpointFiles(&config.Config{Platform: "ptrace"}, t.TempDir(), false, files, &opt)
+	if err == nil || !strings.Contains(err.Error(), "requires systrap") {
+		t.Errorf("restore with %+v: got %v, want systrap requirement before opening files", files, err)
+	}
+}
 
 func TestGetGCSURIFromImagePath(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -178,5 +263,30 @@ func TestCalculateCPUNum(t *testing.T) {
 				t.Errorf("calculateCPUNum() got cpuPeriod = %d, want %d", gotPeriod, tc.cpuPeriod)
 			}
 		})
+	}
+}
+
+func TestRestoreFilesDescriptorOrder(t *testing.T) {
+	d := t.TempDir()
+	paths := []string{"checkpoint.img", "pages_meta.img", "pages.img", "filestore-0"}
+	for i := range paths {
+		paths[i] = filepath.Join(d, paths[i])
+		if err := os.WriteFile(paths[i], nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := RestoreFiles{FilestoreBaseline: paths[3]}
+	var opt boot.RestoreOpts
+	defer opt.Close()
+	if err := (&Sandbox{}).setRestoreOptsForLocalCheckpointFiles(&config.Config{Platform: "systrap"}, d, false, files, &opt); err != nil {
+		t.Fatal(err)
+	}
+	if !opt.HavePagesFile || !opt.FilestoreBaselineFile || len(opt.Files) != len(paths) {
+		t.Fatalf("incorrect restore layout: %+v", opt)
+	}
+	for i, f := range opt.Files {
+		if f.Name() != paths[i] {
+			t.Errorf("FD %d = %s, want %s", i, f.Name(), paths[i])
+		}
 	}
 }

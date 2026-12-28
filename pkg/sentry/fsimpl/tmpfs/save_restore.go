@@ -48,6 +48,7 @@ func (fs *filesystem) loadMf(ctx goContext.Context, resourceID checkpoint.Resour
 	if !ok {
 		panic(fmt.Sprintf("Memory file for %q not found in CtxMemoryFileMap", resourceID))
 	}
+	pgalloc.AdoptRestoreMemoryFile(ctx, mf)
 	fs.mf = mf
 }
 

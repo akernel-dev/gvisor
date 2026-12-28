@@ -49,12 +49,12 @@ const (
 // remapping after restore. This will constrain restore to needing the same
 // number of GPUs or more, so only do this if at least one GPU device file is
 // open, which is indicative of GPU usage.
-func (l *Loader) setNvproxyDeviceRemapMetadata(saveOpts *state.SaveOpts) error {
+func (l *Loader) setNvproxyDeviceRemapMetadata(saveOpts *state.SaveOpts, containerSpecs map[string]*specs.Spec) error {
 	if !nvproxy.AnyFrontendDevicesOpen(l.k.VFS()) {
 		return nil
 	}
 	ctx := l.k.SupervisorContext()
-	ids, err := getNvproxyDeviceRemapIDs(ctx, l.k, l.GetContainerSpecs(), l.root.conf)
+	ids, err := getNvproxyDeviceRemapIDs(ctx, l.k, containerSpecs, l.root.conf)
 	if err != nil {
 		return fmt.Errorf("failed to get nvproxy device IDs: %w", err)
 	}

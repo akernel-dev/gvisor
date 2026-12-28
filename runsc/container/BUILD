@@ -126,6 +126,7 @@ go_test(
         "//pkg/sentry/checkpoint",
         "//runsc/boot",
         "//runsc/config",
+        "//runsc/sandbox",
         "//runsc/specutils",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
     ],

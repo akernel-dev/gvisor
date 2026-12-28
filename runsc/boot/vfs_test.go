@@ -15,12 +15,18 @@
 package boot
 
 import (
+	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/specutils"
 )
 
 func TestGetMountAccessType(t *testing.T) {
@@ -222,5 +228,126 @@ func TestFindByResourceID(t *testing.T) {
 	}
 	if got, ok, err := findByResourceID(ambiguousMap, checkpoint.ResourceID{ContainerName: "", Path: "/multi"}, getID, "Test"); err == nil || ok {
 		t.Errorf("findByResourceID ambiguous match got (%v, %v, %v), want zero, false, error", got, ok, err)
+	}
+}
+
+func TestRestoreMemberFilestores(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		rootLazy, childLazy, donate bool
+		extra                       int
+		mount                       string
+	}{
+		{name: "lazy-root-adopt-child", rootLazy: true},
+		{name: "adopt-root-lazy-child", childLazy: true},
+		{name: "donated-root-no-clone-child", donate: true},
+		{name: "donated-root-and-data", donate: true, mount: "/data"},
+		{name: "wrong-data-resource", donate: true, mount: "/other"},
+		{name: "missing-baseline", childLazy: true, extra: -1},
+		{name: "extra-filestore", donate: true, extra: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			const contents = "original writable artifact"
+			var raw []int
+			open := func(path string, flags int) *fd.FD {
+				n, err := unix.Open(path, flags|unix.O_CLOEXEC, 0600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw = append(raw, n)
+				return fd.New(n)
+			}
+			baseline := func() *fd.FD {
+				return open(dir+"/base", unix.O_CREAT|unix.O_RDONLY)
+			}
+			member := func(name string, lazy bool) containerInfo {
+				conf := testConfig()
+				conf.FilestoreAdoptDir = dir
+				conf.FilestoreLazyRestore = config.RestoreStandard
+				if err := os.WriteFile(dir+"/"+name, []byte(contents), 0600); err != nil {
+					t.Fatal(err)
+				}
+				stores := []*fd.FD{open(dir+"/"+name, unix.O_RDWR)}
+				if lazy {
+					conf.FilestoreLazyRestore = config.RestoreLazy
+					stores = append(stores, baseline())
+				}
+				return containerInfo{
+					cid: name, containerName: name, spec: &specs.Spec{Root: &specs.Root{}}, conf: conf,
+					goferMountConfs: []specutils.GoferMountConf{{Lower: specutils.Lisafs, Upper: specutils.AnonOverlay}},
+					goferFDs:        []*fd.FD{open("/dev/null", unix.O_RDONLY)}, goferFilestoreFDs: stores,
+				}
+			}
+			l := &Loader{mountHints: &PodMountHints{}, root: member("root", tc.rootLazy)}
+			child := member("child", tc.childLazy)
+			r := restorer{containers: []*containerInfo{&l.root, &child}}
+			if tc.donate {
+				l.root.conf.FilestoreAdoptDir = ""
+				r.filestoreBaselines = filestoreBaselines{{ContainerName: "root", Path: "/"}: baseline().ReleaseToFile("donated")}
+			}
+			if tc.mount != "" {
+				root := &l.root
+				root.spec.Mounts = []specs.Mount{{Destination: "/data", Source: dir, Type: "bind", Options: []string{"rbind", "rw"}}}
+				root.goferMountConfs = append(root.goferMountConfs, specutils.GoferMountConf{Lower: specutils.NoneLower, Upper: specutils.AnonOverlay})
+				root.goferFilestoreFDs = append(root.goferFilestoreFDs, open(dir+"/data", unix.O_CREAT|unix.O_RDWR))
+				r.filestoreBaselines[checkpoint.ResourceID{ContainerName: "root", Path: tc.mount}] = open(dir+"/data-base", unix.O_CREAT|unix.O_RDONLY).ReleaseToFile("data-base")
+			}
+			switch tc.extra {
+			case -1:
+				child.goferFilestoreFDs[1].Close()
+				child.goferFilestoreFDs = child.goferFilestoreFDs[:1]
+			case 1:
+				child.goferFilestoreFDs = append(child.goferFilestoreFDs, baseline())
+			}
+			rm := restoreMounts{fdmap: make(map[checkpoint.ResourceID]int), mfmap: make(map[checkpoint.ResourceID]*pgalloc.MemoryFile)}
+			defer func() {
+				for _, mf := range rm.mfmap {
+					mf.Destroy()
+				}
+				for _, n := range rm.fdmap {
+					unix.Close(n)
+				}
+			}()
+			l.mu.Lock()
+			err := r.configureRestoreMounts(l, &rm)
+			l.mu.Unlock()
+			if tc.extra != 0 || tc.mount == "/other" {
+				want := "filestore FDs"
+				if tc.mount == "/other" {
+					want = "filestore baseline"
+				}
+				if err == nil || !strings.Contains(err.Error(), want) || len(rm.fdmap)+len(rm.mfmap) != 0 {
+					t.Fatalf("expected rejection before transfer, got %v, %s", err, &rm)
+				}
+				for _, n := range raw {
+					if _, err := unix.FcntlInt(uintptr(n), unix.F_GETFD, 0); err != unix.EBADF {
+						t.Errorf("FD %d not closed: %v", n, err)
+					}
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if tc.mount == "/data" {
+				mf := rm.mfmap[checkpoint.ResourceID{ContainerName: "root", Path: tc.mount}]
+				if mf == nil || !mf.UsesLazyFilestore() || len(r.filestoreBaselines) != 0 {
+					t.Fatal("missing lazy private data layer")
+				}
+			}
+			for name, lazy := range map[string]bool{"root": tc.rootLazy || tc.donate, "child": tc.childLazy} {
+				if tc.extra == 0 && tc.mount != "/other" {
+					mf := rm.mfmap[checkpoint.ResourceID{ContainerName: name, Path: "/"}]
+					if mf == nil || mf.UsesLazyFilestore() != lazy {
+						t.Fatalf("%s: expected lazy=%t", name, lazy)
+					}
+					if lazy {
+						continue
+					}
+				}
+				if got, err := os.ReadFile(dir + "/" + name); err != nil || string(got) != contents {
+					t.Errorf("%s artifact changed: %q, %v", name, got, err)
+				}
+			}
+		})
 	}
 }

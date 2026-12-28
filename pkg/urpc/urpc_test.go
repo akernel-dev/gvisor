@@ -17,8 +17,10 @@ package urpc
 import (
 	"errors"
 	"os"
+	"strings"
 	"testing"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/unet"
 )
 
@@ -207,4 +209,127 @@ func TestTooManyFiles(t *testing.T) {
 	} else if err.Error() != "too many files" {
 		t.Errorf("expected too many files, got %v", err.Error())
 	}
+}
+
+func TestClientCallNotSentErrors(t *testing.T) {
+	c, err := testClient()
+	if err != nil {
+		t.Fatalf("error creating test client: %v", err)
+	}
+	defer c.Close()
+
+	var r testResult
+	// Passing FilePayload by value must return NotSentError before socket I/O.
+	if err := c.Call("test.Func", FilePayload{}, &r); err == nil {
+		t.Fatal("expected error for by-value FilePayload")
+	} else {
+		var notSent NotSentError
+		if !errors.As(err, &notSent) {
+			t.Fatalf("err = %T (%v), want NotSentError", err, err)
+		}
+	}
+
+	// Unmarshalable JSON argument must return NotSentError before socket I/O.
+	if err := c.Call("test.Func", make(chan int), &r); err == nil {
+		t.Fatal("expected marshal error for chan arg")
+	} else {
+		var notSent NotSentError
+		if !errors.As(err, &notSent) {
+			t.Fatalf("err = %T (%v), want NotSentError", err, err)
+		}
+	}
+
+	// Subsequent valid call on the same socket still succeeds cleanly (proving
+	// nothing partial was written on the wire).
+	if err := c.Call("test.Func", &testArg{StringArg: "ok"}, &r); err != nil {
+		t.Fatalf("subsequent call after NotSentError failed: %v", err)
+	}
+	if r.StringResult != "ok" {
+		t.Fatalf("StringResult = %q, want ok", r.StringResult)
+	}
+}
+
+func TestClientCallSendStatusClassification(t *testing.T) {
+	t.Run("first_write_zero_bytes_returns_not_sent", func(t *testing.T) {
+		serverSock, clientSock, err := unet.SocketPair(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Closing peer before any write guarantees the first sendmsg returns (0, EPIPE).
+		_ = serverSock.Close()
+		c := NewClient(clientSock)
+		defer c.Close()
+
+		var r testResult
+		err = c.Call("test.Func", &testArg{StringArg: "hello"}, &r)
+		if err == nil {
+			t.Fatal("expected write error on closed peer socket")
+		}
+		var notSent NotSentError
+		if !errors.As(err, &notSent) {
+			t.Fatalf("first-write zero-byte err = %T (%v), want NotSentError", err, err)
+		}
+	})
+
+	t.Run("partial_write_then_fail_not_classified_as_not_sent", func(t *testing.T) {
+		serverSock, clientSock, err := unet.SocketPair(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := NewClient(clientSock)
+		defer c.Close()
+
+		// Minimize buffers and send a payload much larger than the kernel
+		// socket buffer so WriteVec writes > 0 bytes first and blocks on the
+		// remainder until peer closes after observing the first byte.
+		_ = unix.SetsockoptInt(clientSock.FD(), unix.SOL_SOCKET, unix.SO_SNDBUF, 4096)
+		_ = unix.SetsockoptInt(serverSock.FD(), unix.SOL_SOCKET, unix.SO_RCVBUF, 4096)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			var one [1]byte
+			_, _ = serverSock.Read(one[:])
+			_ = serverSock.Close()
+		}()
+
+		var r testResult
+		err = c.Call("test.Func", &testArg{StringArg: strings.Repeat("x", 2<<20)}, &r)
+		<-done
+		if err == nil {
+			t.Fatal("expected write error after peer closed mid-write")
+		}
+		var notSent NotSentError
+		if errors.As(err, &notSent) {
+			t.Fatalf("partial-write err = %T (%v), must NOT be NotSentError", err, err)
+		}
+	})
+
+	t.Run("complete_send_then_reply_eof_not_classified_as_not_sent", func(t *testing.T) {
+		serverSock, clientSock, err := unet.SocketPair(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := NewClient(clientSock)
+		defer c.Close()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			var call serverCall
+			fs, _ := unmarshal(serverSock, &call)
+			closeAll(fs)
+			_ = serverSock.Close()
+		}()
+
+		var r testResult
+		err = c.Call("test.Func", &testArg{StringArg: "complete-send"}, &r)
+		<-done
+		if err == nil {
+			t.Fatal("expected EOF waiting for reply")
+		}
+		var notSent NotSentError
+		if errors.As(err, &notSent) {
+			t.Fatalf("post-send EOF err = %T (%v), must NOT be NotSentError", err, err)
+		}
+	})
 }

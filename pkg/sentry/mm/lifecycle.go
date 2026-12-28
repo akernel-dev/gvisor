@@ -256,7 +256,7 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 			pma = srcpseg.ValuePtr()
 			if srcvma.eagerForkCopy {
 				var err error
-				if dstpgap, err = mm.forkCopyPMALocked(mm2, srcpseg, dstpgap, memCgID); err != nil {
+				if dstpgap, err = mm.forkCopyPMALocked(mm2, srcpseg, srcvma, dstpgap, memCgID); err != nil {
 					// Dropped IDs need to be updated so that deferred
 					// ref decrements are done correctly.
 					droppedIDs = mm2.abortForkLocked(ctx, droppedIDs)
@@ -297,7 +297,7 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 					// Copy the possibly-pinned pages for the child now.
 					srcpseg = mm.pmas.Isolate(srcpseg, sar)
 					var err error
-					dstpgap, err = mm.forkCopyPMALocked(mm2, srcpseg, dstpgap, memCgID)
+					dstpgap, err = mm.forkCopyPMALocked(mm2, srcpseg, nil, dstpgap, memCgID)
 					if err != nil {
 						droppedIDs = mm2.abortForkLocked(ctx, droppedIDs)
 						return nil, err
@@ -376,12 +376,14 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 //
 // Preconditions:
 //   - srcpseg.ValuePtr().private == true.
+//   - For eager copies, srcvma covers srcpseg. It may be nil for pinned
+//     pages, which are already writable to the extent allowed by their VMAs.
 //   - dstpgap must be the gap in mm2.pmas at which the new pma should be
 //     inserted.
 //
 // +checklocks:mm.activeMu
 // +checklocks:mm2.activeMu
-func (mm *MemoryManager) forkCopyPMALocked(mm2 *MemoryManager, srcpseg pmaIterator, dstpgap pmaGapIterator, memCgID uint32) (pmaGapIterator, error) {
+func (mm *MemoryManager) forkCopyPMALocked(mm2 *MemoryManager, srcpseg pmaIterator, srcvma *vma, dstpgap pmaGapIterator, memCgID uint32) (pmaGapIterator, error) {
 	if err := srcpseg.getInternalMappingsLocked(); err != nil {
 		return dstpgap, err
 	}
@@ -407,6 +409,14 @@ func (mm *MemoryManager) forkCopyPMALocked(mm2 *MemoryManager, srcpseg pmaIterat
 		return dstpgap, err
 	}
 	newpma := srcpseg.Value()
+	// An eager copy owns its new pages even if the source was protected
+	// for fork or mapped directly from the immutable parent.
+	if srcvma != nil {
+		newpma.parentCOW = false
+		newpma.needCOW = false
+		newpma.effectivePerms = srcvma.effectivePerms
+		newpma.maxPerms = srcvma.maxPerms
+	}
 	newpma.off = fr.Start
 	newpma.huge = huge
 	newpma.internalMappings = safemem.BlockSeq{}

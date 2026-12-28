@@ -135,6 +135,23 @@ func (mm *MemoryManager) getPMAsLocked(ctx context.Context, vseg vmaIterator, ar
 	ar = hostarch.AddrRange{ar.Start.RoundDown(), end}
 
 	pstart, pend, perr := mm.getPMAsInternalLocked(ctx, vseg, ar, at, callerIndirectCommit, forPin)
+	for {
+		retry, ok := perr.(memmap.TranslationRetry)
+		if !ok {
+			break
+		}
+		mm.activeMu.Unlock()
+		err := retry()
+		mm.activeMu.Lock()
+		if err != nil {
+			seg, gap := mm.pmas.Find(ar.Start)
+			if seg.Ok() {
+				gap = seg.PrevGap()
+			}
+			return pmaIterator{}, gap, err
+		}
+		pstart, pend, perr = mm.getPMAsInternalLocked(ctx, vseg, ar, at, callerIndirectCommit, forPin)
+	}
 	if pend.Start() <= ar.Start {
 		return pmaIterator{}, pend, perr
 	}
@@ -160,6 +177,7 @@ func (mm *MemoryManager) getPMAsLocked(ctx context.Context, vseg vmaIterator, ar
 // +checklocksread:mm.mappingMu
 // +checklocks:mm.activeMu
 func (mm *MemoryManager) getVecPMAsLocked(ctx context.Context, ars hostarch.AddrRangeSeq, at hostarch.AccessType, callerIndirectCommit bool) (hostarch.AddrRangeSeq, error) {
+restart:
 	for arsit := ars; !arsit.IsEmpty(); arsit = arsit.Tail() {
 		ar := arsit.Head()
 		if ar.Length() == 0 {
@@ -181,6 +199,15 @@ func (mm *MemoryManager) getVecPMAsLocked(ctx context.Context, ars hostarch.Addr
 		ar = hostarch.AddrRange{ar.Start.RoundDown(), end}
 
 		_, pend, perr := mm.getPMAsInternalLocked(ctx, mm.vmas.FindSegment(ar.Start), ar, at, callerIndirectCommit, false /* forPin */)
+		if retry, ok := perr.(memmap.TranslationRetry); ok {
+			mm.activeMu.Unlock()
+			err := retry()
+			mm.activeMu.Lock()
+			if err != nil {
+				return hostarch.AddrRangeSeq{}, err
+			}
+			goto restart
+		}
 		if perr != nil {
 			return truncatedAddrRangeSeq(ars, arsit, pend.Start()), perr
 		}
@@ -382,7 +409,10 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						}
 					}
 					// Install a pma for each translation.
-					if len(ts) == 0 {
+					// On a partial translation error the caller can use every
+					// byte before pgap immediately. Don't expose a new private
+					// prefix that still needs COW before a write or pin.
+					if len(ts) == 0 || (err != nil && vma.private && (at.Write || forPin) && ts[len(ts)-1].Source.End < reqMR.End) {
 						return pstart, pgap, err
 					}
 					pstart = pmaIterator{} // iterators invalidated
@@ -410,7 +440,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					}
 					// The error returned by Translate is only significant if
 					// it occurred before ar.End.
-					if err != nil && vseg.addrRangeOf(ts[len(ts)-1].Source).End < ar.End {
+					if err != nil && ts[len(ts)-1].Source.End < reqMR.End {
 						return pstart, pgap, err
 					}
 					// Rewind pseg to the first pma inserted and continue the
@@ -421,7 +451,29 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 
 			case pseg.Ok() && pseg.Start() < vsegAR.End:
 				oldpma := pseg.ValuePtr()
-				if (at.Write || forPin) && mm.isPMACopyOnWriteLocked(vseg, pseg) {
+				if (at.Write || forPin) && oldpma.needCOW {
+					// COW can mask permission differences across VMAs, allowing
+					// their PMAs to merge. Both takeover and copying restore
+					// permissions from this VMA only.
+					window := vseg.Range()
+					if oldpma.parentCOW {
+						// Bound takeover and internal mapping creation. In
+						// particular, do not privatize a whole heap PMA on
+						// its first store. Dirty tracking still grants write
+						// permission only for the actual fault range.
+						const mask = hostarch.Addr(64<<10 - 1)
+						window.Start = max(window.Start, ar.Start&^mask)
+						if end := (ar.End + mask) &^ mask; end >= ar.End {
+							window.End = min(window.End, end)
+						}
+					}
+					if !window.IsSupersetOf(pseg.Range()) {
+						pseg = mm.pmas.Isolate(pseg, window)
+						pstart = pmaIterator{}
+						oldpma = pseg.ValuePtr()
+					}
+				}
+				if (at.Write || forPin) && oldpma.needCOW && mm.isPMACopyOnWriteLocked(vseg, pseg) {
 					// Break copy-on-write by copying.
 					if checkInvariants {
 						if !oldpma.maxPerms.Read {
@@ -504,6 +556,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					oldpma.translatePerms = hostarch.AnyAccess
 					oldpma.effectivePerms = vma.effectivePerms
 					oldpma.maxPerms = vma.maxPerms
+					oldpma.parentCOW = false
 					oldpma.needCOW = false
 					oldpma.private = true
 					oldpma.huge = huge
@@ -637,6 +690,9 @@ func hugepageAligned(ar hostarch.AddrRange) hostarch.AddrRange {
 // +checklocksread:mm.mappingMu
 // +checklocks:mm.activeMu
 func (mm *MemoryManager) isPMACopyOnWriteLocked(vseg vmaIterator, pseg pmaIterator) bool {
+	if checkInvariants && !vseg.Range().IsSupersetOf(pseg.Range()) {
+		panic(fmt.Sprintf("COW PMA %v crosses VMA %v", pseg.Range(), vseg.Range()))
+	}
 	pma := pseg.ValuePtr()
 	if !pma.needCOW {
 		return false
@@ -649,6 +705,12 @@ func (mm *MemoryManager) isPMACopyOnWriteLocked(vseg vmaIterator, pseg pmaIterat
 	// additional references can only be taken by mm.Fork(), which is excluded
 	// by mm.activeMu, so this isn't racy.
 	if mm.mf.HasUniqueRef(pseg.fileRange()) {
+		if pma.parentCOW {
+			// A Sentry write or pin need not cause another platform
+			// fault. Remove all stale aliases even on the unique-ref path.
+			mm.unmapASLocked(pseg.Range())
+			pma.parentCOW = false
+		}
 		pma.needCOW = false
 		// pma.private => pma.translatePerms == hostarch.AnyAccess
 		vma := vseg.ValuePtr()
@@ -774,6 +836,16 @@ func (mm *MemoryManager) Pin(ctx context.Context, ar hostarch.AddrRange, at host
 	}
 
 	// Ensure that we have usable pmas.
+	for vs := vseg; vs.Ok() && vs.Start() < ar.End; vs = vs.NextSegment() {
+		if !vs.ValuePtr().private {
+			if p, ok := vs.ValuePtr().mappable.(memmap.SharedPinPreparer); ok {
+				if err := p.PrepareSharedPin(vs.mappableRangeOf(vs.Range().Intersect(ar))); err != nil {
+					mm.mappingMu.RUnlock()
+					return nil, err
+				}
+			}
+		}
+	}
 	mm.activeMu.Lock()
 	mm.hasPinned = true
 	pseg, pend, perr := mm.getPMAsLocked(ctx, vseg, ar, at, false /* callerIndirectCommit */, true /* forPin */)
@@ -793,6 +865,9 @@ func (mm *MemoryManager) Pin(ctx context.Context, ar hostarch.AddrRange, at host
 		psar := pseg.Range().Intersect(ar)
 		f := pseg.ValuePtr().file
 		fr := pseg.fileRangeOf(psar)
+		if at.Write && f == mm.mf {
+			mm.mf.MarkUntrackedWritable(fr)
+		}
 		f.IncRef(fr, memCgID)
 		prs = append(prs, PinnedRange{
 			Source: psar,
@@ -994,6 +1069,7 @@ func (pmaSetFunctions) Merge(ar1 hostarch.AddrRange, pma1 pma, ar2 hostarch.Addr
 		pma1.effectivePerms != pma2.effectivePerms ||
 		pma1.maxPerms != pma2.maxPerms ||
 		pma1.needCOW != pma2.needCOW ||
+		pma1.parentCOW != pma2.parentCOW ||
 		pma1.private != pma2.private ||
 		pma1.huge != pma2.huge {
 		return pma{}, false
@@ -1041,6 +1117,24 @@ func (mm *MemoryManager) findOrSeekPrevUpperBoundPMA(addr hostarch.Addr, pgap pm
 	return mm.pmas.UpperBoundSegment(addr)
 }
 
+// ioMappingsLocked returns just the requested bytes. While the MemoryFile
+// is loading, populating the whole PMA cache could fault in a large cold
+// mapping under activeMu for a one-byte read.
+func (pseg pmaIterator) ioMappingsLocked(ar hostarch.AddrRange) (safemem.BlockSeq, error) {
+	pma := pseg.ValuePtr()
+	if pma.internalMappings.IsEmpty() && ar != pseg.Range() {
+		if mf, ok := pma.file.(*pgalloc.MemoryFile); ok && mf.IsAsyncLoading() {
+			perms := pma.maxPerms
+			perms.Execute = false
+			return mf.MapInternalForPMA(pseg.fileRangeOf(ar), perms)
+		}
+	}
+	if err := pseg.getInternalMappingsLocked(); err != nil {
+		return safemem.BlockSeq{}, err
+	}
+	return pma.internalMappings.DropFirst64(uint64(ar.Start - pseg.Start())).TakeFirst64(uint64(ar.Length())), nil
+}
+
 // getInternalMappingsLocked ensures that pseg.ValuePtr().internalMappings is
 // non-empty. The generated iterator identifies a set node and index, not its
 // MemoryManager, so checklocks cannot name the owning mutex.
@@ -1056,7 +1150,11 @@ func (pseg pmaIterator) getInternalMappingsLocked() error {
 		perms := pma.maxPerms
 		// We will never execute application code through an internal mapping.
 		perms.Execute = false
-		ims, err := pma.file.MapInternal(pseg.fileRange(), perms)
+		mapInternal := pma.file.MapInternal
+		if mf, ok := pma.file.(*pgalloc.MemoryFile); ok {
+			mapInternal = mf.MapInternalForPMA
+		}
+		ims, err := mapInternal(pseg.fileRange(), perms)
 		if err != nil {
 			return err
 		}

@@ -23,5 +23,8 @@ go_test(
     size = "small",
     srcs = ["urpc_test.go"],
     embed = [":urpc"],
-    deps = ["//pkg/unet"],
+    deps = [
+        "//pkg/unet",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
 )

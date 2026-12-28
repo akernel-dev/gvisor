@@ -449,6 +449,7 @@ go_test(
         "//pkg/abi",
         "//pkg/abi/linux",
         "//pkg/context",
+        "//pkg/cpuid",
         "//pkg/errors/linuxerr",
         "//pkg/hostarch",
         "//pkg/sentry/arch",

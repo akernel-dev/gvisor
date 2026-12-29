@@ -1,0 +1,32 @@
+pkg/sentry/mm/mm_test.go
+  s_3d0f0e0632d967::t_2ee975bb6ba8c8 58-79
+pkg/sentry/kernel/kernel.go
+  s_3d0f0e0632d967::t_d48875b9dcf0cf 180-181,2425
+pkg/sentry/mm/lifecycle.go
+  s_3d0f0e0632d967::t_e10b44479068f7 34,64-82
+pkg/sentry/mm/mm.go
+  s_3d0f0e0632d967::t_299f2628dfa38a 76,80-83
+pkg/sentry/mm/save_restore.go
+  s_3d0f0e0632d967::t_4aa8a175f5698b 134-141,144-148
+runsc/boot/restore.go
+  s_3d0f0e0632d967::t_5f65f75f2efdbe 39,516-519,579
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "9131317dd1f3f44e5e16fcee15624082d6ac72e1",
+  "prompts": {},
+  "sessions": {
+    "s_3d0f0e0632d967": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a0e6-8e71-7492-9e7f-c2d595865df8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "wanghongtao.wangho <wanghongtao.wangho@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_2ee975bb6ba8c8": 3
+  }
+}

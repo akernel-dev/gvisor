@@ -89,13 +89,34 @@ func TestPageBatch(t *testing.T) {
 	}
 }
 
+// Model a 200 MiB stream using just its offsets. Removing a page range
+// every few runs must not split a dense window into short writes.
+func TestPageBatchLargeStream(t *testing.T) {
+	const p = checkpointPageSize
+	runs := make([]pageRun, 3200)
+	for i := range runs {
+		off := int64(i) * 16 * p
+		runs[i] = pageRun{Out: off, Old: off, Size: 8 * p}
+		if i%32 == 8 {
+			runs[i].Out -= 8 * p
+		}
+	}
+	for len(runs) > 0 {
+		n, gaps := pageBatch(runs, false)
+		if n != 64 || gaps != 63*8*p {
+			t.Fatalf("batch at %d = (%d, %d), want 64 runs and %d packed bytes", runs[0].Out, n, gaps, 63*8*p)
+		}
+		runs = runs[n:]
+	}
+}
+
 func TestPageBatchDensity(t *testing.T) {
 	const p = checkpointPageSize
-	// Eight clean pages, separated by seven eight-page gaps. The first
-	// gap overlaps its destination when unpacked in a single window.
+	// One leading packed page and eight clean pages. Two adjacent
+	// output pages come from non-contiguous locations in the parent.
 	var runs []pageRun
-	for i := int64(0); i < 8; i++ {
-		runs = append(runs, pageRun{Out: 9 * i * p, Old: (7 - i) * p, Size: p})
+	for i, off := range []int64{1, 10, 19, 28, 29, 38, 47, 56} {
+		runs = append(runs, pageRun{Out: off * p, Old: int64(7-i) * p, Size: p})
 	}
 	if n, _ := pageBatch(runs[:7], false); n != 1 {
 		t.Fatalf("batched %d isolated runs", n)
@@ -106,7 +127,7 @@ func TestPageBatchDensity(t *testing.T) {
 	// Adding a long clean suffix must not dilute an eligible prefix.
 	runs = append(runs, pageRun{Out: 65 * p, Old: 8 * p, Size: 512 * p})
 	n, gaps := pageBatch(runs, false)
-	if n != 8 || gaps != 56*p {
+	if n != 8 || gaps != 48*p {
 		t.Fatalf("batch = (%d, %d)", n, gaps)
 	}
 	old := make([]byte, 8*p)
@@ -117,14 +138,15 @@ func TestPageBatchDensity(t *testing.T) {
 	src := testImageFile(t, old)
 	dst := testImageFile(t, nil)
 	c := imageCopier{stats: &copyStats{}}
-	if err := c.writePageBatch(dst, src, testImageFile(t, changes), runs[:n], p, gaps); err != nil {
+	if err := c.writePageBatch(dst, src, testImageFile(t, changes), runs[:n], 0, p, gaps+p); err != nil {
 		t.Fatal(err)
 	}
-	var want []byte
+	want := append([]byte(nil), changes[p:2*p]...)
+	off := 2 * p
 	for i, r := range runs[:n] {
-		if i > 0 {
-			off := p + int64(i-1)*8*p
+		if i > 0 && i != 4 {
 			want = append(want, changes[off:off+8*p]...)
+			off += 8 * p
 		}
 		want = append(want, old[r.Old:r.Old+p]...)
 	}

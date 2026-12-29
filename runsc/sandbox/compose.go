@@ -129,12 +129,14 @@ type pageRun struct {
 	Size int64 `json:"length"`
 }
 
+const maxPageBatch = 4 << 20
+
 // pageBatch selects the longest dense prefix that fits in one window.
 // Keep range copies for isolated runs and sparse changes. Requiring at
 // least one packed byte in eight bounds the bytes rewritten per batch.
 // Callers have already validated both streams and the output ordering.
 func pageBatch(runs []pageRun, sameDevice bool) (n int, gaps int64) {
-	minRuns, maxBytes := 8, int64(4<<20)
+	minRuns, maxBytes := 8, int64(maxPageBatch)
 	if sameDevice {
 		minRuns, maxBytes = 64, 1<<20
 	}
@@ -147,7 +149,10 @@ func pageBatch(runs []pageRun, sameDevice bool) (n int, gaps int64) {
 	var packed int64
 	for i, r := range runs {
 		size := r.Out + r.Size - start
-		if size > maxBytes || (i > 0 && r.Out == end) {
+		// A change in parent offset can leave adjacent output runs.
+		// Allow these inside a mixed window, but skip all-clean prefixes
+		// without repeatedly scanning the same clean pages.
+		if size > maxBytes || (i > 0 && packed == 0 && r.Out == end) {
 			break
 		}
 		packed += r.Out - end
@@ -161,9 +166,9 @@ func pageBatch(runs []pageRun, sameDevice bool) (n int, gaps int64) {
 
 // writePageBatch reads the packed gaps together. Parent offsets can shift
 // within a batch, so read only the inherited bytes at their original offsets.
-func (c *imageCopier) writePageBatch(dst, parent, packed *os.File, runs []pageRun, in, gaps int64) error {
-	first, last := runs[0], runs[len(runs)-1]
-	size := last.Out + last.Size - first.Out
+func (c *imageCopier) writePageBatch(dst, parent, packed *os.File, runs []pageRun, out, in, gaps int64) error {
+	last := runs[len(runs)-1]
+	size := last.Out + last.Size - out
 	if int64(len(c.buf)) < size {
 		c.buf = make([]byte, size)
 	}
@@ -178,7 +183,7 @@ func (c *imageCopier) writePageBatch(dst, parent, packed *os.File, runs []pageRu
 	src := c.copySource(parent)
 	var pos int64
 	for _, r := range runs {
-		off := r.Out - first.Out
+		off := r.Out - out
 		copy(window[pos:off], changes[:off-pos])
 		changes = changes[off-pos:]
 		if _, err := src.ReadAt(window[off:off+r.Size], r.Old); err != nil {
@@ -186,7 +191,7 @@ func (c *imageCopier) writePageBatch(dst, parent, packed *os.File, runs []pageRu
 		}
 		pos = off + r.Size
 	}
-	if _, err := dst.WriteAt(window, first.Out); err != nil {
+	if _, err := dst.WriteAt(window, out); err != nil {
 		return err
 	}
 	c.stats.Buffered += size
@@ -256,19 +261,27 @@ func (c *imageCopier) pages(out string, packed, side *os.File, head *boot.Checkp
 		}
 		var in, out int64
 		for runs := d.Runs; len(runs) > 0; {
-			gap := runs[0].Out - out
-			if err := c.copyAt(dst, packed, out, in, gap); err != nil {
-				return err
-			}
-			in += gap
 			n, gaps := pageBatch(runs, sameDevice)
+			end := runs[n-1].Out + runs[n-1].Size
+			gap := runs[0].Out - out
+			// Include the preceding packed bytes in the same write when
+			// they fit. Keep same-device range copies for these bytes.
+			if n > 1 && !sameDevice && end-out <= maxPageBatch {
+				gaps += gap
+			} else {
+				if err := c.copyAt(dst, packed, out, in, gap); err != nil {
+					return err
+				}
+				in += gap
+				out += gap
+			}
 			if n > 1 {
-				if err := c.writePageBatch(dst, head.Files[0], packed, runs[:n], in, gaps); err != nil {
+				if err := c.writePageBatch(dst, head.Files[0], packed, runs[:n], out, in, gaps); err != nil {
 					return err
 				}
 				in += gaps
 			}
-			out = runs[n-1].Out + runs[n-1].Size
+			out = end
 			runs = runs[n:]
 		}
 		// The trailing private MemoryFiles are packed after the main stream.

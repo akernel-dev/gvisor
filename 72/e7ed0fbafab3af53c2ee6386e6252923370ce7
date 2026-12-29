@@ -1,0 +1,23 @@
+pkg/sentry/pgalloc/memacct_test.go
+  s_3d0f0e0632d967::t_bac0a90a633c36 18-19,25,39,41-44,70-74,93,95-97,100,102-156,162-196,200-202,204-254
+pkg/sentry/pgalloc/pgalloc_64k_test.go
+  s_3d0f0e0632d967::t_fffc82a8267779 276-304,404
+pkg/sentry/pgalloc/pgalloc_test.go
+  s_3d0f0e0632d967::t_2c77581f8d8830 352-391,522-526,529-538,540-562,574-577
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "72e7ed0fbafab3af53c2ee6386e6252923370ce7",
+  "prompts": {},
+  "sessions": {
+    "s_3d0f0e0632d967": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a0e6-8e71-7492-9e7f-c2d595865df8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "wanghongtao.wangho <wanghongtao.wangho@antgroup.com>"
+    }
+  }
+}

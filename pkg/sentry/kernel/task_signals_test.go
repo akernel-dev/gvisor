@@ -19,8 +19,36 @@ import (
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
+
+func TestOOMScoreProtection(t *testing.T) {
+	user := auth.NewAnonymousCredentials()
+	root := auth.NewRootCredentials(user.UserNamespace)
+	var ts TaskSet
+	ts.Root = &PIDNamespace{owner: &ts}
+	tg := &ThreadGroup{signalHandlers: NewSignalHandlers()}
+	tg.pidns = ts.Root
+	tg.pidWithinNS.Store(2)
+	task := &Task{}
+	task.tg = tg
+	tg.tasks.PushBack(task)
+	if err := task.setOOMScoreAdj(-500, user, false); err != nil || task.OOMScoreAdj() != -500 {
+		t.Fatalf("legacy write with OOM disabled failed, err=%v", err)
+	}
+	if err := task.setOOMScoreAdj(-1000, user, true); err != linuxerr.EACCES {
+		t.Fatalf("unprivileged self-protection returned %v", err)
+	}
+	if err := task.setOOMScoreAdj(-1000, root, true); err != nil || tg.SendOOMKill() {
+		t.Fatalf("privileged protection not honored, err=%v", err)
+	}
+	tg.pidWithinNS.Store(1)
+	if err := task.setOOMScoreAdj(0, user, true); err != nil || tg.SendOOMKill() {
+		t.Fatalf("global init not excluded, err=%v", err)
+	}
+}
 
 // TestInitSignalDiscarded verifies the discard rule that keeps a PID namespace's
 // init process alive under Linux SIGNAL_UNKILLABLE semantics

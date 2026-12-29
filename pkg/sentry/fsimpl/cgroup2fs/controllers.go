@@ -136,6 +136,9 @@ func (c *cgroup) newController(cType kernel.Cgroup2Ctrl) controller {
 		memCtrl := &memory{c: c, parent: memParent, id: c.fs.nextMemoryID()}
 		memCtrl.maxBytes.Store(math.MaxInt64)
 		memCtrl.highBytes.Store(math.MaxInt64)
+		if a := c.fs.accounting; a != nil {
+			a.register(memCtrl)
+		}
 		return memCtrl
 	case kernel.Cgroup2PIDs:
 		var pidsParent *pids

@@ -1142,7 +1142,7 @@ func (i *ioData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 	return nil
 }
 
-// oomScoreAdj is a stub of the /proc/<pid>/oom_score_adj file.
+// oomScoreAdj implements the /proc/<pid>/oom_score_adj file.
 //
 // +stateify savable
 type oomScoreAdj struct {
@@ -1185,7 +1185,7 @@ func (o *oomScoreAdj) Write(ctx context.Context, _ *vfs.FileDescription, src use
 	if o.task.ExitState() == kernel.TaskExitDead {
 		return 0, linuxerr.ESRCH
 	}
-	if err := o.task.SetOOMScoreAdj(int32(v)); err != nil {
+	if err := o.task.SetOOMScoreAdj(int32(v), auth.CredentialsFromContext(ctx)); err != nil {
 		return 0, err
 	}
 

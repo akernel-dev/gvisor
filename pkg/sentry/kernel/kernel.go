@@ -1006,6 +1006,10 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 	}
 
 	// Save the kernel state.
+	if k.mf.InSandboxOOMKillerEnabled() {
+		k.saveOOMState()
+		defer k.PopCheckpointState(oomCheckpointKey)
+	}
 	kernelStart := time.Now()
 	// Per-type profiling and formatting run while tasks are paused.
 	if log.IsLogging(log.Debug) {
@@ -1257,6 +1261,9 @@ func (k *Kernel) LoadFrom(ctx context.Context, r io.Reader, asyncMFLoader *Async
 		return err
 	}
 	pgalloc.AdoptRestoreMemoryFile(ctx, k.mf)
+	if err := k.restoreOOMState(); err != nil {
+		return err
+	}
 	log.Infof("Kernel load stats: %s", stats.String())
 	log.Infof("Kernel load took [%s].", time.Since(kernelStart))
 	timeline.Reached("Kernel loaded")
@@ -1370,6 +1377,9 @@ func (k *Kernel) ExtractRootfsUpperLayer(ctx context.Context, r io.Reader, async
 		return err
 	}
 	pgalloc.AdoptRestoreMemoryFile(ctx, k.mf)
+	if err := k.restoreOOMState(); err != nil {
+		return err
+	}
 	log.Infof("Kernel load stats: %s", stats.String())
 	log.Infof("Kernel load took [%s].", time.Since(kernelStart))
 
@@ -1593,7 +1603,19 @@ func (ctx *createProcessContext) getMemoryCgroupID() uint32 {
 			}
 		}
 	}
-	return InvalidCgroupID
+	if !ctx.kernel.mf.InSandboxOOMKillerEnabled() {
+		return InvalidCgroupID
+	}
+	// The executable and its stack are populated before TaskSet.newTask
+	// commits the task's cgroup membership. Mirror its choice of v2 node.
+	if cg := ctx.args.InitialCgroupV2; cg != nil {
+		return cg.MemoryCgroupID()
+	}
+	ns := ctx.args.CgroupNamespace
+	if ns == nil {
+		ns = ctx.kernel.RootCgroupNamespace()
+	}
+	return ns.Root().MemoryCgroupID()
 }
 
 // CreateProcess creates a new task in a new thread group with the given

@@ -292,6 +292,11 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 	// respectively. These are generally bigger than ar, in order to reduce
 	// application page faults (that trap into the sentry) by creating
 	// AddressSpace mappings in advance.
+	//
+	// A speculative charge can fail even when the actual fault fits.
+	// Retry once with the exact range, including for stack COW.
+	limited := memCgID != 0 && mm.mf.InSandboxOOMKillerEnabled()
+	exactOnly := false
 	allocSmallMaskAR := alignedAddrRange(ar, mm.allocSmallAlignShift)
 	allocHugeMaskAR := alignedAddrRange(ar, mm.allocHugeAlignShift)
 	copySmallMaskAR := alignedAddrRange(ar, mm.copySmallAlignShift)
@@ -322,7 +327,9 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					mayHuge := mm.mf.HugepagesEnabled() && !vma.growsDown && !vma.isStack
 					allocAR := optAR.Intersect(allocSmallMaskAR)
 					huge := false
-					if mayHuge {
+					if exactOnly {
+						allocAR = optAR.Intersect(ar)
+					} else if mayHuge {
 						if hugeAR := optAR.Intersect(allocHugeMaskAR); hugeAR.IsHugePageAligned() {
 							allocAR = hugeAR
 							huge = true
@@ -352,11 +359,12 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						}
 					}
 					allocOpts := pgalloc.AllocOpts{
-						Kind:    usage.Anonymous,
-						MemCgID: memCgID,
-						Mode:    pgalloc.AllocateUncommitted,
-						Huge:    huge,
-						Dir:     allocDir,
+						Speculative: limited && !ar.IsSupersetOf(allocAR),
+						Kind:        usage.Anonymous,
+						MemCgID:     memCgID,
+						Mode:        pgalloc.AllocateUncommitted,
+						Huge:        huge,
+						Dir:         allocDir,
 					}
 					// If callerIndirectCommit is true, the caller will commit
 					// every allocated page only if the range they are
@@ -372,6 +380,10 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						}
 					}
 					fr, err := mm.mf.Allocate(uint64(allocAR.Length()), allocOpts)
+					if err == pgalloc.ErrSpeculativeCharge {
+						exactOnly = true
+						continue pmaLoop
+					}
 					if err != nil {
 						return pstart, pgap, err
 					}
@@ -490,7 +502,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						}
 					}
 					var copyAR hostarch.AddrRange
-					if vma.effectivePerms.Execute {
+					if exactOnly || vma.effectivePerms.Execute {
 						// The majority of copy-on-write breaks on executable
 						// pages come from:
 						//
@@ -537,13 +549,18 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					huge := mm.mf.HugepagesEnabled() && copyAR.IsHugePageAligned()
 					reader := safemem.BlockSeqReader{Blocks: mm.internalMappingsLocked(pseg, copyAR)}
 					fr, err := mm.mf.Allocate(uint64(copyAR.Length()), pgalloc.AllocOpts{
-						Kind:       usage.Anonymous,
-						MemCgID:    memCgID,
-						Mode:       pgalloc.AllocateAndWritePopulate,
-						Huge:       huge,
-						Dir:        allocDir,
-						ReaderFunc: reader.ReadToBlocks,
+						Speculative: limited && !ar.IsSupersetOf(copyAR),
+						Kind:        usage.Anonymous,
+						MemCgID:     memCgID,
+						Mode:        pgalloc.AllocateAndWritePopulate,
+						Huge:        huge,
+						Dir:         allocDir,
+						ReaderFunc:  reader.ReadToBlocks,
 					})
+					if err == pgalloc.ErrSpeculativeCharge {
+						exactOnly = true
+						continue pmaLoop
+					}
 					if _, ok := err.(safecopy.BusError); ok {
 						// If we got SIGBUS during the copy, deliver SIGBUS to
 						// userspace (instead of SIGSEGV) if we're breaking

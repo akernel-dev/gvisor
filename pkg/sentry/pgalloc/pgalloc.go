@@ -23,6 +23,7 @@
 package pgalloc
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -35,6 +36,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
+	gerrors "gvisor.dev/gvisor/pkg/errors"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
@@ -47,6 +49,37 @@ import (
 )
 
 const pagesPerHugePage = hostarch.HugePageSize / hostarch.PageSize
+
+// ErrSpeculativeCharge is returned only when a speculative allocation was
+// rejected before reading or writing any data. Retry without optional pages.
+var ErrSpeculativeCharge = errors.New("speculative memory cgroup charge rejected")
+
+// MemoryCgroupLimitError identifies the original charge and the ancestor
+// that rejected it. Never infer the OOM domain from a task's later location.
+type MemoryCgroupLimitError struct {
+	Owner, Domain uint32
+	Bytes         uint64
+}
+
+func (*MemoryCgroupLimitError) Error() string { return "memory cgroup limit exceeded" }
+
+func init() {
+	// Non-faulting allocation paths may propagate this error to userspace.
+	linuxerr.AddErrorUnwrapper(func(err error) (*gerrors.Error, bool) {
+		_, ok := err.(*MemoryCgroupLimitError)
+		return linuxerr.ENOMEM, ok
+	})
+}
+
+// MemoryCgroupAccounting accounts live allocations, independently of host
+// page commitment. Both methods run under MemoryFile.mu and must not block
+// on reclaim, signal delivery, the cgroup tree, or any memory manager lock.
+type MemoryCgroupAccounting interface {
+	// TryCharge returns the rejecting controller's ID, or zero on success.
+	// Rejecting a speculative allocation does not count as a limit event.
+	TryCharge(id uint32, bytes uint64, speculative bool) uint32
+	Uncharge(id uint32, bytes uint64)
+}
 
 // MemoryFile is a memmap.File whose pages may be allocated to arbitrary
 // users.
@@ -181,6 +214,7 @@ type MemoryFile struct {
 	//
 	// All of these fields are protected by mu.
 	memAcct             memAcctSet
+	cgroups             MemoryCgroupAccounting // protected by mu
 	knownCommittedBytes uint64
 	commitSeq           uint64
 	nextCommitScan      time.Time
@@ -395,6 +429,10 @@ type MemoryFileOpts struct {
 	// LazyBase is the immutable source of a sparse local filestore. Ownership
 	// transfers to the returned MemoryFile on success.
 	LazyBase *os.File
+
+	// InSandboxOOMKiller enables synchronous memory cgroup admission for
+	// the primary application MemoryFile.
+	InSandboxOOMKiller bool
 
 	// DelayedEviction controls the extent to which the MemoryFile may delay
 	// eviction of evictable allocations.
@@ -711,6 +749,10 @@ type AllocOpts struct {
 	// Dir indicates the direction in which offsets are allocated.
 	Dir Direction
 
+	// Speculative means the caller will retry a rejected charge without
+	// the optional pages before reporting memory pressure.
+	Speculative bool
+
 	// If ReaderFunc is provided, the allocated memory is filled by calling it
 	// repeatedly until either length bytes are read or a non-nil error is
 	// returned. It returns the allocated memory, truncated down to the nearest
@@ -919,6 +961,21 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange, 
 	return fr, nil
 }
 
+// InSandboxOOMKillerEnabled reports whether allocations are limited by
+// in-sandbox memory cgroups.
+func (f *MemoryFile) InSandboxOOMKillerEnabled() bool {
+	return f.opts.InSandboxOOMKiller
+}
+
+// SetMemoryCgroupAccounting connects the controller during boot or restore,
+// before application tasks run. The controller's counters are checkpointed
+// with the cgroup hierarchy, not rebuilt from host residency information.
+func (f *MemoryFile) SetMemoryCgroupAccounting(cgroups MemoryCgroupAccounting) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cgroups = cgroups
+}
+
 func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.FileRange, err error) {
 	unwaste := &f.unwasteSmall
 	unfree := &f.unfreeSmall
@@ -930,6 +987,16 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	// Charge both new and recycled ranges. DecRef returns the charge as
+	// soon as the last reference disappears, before recycling is possible.
+	if id := alloc.opts.MemCgID; f.cgroups != nil && id != 0 {
+		if domain := f.cgroups.TryCharge(id, alloc.length, alloc.opts.Speculative); domain != 0 {
+			if alloc.opts.Speculative {
+				return memmap.FileRange{}, ErrSpeculativeCharge
+			}
+			return memmap.FileRange{}, &MemoryCgroupLimitError{Owner: id, Domain: domain, Bytes: alloc.length}
+		}
+	}
 	if alloc.willCommit || f.opts.MemoryAccounting != MemoryAccountingCommitted {
 		// Try to recycle waste pages, since this avoids the overhead of
 		// decommitting and then committing them again.
@@ -1005,6 +1072,9 @@ retryFree:
 		// Extend the file to create more chunks.
 		err = f.extendChunksLocked(alloc)
 		if err != nil {
+			if id := alloc.opts.MemCgID; f.cgroups != nil && id != 0 {
+				f.cgroups.Uncharge(id, alloc.length)
+			}
 			return
 		}
 		// Retry the allocation using new chunks.
@@ -1477,6 +1547,9 @@ func (f *MemoryFile) DecRef(fr memmap.FileRange) {
 				// released.
 				f.memAcct.MutateFullRange(wasteFR, func(maseg memAcctIterator) bool {
 					ma := maseg.ValuePtr()
+					if f.cgroups != nil && ma.memCgID != 0 {
+						f.cgroups.Uncharge(ma.memCgID, maseg.Range().Length())
+					}
 					if f.opts.MemoryAccounting.isAccounted(ma.knownCommitted) {
 						usage.MemoryAccounting.Move(maseg.Range().Length(), usage.System, ma.kind, ma.memCgID)
 					}

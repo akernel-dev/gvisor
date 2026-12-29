@@ -446,6 +446,44 @@ func (tg *ThreadGroup) SendSignal(info *linux.SignalInfo) error {
 	return tg.leader.sendSignalLocked(info, true /* group */)
 }
 
+// OOMPending reports whether a killed task may still release its address space.
+func (t *Task) OOMPending() bool {
+	return t.oomPending.Load()
+}
+
+// SendOOMKill sends a privileged SIGKILL if tg is still an eligible OOM
+// victim. It returns true only for a newly initiated group exit. Callers
+// can hold the cgroup membership lock to exclude migrations, so this must
+// not acquire the TaskSet mutex.
+func (tg *ThreadGroup) SendOOMKill() bool {
+	sh := tg.signalLock()
+	defer sh.mu.Unlock()
+	if tg.exiting || tg.oomScoreAdj.Load() == -1000 || (tg.pidns == tg.pidns.Root() && tg.ID() == initTID) {
+		return false
+	}
+	// The leader can have exited with other threads still alive. The signal
+	// mutex stabilizes the task list and serializes with SetOOMScoreAdj.
+	for t := tg.tasks.Front(); t != nil; t = t.Next() {
+		if t.ExitState() != TaskExitNone || t.killedLocked() {
+			continue
+		}
+		// signalLock returned tg's current handler with sh.mu held, as in
+		// SendGroupSignal. SIGKILL sets tg.exiting synchronously.
+		if err := t.sendSignalLocked(SignalInfoPriv(linux.SIGKILL), true /* group */); err != nil || !tg.exiting { // +checklocksignore
+			return false
+		}
+		// exitThreadGroup also takes the signal lock. Threads already
+		// exiting may have finished releasing their address space.
+		for member := tg.tasks.Front(); member != nil; member = member.Next() {
+			if member.ExitState() == TaskExitNone {
+				member.oomPending.Store(true)
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // +checklocks:t.tg.signalHandlers.mu
 func (t *Task) sendSignalLocked(info *linux.SignalInfo, group bool) error {
 	return t.sendSignalTimerLocked(info, group, nil)

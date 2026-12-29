@@ -1,0 +1,89 @@
+pkg/sentry/fsimpl/cgroup2fs/memory_oom_test.go
+  s_3d0f0e0632d967::t_d1910366206f84 46,55,58,70,74,78,108,114,117,122-263,294,302-303,315,317-318,321,325
+  s_3d0f0e0632d967::t_05776569c04bbb 48,79,81-100,118,264,267,295,326
+  s_3d0f0e0632d967::t_c0464c60048077 1-45,47,49-54,56-57,59-69,71-73,75-77,80,101-107,109-113,115-116,119-121,265-266,268-293,296-301,304-314,316,319-320,322-324
+pkg/sentry/fsimpl/cgroup2fs/memory_accounting.go
+  s_3d0f0e0632d967::t_05776569c04bbb 127
+  s_3d0f0e0632d967::t_9a3e1690f29629 1-126,128-250
+pkg/sentry/fsimpl/cgroup2fs/memory_oom.go
+  s_3d0f0e0632d967::t_d1910366206f84 26-96,141-142
+  s_3d0f0e0632d967::t_05776569c04bbb 98,100,113,115,120,122-139,155-156,158,162,165,169,173,177,181,191,194
+  s_3d0f0e0632d967::t_c39d51fb79a68c 1-25,97,99,101-112,114,116-119,121,140,143-154,157,159-161,163-164,166-168,170-172,174-176,178-180,182-190,192-193
+pkg/sentry/fsimpl/cgroup2fs/cgroup.go
+  s_3d0f0e0632d967::t_05776569c04bbb 316-319,700-705,708-709
+  s_3d0f0e0632d967::t_cb042a5bcd55bc 1373,1429,1435-1442,1449-1451
+pkg/sentry/fsutil/file_range_set.go
+  s_3d0f0e0632d967::t_05776569c04bbb 174-176,180-182
+  s_3d0f0e0632d967::t_e4983fc1011239 179
+pkg/sentry/fsimpl/cgroup2fs/memory.go
+  s_3d0f0e0632d967::t_05776569c04bbb 58-62
+  s_3d0f0e0632d967::t_205c8ac1332d2b 41-43,52-57,63-70,102,108-116,121-152,162-185,220-223,253,266-270,310-344,348-350
+pkg/sentry/mm/pma.go
+  s_3d0f0e0632d967::t_05776569c04bbb 295
+  s_3d0f0e0632d967::t_d1910366206f84 296-299,330-332,362-367,384-386,505,553-558,561-563
+  s_3d0f0e0632d967::t_6ef4e5730fc85b 383,552,560
+pkg/sentry/fsimpl/cgroup2fs/BUILD
+  s_3d0f0e0632d967::t_64bbc343a0a558 21-22,43,57-60,64-67,69-71
+pkg/sentry/fsimpl/cgroup2fs/controllers.go
+  s_3d0f0e0632d967::t_821f7a62b2efa9 139-141
+pkg/sentry/fsimpl/cgroup2fs/filesystem.go
+  s_3d0f0e0632d967::t_e710acc8eb3f48 218-221,255-257
+pkg/sentry/fsimpl/cgroup2fs/save_restore.go
+  s_3d0f0e0632d967::t_f960f8ffcc13f3 19-21,24-54
+pkg/sentry/fsimpl/gofer/regular_file.go
+  s_3d0f0e0632d967::t_0fcfc3526dc8c9 869-916
+pkg/sentry/fsimpl/iouringfs/iouringfs.go
+  s_3d0f0e0632d967::t_17792c237526aa 138
+pkg/sentry/fsimpl/proc/task_files.go
+  s_3d0f0e0632d967::t_ef761e10bf7a06 1145,1188
+pkg/sentry/kernel/cgroup2.go
+  s_3d0f0e0632d967::t_4b5abc6775a420 26,120-123,152-160
+pkg/sentry/kernel/kernel.go
+  s_3d0f0e0632d967::t_23376158ab6b15 1009-1012,1264-1266,1380-1382,1606-1618
+pkg/sentry/kernel/kernel_restore.go
+  s_3d0f0e0632d967::t_55faf340a25cf3 34-81
+pkg/sentry/kernel/task.go
+  s_3d0f0e0632d967::t_06b157692338f7 349-352,954-959,963-976
+pkg/sentry/kernel/task_acct.go
+  s_3d0f0e0632d967::t_5773e526c911a1 219-231
+pkg/sentry/kernel/task_clone.go
+  s_3d0f0e0632d967::t_e5c3f75692c586 317-324
+pkg/sentry/kernel/task_exit.go
+  s_3d0f0e0632d967::t_b66c5e6c6211d2 305-308
+pkg/sentry/kernel/task_run.go
+  s_3d0f0e0632d967::t_e29cf5d191e419 21,30,288-305
+pkg/sentry/kernel/task_signals.go
+  s_3d0f0e0632d967::t_b7155872554670 449-486
+pkg/sentry/kernel/task_signals_test.go
+  s_3d0f0e0632d967::t_9a3d86f6b9599f 22-23,27-52
+pkg/sentry/kernel/thread_group.go
+  s_3d0f0e0632d967::t_9d411ab31683c5 265-267,270-273
+pkg/sentry/mm/syscalls.go
+  s_3d0f0e0632d967::t_e67cea08fdb403 164-167
+pkg/sentry/pgalloc/BUILD
+  s_3d0f0e0632d967::t_4989e99b651d0e 172,184
+pkg/sentry/pgalloc/pgalloc.go
+  s_3d0f0e0632d967::t_20e6ff97319aa4 26,39,53-83,217,433-436,752-755,964-978,990-999,1075-1077,1550-1552
+pkg/sentry/pgalloc/reclaim.go
+  s_3d0f0e0632d967::t_056167b73212b1 1-92
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "bde762ee8118daeeecf8d15c92695d3b0dd49e10",
+  "prompts": {},
+  "sessions": {
+    "s_3d0f0e0632d967": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a0e6-8e71-7492-9e7f-c2d595865df8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "wanghongtao.wangho <wanghongtao.wangho@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_05776569c04bbb": 38,
+    "t_d1910366206f84": 3
+  }
+}

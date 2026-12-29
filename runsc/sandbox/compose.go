@@ -86,8 +86,8 @@ func (c *imageCopier) tryRange(dst, src *os.File, out, in, n int64) (int64, erro
 
 // copyAt is called only on distinct regular files with explicit offsets.
 func (c *imageCopier) copyAt(dst, src *os.File, out, in, n int64) error {
-	src = c.copySource(src)
-	done, err := c.tryRange(dst, src, out, in, n)
+	// Only the range operation needs the destination-mount alias.
+	done, err := c.tryRange(dst, c.copySource(src), out, in, n)
 	if err != nil || done == n {
 		return err
 	}
@@ -180,13 +180,12 @@ func (c *imageCopier) writePageBatch(dst, parent, packed *os.File, runs []pageRu
 	if _, err := packed.ReadAt(changes, in); err != nil {
 		return err
 	}
-	src := c.copySource(parent)
 	var pos int64
 	for _, r := range runs {
 		off := r.Out - out
 		copy(window[pos:off], changes[:off-pos])
 		changes = changes[off-pos:]
-		if _, err := src.ReadAt(window[off:off+r.Size], r.Old); err != nil {
+		if _, err := parent.ReadAt(window[off:off+r.Size], r.Old); err != nil {
 			return err
 		}
 		pos = off + r.Size

@@ -187,8 +187,8 @@ func TestComposeFragmentedPages(t *testing.T) {
 	}
 	side := testImageFile(t, raw)
 	input := testImageFile(t, packed)
-	reader := testImageFile(t, nil)
-	parent := testImageFile(t, old)
+	reader := testImageFile(t, old)
+	parent := testImageFile(t, old[:100*p])
 	head := boot.CheckpointHead{Generation: "prev", MainBytes: d.Main, Files: []*os.File{reader}}
 	compose := func(dir string) (*imageManifest, error) {
 		im := &imageManifest{Generation: d.Generation}
@@ -196,13 +196,13 @@ func TestComposeFragmentedPages(t *testing.T) {
 		return im, c.pages(dir, input, side, &head, im, false)
 	}
 	// A failed parent read must not consume the packed stream.
-	if err := parent.Truncate(200 * p); err != nil {
+	if err := reader.Truncate(200 * p); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := compose(t.TempDir()); err == nil {
 		t.Fatal("accepted truncated parent")
 	}
-	if _, err := parent.WriteAt(old, 0); err != nil {
+	if _, err := reader.WriteAt(old, 0); err != nil {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
@@ -455,7 +455,7 @@ func TestStandaloneStopInputs(t *testing.T) {
 		}
 		var replay boot.CheckpointHead
 		defer replay.Close()
-		if err := intent.bind(work, "", sourceSpec{}, &replay); err != nil {
+		if err := intent.bind(work, "", sourceSpec{}, &replay, nil); err != nil {
 			t.Fatal(err)
 		}
 		for i, f := range replay.Files {
@@ -472,7 +472,7 @@ func TestStandaloneStopInputs(t *testing.T) {
 			if err := os.WriteFile(path, make([]byte, 8192), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if err := intent.bind(work, "", sourceSpec{}, &boot.CheckpointHead{}); err == nil {
+			if err := intent.bind(work, "", sourceSpec{}, &boot.CheckpointHead{}, nil); err == nil {
 				t.Fatal("accepted replacement link with same size")
 			}
 		}

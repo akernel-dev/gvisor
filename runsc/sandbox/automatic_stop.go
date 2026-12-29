@@ -184,7 +184,7 @@ func openStopInput(path string, linked *sourceID) (*os.File, error) {
 
 // bind restores the exact sources selected before stopping. It never
 // contacts the Sentry and is not needed once the output is committed.
-func (intent *stopIntent) bind(work, path string, provider sourceSpec, head *boot.CheckpointHead) error {
+func (intent *stopIntent) bind(work, path string, provider sourceSpec, head *boot.CheckpointHead, aliases map[*os.File]*os.File) error {
 	if err := boot.ValidateImageFilestores(intent.Filestores); err != nil {
 		return err
 	}
@@ -212,7 +212,7 @@ func (intent *stopIntent) bind(work, path string, provider sourceSpec, head *boo
 		if len(intent.Sources) != n {
 			return fmt.Errorf("invalid stopping receipt count")
 		}
-		if _, _, err := provider.bind(path, head, intent.Sources); err != nil {
+		if _, err := provider.bind(path, head, intent.Sources, aliases); err != nil {
 			return err
 		}
 	} else if provider.Version != 0 {

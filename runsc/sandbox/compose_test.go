@@ -5,6 +5,7 @@ package sandbox
 
 import (
 	"bytes"
+	"encoding/json"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -55,6 +56,144 @@ func TestComposePages(t *testing.T) {
 	head.Generation = "wrong"
 	if err := c.pages(t.TempDir(), packed, delta, &head, &im, true); err == nil {
 		t.Fatal("accepted wrong generation")
+	}
+}
+
+func TestPageBatch(t *testing.T) {
+	const p = checkpointPageSize
+	runs := make([]pageRun, 200)
+	for i := range runs {
+		off := 2 * int64(i) * p
+		runs[i] = pageRun{Out: off, Old: off + p, Size: p}
+	}
+	check := func(runs []pageRun, want int) {
+		t.Helper()
+		n, gaps := pageBatch(runs, true)
+		if n != want || gaps != int64(want-1)*p {
+			t.Errorf("pageBatch = (%d, %d), want %d runs with one-page gaps", n, gaps, want)
+		}
+	}
+	check(runs, 128) // one bounded window, nonzero translation
+	check(runs[:63], 1)
+	runs[80].Old += p
+	check(runs, 128) // source offsets can change within a window
+	runs[30].Old -= p
+	check(runs, 128)
+	for i := range runs {
+		off := 16 * int64(i) * p
+		runs[i] = pageRun{Out: off, Old: off, Size: 15 * p}
+	}
+	check(runs, 1) // sparse writes
+	if n, _ := pageBatch(runs, false); n != 1 {
+		t.Fatalf("batched %d sparse runs across devices", n)
+	}
+}
+
+func TestPageBatchDensity(t *testing.T) {
+	const p = checkpointPageSize
+	// Eight clean pages, separated by seven eight-page gaps. The first
+	// gap overlaps its destination when unpacked in a single window.
+	var runs []pageRun
+	for i := int64(0); i < 8; i++ {
+		runs = append(runs, pageRun{Out: 9 * i * p, Old: (7 - i) * p, Size: p})
+	}
+	if n, _ := pageBatch(runs[:7], false); n != 1 {
+		t.Fatalf("batched %d isolated runs", n)
+	}
+	if n, _ := pageBatch(runs, true); n != 1 {
+		t.Fatalf("batched %d same-device runs", n)
+	}
+	// Adding a long clean suffix must not dilute an eligible prefix.
+	runs = append(runs, pageRun{Out: 65 * p, Old: 8 * p, Size: 512 * p})
+	n, gaps := pageBatch(runs, false)
+	if n != 8 || gaps != 56*p {
+		t.Fatalf("batch = (%d, %d)", n, gaps)
+	}
+	old := make([]byte, 8*p)
+	changes := make([]byte, gaps+2*p)
+	rng := rand.New(rand.NewSource(777))
+	rng.Read(old)
+	rng.Read(changes)
+	src := testImageFile(t, old)
+	dst := testImageFile(t, nil)
+	c := imageCopier{stats: &copyStats{}}
+	if err := c.writePageBatch(dst, src, testImageFile(t, changes), runs[:n], p, gaps); err != nil {
+		t.Fatal(err)
+	}
+	var want []byte
+	for i, r := range runs[:n] {
+		if i > 0 {
+			off := p + int64(i-1)*8*p
+			want = append(want, changes[off:off+8*p]...)
+		}
+		want = append(want, old[r.Old:r.Old+p]...)
+	}
+	got, err := os.ReadFile(dst.Name())
+	if err != nil || !bytes.Equal(got, want) || len(c.buf) != len(want) {
+		t.Fatalf("incorrect in-place assembly, length %d, buffer %d, error %v", len(got), len(c.buf), err)
+	}
+}
+
+// Exercise both ordinary range copies and dense windows, including a
+// translation change, unequal gaps and a private tail outside the main stream.
+func TestComposeFragmentedPages(t *testing.T) {
+	const p = checkpointPageSize
+	old := make([]byte, 1024*p)
+	want := make([]byte, len(old)+2*p)
+	rng := rand.New(rand.NewSource(269))
+	rng.Read(old)
+	rng.Read(want)
+	d := pageDelta{Generation: "next", Parent: "prev", Main: int64(len(old))}
+	var packed []byte
+	var end int64
+	add := func(out, src, size int64) {
+		d.Runs = append(d.Runs, pageRun{Out: out, Old: src, Size: size})
+		packed = append(packed, want[end:out]...)
+		copy(want[out:out+size], old[src:src+size])
+		end = out + size
+	}
+	add(p, 0, 100*p)
+	for i := int64(0); i < 256; i++ {
+		off := (128 + 3*i) * p
+		add(off, off+(1-i/128)*p, (1+i%2)*p)
+	}
+	add(900*p, 910*p, 100*p)
+	packed = append(packed, want[end:]...)
+	raw, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	side := testImageFile(t, raw)
+	input := testImageFile(t, packed)
+	reader := testImageFile(t, nil)
+	parent := testImageFile(t, old)
+	head := boot.CheckpointHead{Generation: "prev", MainBytes: d.Main, Files: []*os.File{reader}}
+	compose := func(dir string) (*imageManifest, error) {
+		im := &imageManifest{Generation: d.Generation}
+		c := imageCopier{sources: map[*os.File]*os.File{reader: parent}, stats: &im.Stats}
+		return im, c.pages(dir, input, side, &head, im, false)
+	}
+	// A failed parent read must not consume the packed stream.
+	if err := parent.Truncate(200 * p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := compose(t.TempDir()); err == nil {
+		t.Fatal("accepted truncated parent")
+	}
+	if _, err := parent.WriteAt(old, 0); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	im, err := compose(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "pages.img"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) || im.PagesBytes != int64(len(want)) || im.Stats.Captured != int64(len(packed)) || im.Stats.Inherited != int64(len(want)-len(packed)) {
+		t.Fatalf("incorrect page layout or accounting: %+v", im)
 	}
 }
 

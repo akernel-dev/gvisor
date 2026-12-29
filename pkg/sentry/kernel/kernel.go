@@ -177,8 +177,8 @@ type Kernel struct {
 	mf *pgalloc.MemoryFile `state:"nosave"`
 
 	// mmOpts applies to all MemoryManagers running in this Kernel.
-	haveMMOpts bool
-	mmOpts     mm.MemoryManagerOpts
+	haveMMOpts bool                 `state:"nosave"`
+	mmOpts     mm.MemoryManagerOpts `state:"nosave"`
 
 	// See InitKernelArgs for the meaning of these fields.
 	featureSet           cpuid.FeatureSet
@@ -2422,8 +2422,7 @@ func (k *Kernel) MemoryFile() *pgalloc.MemoryFile {
 	return k.mf
 }
 
-// SetMemoryManagerOpts sets Kernel.mmOpts. SetMemoryManagerOpts can only be
-// called before Init.
+// SetMemoryManagerOpts sets the fault policy before Init or LoadFrom.
 func (k *Kernel) SetMemoryManagerOpts(opts mm.MemoryManagerOpts) {
 	k.haveMMOpts = true
 	k.mmOpts = opts

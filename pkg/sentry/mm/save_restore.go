@@ -131,8 +131,21 @@ func (mm *MemoryManager) WriteProtectForDirtyTracking() error {
 	return nil
 }
 
+type restoreOptsKey struct{}
+
+// WithRestoreOpts supplies the destination's allocation policy to restored
+// MemoryManagers. Existing mappings and saved page contents are unaffected.
+func WithRestoreOpts(ctx context.Context, opts MemoryManagerOpts) context.Context {
+	return context.WithValue(ctx, restoreOptsKey{}, opts)
+}
+
 // afterLoad is invoked by stateify.
 func (mm *MemoryManager) afterLoad(ctx goContext.Context) {
+	opts, ok := ctx.Value(restoreOptsKey{}).(MemoryManagerOpts)
+	if !ok {
+		opts = MemoryManagerOpts{FaultAllocAlignShift: hostarch.HugePageShift, FaultCopyAlignShift: hostarch.HugePageShift}
+	}
+	mm.setFaultAlignment(opts)
 	mm.mf = pgalloc.MemoryFileFromContext(ctx)
 	mm.haveASIO = mm.p.SupportsAddressSpaceIO()
 	if mm.users.Load() != 0 {

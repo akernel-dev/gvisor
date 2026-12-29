@@ -55,6 +55,28 @@ func testMemoryManager(ctx context.Context, t *testing.T) *MemoryManager {
 	return testMemoryManagerWithMmapDirection(ctx, t, arch.MmapBottomUp)
 }
 
+func TestRestoreFaultAlignment(t *testing.T) {
+	ctx := contexttest.Context(t)
+	opts := MemoryManagerOpts{FaultAllocAlignShift: 16, FaultCopyAlignShift: 17}
+	fresh, err := NewMemoryManager(platform.FromContext(ctx), pgalloc.MemoryFileFromContext(ctx), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.DecUsers(ctx)
+	// These fields are deliberately absent from the serialized MM.
+	restored := &MemoryManager{p: fresh.p}
+	restored.afterLoad(WithRestoreOpts(ctx, opts))
+	if restored.allocSmallAlignShift != fresh.allocSmallAlignShift || restored.allocHugeAlignShift != fresh.allocHugeAlignShift ||
+		restored.copySmallAlignShift != fresh.copySmallAlignShift || restored.copyHugeAlignShift != fresh.copyHugeAlignShift {
+		t.Error("restored fault alignment differs from new address spaces")
+	}
+	legacy := &MemoryManager{p: fresh.p}
+	legacy.afterLoad(ctx)
+	if legacy.allocSmallAlignShift != hostarch.HugePageShift || legacy.copySmallAlignShift != hostarch.HugePageShift {
+		t.Error("restore without runtime options did not use legacy fault alignment")
+	}
+}
+
 // +checklocksexclude:mm.mappingMu
 func (mm *MemoryManager) realUsageAS() uint64 {
 	mm.mappingMu.RLock()

@@ -73,14 +73,14 @@ type MemoryManager struct {
 	haveASIO bool `state:"nosave"`
 
 	// These control MemoryFile allocation granularity for MAP_PRIVATE
-	// mappings, and are immutable.
+	// mappings. Restore derives them from the current runtime options.
 	//
 	// Invariants: allocSmallAlignShift <= allocHugeAlignShift;
 	// copySmallAlignShift <= copyHugeAlignShift.
-	allocSmallAlignShift uint8
-	allocHugeAlignShift  uint8
-	copySmallAlignShift  uint8
-	copyHugeAlignShift   uint8
+	allocSmallAlignShift uint8 `state:"nosave"`
+	allocHugeAlignShift  uint8 `state:"nosave"`
+	copySmallAlignShift  uint8 `state:"nosave"`
+	copyHugeAlignShift   uint8 `state:"nosave"`
 
 	// layout is the memory layout.
 	//

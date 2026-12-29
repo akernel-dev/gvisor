@@ -31,9 +31,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
 
-// MemoryManagerOpts holds options to NewMemoryManager.
-//
-// +stateify savable
+// MemoryManagerOpts holds runtime options for new and restored MemoryManagers.
 type MemoryManagerOpts struct {
 	// FaultAllocAlignShift is the binary logarithm of the allocation size for
 	// app page faults on private anonymous mappings. Larger values for
@@ -63,20 +61,25 @@ func NewMemoryManager(p platform.Platform, mf *pgalloc.MemoryFile, opts MemoryMa
 	if err != nil {
 		return nil, err
 	}
-	return &MemoryManager{
-		p:                    p,
-		mf:                   mf,
-		allocSmallAlignShift: uint8(max(hostarch.PageShift, opts.FaultAllocAlignShift)),
-		allocHugeAlignShift:  uint8(max(hostarch.HugePageShift, opts.FaultAllocAlignShift)),
-		copySmallAlignShift:  uint8(max(hostarch.PageShift, opts.FaultCopyAlignShift)),
-		copyHugeAlignShift:   uint8(max(hostarch.HugePageShift, opts.FaultCopyAlignShift)),
-		haveASIO:             p.SupportsAddressSpaceIO(),
-		users:                atomicbitops.FromInt32(1),
-		as:                   as,
-		auxv:                 arch.Auxv{},
-		dumpability:          atomicbitops.FromInt32(int32(UserDumpable)),
-		aioManager:           aioManager{contexts: make(map[uint64]*AIOContext)},
-	}, nil
+	mm := &MemoryManager{
+		p:           p,
+		mf:          mf,
+		haveASIO:    p.SupportsAddressSpaceIO(),
+		users:       atomicbitops.FromInt32(1),
+		as:          as,
+		auxv:        arch.Auxv{},
+		dumpability: atomicbitops.FromInt32(int32(UserDumpable)),
+		aioManager:  aioManager{contexts: make(map[uint64]*AIOContext)},
+	}
+	mm.setFaultAlignment(opts)
+	return mm, nil
+}
+
+func (mm *MemoryManager) setFaultAlignment(opts MemoryManagerOpts) {
+	mm.allocSmallAlignShift = uint8(max(hostarch.PageShift, opts.FaultAllocAlignShift))
+	mm.allocHugeAlignShift = uint8(max(hostarch.HugePageShift, opts.FaultAllocAlignShift))
+	mm.copySmallAlignShift = uint8(max(hostarch.PageShift, opts.FaultCopyAlignShift))
+	mm.copyHugeAlignShift = uint8(max(hostarch.HugePageShift, opts.FaultCopyAlignShift))
 }
 
 // SetMmapLayout initializes mm's layout from the given arch.Context64.

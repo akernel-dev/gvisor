@@ -36,6 +36,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/host"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/proc"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/state"
@@ -512,6 +513,10 @@ func (r *restorer) restore(l *Loader) error {
 
 	// Release the kernel and replace it with a new one that will be restored into.
 	oldNvidiaDriverVersion := l.replaceKernel(p, r.mainMF)
+	// Restored address spaces and future execs must use the same policy as
+	// the destination MemoryFile, including when the accounting mode changes.
+	mmOpts := memoryManagerOpts(l.root.conf)
+	l.k.SetMemoryManagerOpts(mmOpts)
 
 	if l.root.conf.ProfileEnable {
 		// pprof.Initialize opens /proc/self/maps, so has to be called before
@@ -571,7 +576,7 @@ func (r *restorer) restore(l *Loader) error {
 	}
 
 	log.Debugf("Restore using mounts: %v", &restoreMnts)
-	ctx := l.k.SupervisorContext()
+	ctx := mm.WithRestoreOpts(l.k.SupervisorContext(), mmOpts)
 	ctxValues := map[any]any{
 		vfs.CtxAdoptedFDs:                 r.adoptedFDs,
 		pgalloc.CtxAdoptedMemoryFiles:     r.adoptedMFs,

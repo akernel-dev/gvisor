@@ -850,7 +850,7 @@ func New(args Args) (*Loader, error) {
 	}
 
 	// Create memory file.
-	mf, err := createMemoryFile(args.Conf.AppHugePages, args.HostTHP, memoryAccountingMode(args.Conf.AppMemoryAccounting))
+	mf, err := createMemoryFile(args.Conf, args.HostTHP)
 	if err != nil {
 		return nil, fmt.Errorf("creating memory file: %w", err)
 	}
@@ -1283,7 +1283,7 @@ func memoryManagerOpts(conf *config.Config) mm.MemoryManagerOpts {
 	return opts
 }
 
-func createMemoryFile(appHugePages bool, hostTHP HostTHP, memAcctMode pgalloc.MemoryAccountingMode) (*pgalloc.MemoryFile, error) {
+func createMemoryFile(conf *config.Config, hostTHP HostTHP) (*pgalloc.MemoryFile, error) {
 	const memfileName = "runsc-memory"
 	memfd, err := memutil.CreateMemFD(memfileName, 0)
 	if err != nil {
@@ -1291,13 +1291,14 @@ func createMemoryFile(appHugePages bool, hostTHP HostTHP, memAcctMode pgalloc.Me
 	}
 	memfile := os.NewFile(uintptr(memfd), memfileName)
 
+	// We can't enable pgalloc.MemoryFileOpts.UseHostMemcgPressure even if
+	// there are memory cgroups specified, because at this point we're already
+	// in a mount namespace in which the relevant cgroupfs is not visible.
 	mfopts := pgalloc.MemoryFileOpts{
-		MemoryAccounting: memAcctMode,
-		// We can't enable pgalloc.MemoryFileOpts.UseHostMemcgPressure even if
-		// there are memory cgroups specified, because at this point we're already
-		// in a mount namespace in which the relevant cgroupfs is not visible.
+		MemoryAccounting:   memoryAccountingMode(conf.AppMemoryAccounting),
+		InSandboxOOMKiller: conf.InSandboxOOMKiller != config.OOMKillerOff,
 	}
-	if appHugePages {
+	if conf.AppHugePages {
 		switch hostTHP.ShmemEnabled {
 		case "":
 			log.Infof("Disabling application huge pages: host shmem_enabled is unknown")
@@ -1833,11 +1834,13 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 			}
 		}
 	}
+	var cgRollback cleanup.Cleanup
 	if l.root.conf.InSandboxCgroup == config.InSandboxCgroupV2 {
 		// Create the container's cgroup and resolve its cgroup namespace
 		// before the container's mounts are set up, so that its
 		// /sys/fs/cgroup mount is rooted per the namespace.
-		cgCleanup, err := l.setupContainerCgroup2(info)
+		defer cgRollback.Clean()
+		cgCleanup, err := l.setupContainerCgroup2(info, &cgRollback)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1870,6 +1873,7 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 	if err != nil {
 		return nil, nil, fmt.Errorf("creating process: %w", err)
 	}
+	cgRollback.Release()
 
 	if program != nil {
 		task := tg.Leader()

@@ -22,8 +22,10 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
@@ -349,5 +351,36 @@ func TestRestoreMemberFilestores(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type limitRecorder struct {
+	kernel.Cgroup2
+	written string
+}
+
+func (r *limitRecorder) WriteControl(_ context.Context, name, val string) error {
+	r.written = name + "=" + val
+	return nil
+}
+
+func TestGuestMemoryLimit(t *testing.T) {
+	for _, tc := range []struct {
+		limit   int64
+		want    string
+		wantErr bool
+	}{
+		{-1, "", false},
+		{0, "", false},
+		{1, "", true},
+		{8 << 20, "memory.max=8388608", false},
+		{1 << 30, "memory.max=1073741824", false},
+	} {
+		var cg limitRecorder
+		spec := &specs.Spec{Linux: &specs.Linux{Resources: &specs.LinuxResources{Memory: &specs.LinuxMemory{Limit: &tc.limit}}}}
+		err := setGuestMemoryLimit(context.Background(), &cg, spec)
+		if (err != nil) != tc.wantErr || cg.written != tc.want {
+			t.Errorf("limit=%d: got %q err=%v, want %q err=%t", tc.limit, cg.written, err, tc.want, tc.wantErr)
+		}
 	}
 }

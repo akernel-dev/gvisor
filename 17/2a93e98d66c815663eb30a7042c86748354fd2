@@ -1,0 +1,48 @@
+pkg/sentry/mm/lifecycle.go
+  s_3d0f0e0632d967::t_a4b3b621b1b25d 34-53,55-61,67-78,175-187
+pkg/sentry/mm/mm_test.go
+  s_3d0f0e0632d967::t_a4b3b621b1b25d 40
+runsc/config/config.go
+  s_3d0f0e0632d967::t_a4b3b621b1b25d 404-411,684-693
+runsc/config/flags.go
+  s_3d0f0e0632d967::t_a4b3b621b1b25d 144-145
+pkg/sentry/fsimpl/testutil/kernel.go
+  s_3d0f0e0632d967::t_a4b3b621b1b25d 148
+pkg/sentry/kernel/task_image.go
+  s_3d0f0e0632d967::t_a4b3b621b1b25d 148
+pkg/hostarch/addr_unsafe.go
+  s_3d0f0e0632d967::t_a4b3b621b1b25d 21-22
+pkg/hostarch/addr.go
+  s_3d0f0e0632d967::t_a4b3b621b1b25d 36-39
+pkg/sentry/mm/mm.go
+  s_3d0f0e0632d967::t_a4b3b621b1b25d 75-84
+pkg/sentry/mm/pma.go
+  s_3d0f0e0632d967::t_a4b3b621b1b25d 290-298,323,326-327,329-332,334-337,344-348,361-372,524-530,681-686,690
+runsc/boot/loader.go
+  s_3d0f0e0632d967::t_a4b3b621b1b25d 40,64,861,1255-1267
+runsc/config/config_test.go
+  s_3d0f0e0632d967::t_a4b3b621b1b25d 475-494
+pkg/sentry/kernel/kernel.go
+  s_3d0f0e0632d967::t_a4b3b621b1b25d 57,179-182,643-647,2425-2429
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "172a93e98d66c815663eb30a7042c86748354fd2",
+  "prompts": {},
+  "sessions": {
+    "s_3d0f0e0632d967": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a0e6-8e71-7492-9e7f-c2d595865df8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "wanghongtao.wangho <wanghongtao.wangho@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_0252507245db7a": 7,
+    "t_259f72f05e1d56": 7,
+    "t_a4b3b621b1b25d": 37
+  }
+}

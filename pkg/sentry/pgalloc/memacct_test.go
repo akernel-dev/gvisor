@@ -15,11 +15,14 @@
 package pgalloc
 
 import (
+	"bytes"
+	"context"
 	"os"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/memutil"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
 
@@ -33,11 +36,13 @@ func newTestNoReleaseMemoryFile(t *testing.T, opts MemoryFileOpts) *MemoryFile {
 		t.Fatalf("memutil.CreateMemFD() failed: %v", err)
 	}
 	file := os.NewFile(uintptr(mfd), "pgalloc-norelease-test")
-	t.Cleanup(func() {
-		_ = file.Close()
-	})
-
 	f := &MemoryFile{opts: opts}
+	t.Cleanup(func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.destroyed = true
+		f.releaserDestroyLocked()
+	})
 	f.initFields()
 	f.file = file
 	return f
@@ -62,8 +67,11 @@ func checkAcctAllocatedBytes(t *testing.T, f *MemoryFile, want uint64) {
 
 func checkAccounting(t *testing.T, f *MemoryFile, before usage.MemoryStats, beforeTotal, deltaTotal uint64, delta usage.MemoryStats) {
 	t.Helper()
-	if got, err := f.TotalUsage(); err != nil || got != deltaTotal {
-		t.Errorf("TotalUsage() = (%d, %v); want (%d, nil)", got, err, deltaTotal)
+	// In committed mode, shmem THP may back more than the touched range.
+	if f.opts.MemoryAccounting == MemoryAccountingAllocated {
+		checkAcctAllocatedBytes(t, f, deltaTotal)
+	} else if got, err := f.TotalUsage(); err != nil || got < deltaTotal || (f.opts.MemoryAccounting == MemoryAccountingDisabled && got != 0) {
+		t.Errorf("TotalUsage() = (%d, %v), accounted %d", got, err, deltaTotal)
 	}
 	got, gotTotal := usage.MemoryAccounting.Copy()
 	want := usage.MemoryStats{
@@ -82,309 +90,167 @@ func checkAccounting(t *testing.T, f *MemoryFile, before usage.MemoryStats, befo
 	}
 }
 
-func TestMemoryAccountingAllocated(t *testing.T) {
-	requireUsageInit(t)
-
-	allocLen := uint64(4 << hostarch.PageShift)
-
-	f := newTestNoReleaseMemoryFile(t, MemoryFileOpts{
-		MemoryAccounting: MemoryAccountingAllocated,
-	})
-
-	before, totalBefore := usage.MemoryAccounting.Copy()
-	cg1Before := usage.MemoryAccounting.TotalPerCg(1)
-	cg2Before := usage.MemoryAccounting.TotalPerCg(2)
-
-	// Under MemoryAccountingAllocated, allocations are accounted immediately.
-	fr1, err := f.Allocate(allocLen, AllocOpts{Kind: usage.Anonymous, MemCgID: 1, Mode: AllocateUncommitted})
-	if err != nil {
-		t.Fatalf("Allocate failed: %v", err)
-	}
-	fr2, err := f.Allocate(allocLen, AllocOpts{Kind: usage.Tmpfs, MemCgID: 2, Mode: AllocateUncommitted})
-	if err != nil {
-		t.Fatalf("Allocate failed: %v", err)
-	}
-	checkAccounting(t, f, before, totalBefore, 2*allocLen, usage.MemoryStats{
-		Anonymous: allocLen,
-		Tmpfs:     allocLen,
-	})
-	if got, want := usage.MemoryAccounting.TotalPerCg(1), cg1Before+allocLen; got != want {
-		t.Errorf("cgroup 1 total = %d; want %d", got, want)
-	}
-	if got, want := usage.MemoryAccounting.TotalPerCg(2), cg2Before+allocLen; got != want {
-		t.Errorf("cgroup 2 total = %d; want %d", got, want)
-	}
-	checkAcctAllocatedBytes(t, f, 2*allocLen)
-
-	// Under MemoryAccountingAllocated, commitment does not affect accounting.
-	f.manuallyZero(fr1)
-	f.manuallyZero(fr2)
-	checkAccounting(t, f, before, totalBefore, 2*allocLen, usage.MemoryStats{
-		Anonymous: allocLen,
-		Tmpfs:     allocLen,
-	})
-	if got, want := usage.MemoryAccounting.TotalPerCg(1), cg1Before+allocLen; got != want {
-		t.Errorf("cgroup 1 total = %d; want %d", got, want)
-	}
-	if got, want := usage.MemoryAccounting.TotalPerCg(2), cg2Before+allocLen; got != want {
-		t.Errorf("cgroup 2 total = %d; want %d", got, want)
-	}
-	if err := f.UpdateUsage(nil); err != nil {
-		t.Fatalf("UpdateUsage failed: %v", err)
-	}
-	checkAccounting(t, f, before, totalBefore, 2*allocLen, usage.MemoryStats{
-		Anonymous: allocLen,
-		Tmpfs:     allocLen,
-	})
-	if got, want := usage.MemoryAccounting.TotalPerCg(1), cg1Before+allocLen; got != want {
-		t.Errorf("cgroup 1 total = %d; want %d", got, want)
-	}
-	if got, want := usage.MemoryAccounting.TotalPerCg(2), cg2Before+allocLen; got != want {
-		t.Errorf("cgroup 2 total = %d; want %d", got, want)
-	}
-	f.Decommit(fr1)
-	f.Decommit(fr2)
-	checkAccounting(t, f, before, totalBefore, 2*allocLen, usage.MemoryStats{
-		Anonymous: allocLen,
-		Tmpfs:     allocLen,
-	})
-	if got, want := usage.MemoryAccounting.TotalPerCg(1), cg1Before+allocLen; got != want {
-		t.Errorf("cgroup 1 total = %d; want %d", got, want)
-	}
-	if got, want := usage.MemoryAccounting.TotalPerCg(2), cg2Before+allocLen; got != want {
-		t.Errorf("cgroup 2 total = %d; want %d", got, want)
-	}
-
-	// Dropping the last reference on fr1 reclassifies it as System.
-	f.DecRef(fr1)
-	checkAccounting(t, f, before, totalBefore, 2*allocLen, usage.MemoryStats{
-		System: allocLen,
-		Tmpfs:  allocLen,
-	})
-	checkAcctAllocatedBytes(t, f, 2*allocLen)
-	if got, want := usage.MemoryAccounting.TotalPerCg(1), cg1Before+allocLen; got != want {
-		t.Errorf("cgroup 1 total = %d; want %d", got, want)
-	}
-
-	// Releasing fr1 stops accounting it entirely.
+func releaseTestRange(f *MemoryFile, fr memmap.FileRange) {
 	f.mu.Lock()
-	f.releaseLocked(fr1, false)
-	f.mu.Unlock()
-	checkAccounting(t, f, before, totalBefore, allocLen, usage.MemoryStats{
-		Tmpfs: allocLen,
-	})
-	checkAcctAllocatedBytes(t, f, allocLen)
-	if got := usage.MemoryAccounting.TotalPerCg(1); got != cg1Before {
-		t.Errorf("cgroup 1 total = %d; want %d", got, cg1Before)
-	}
-
-	// Dropping the last reference on fr2 and releasing it returns accounting
-	// to the baseline.
-	f.DecRef(fr2)
-	checkAccounting(t, f, before, totalBefore, allocLen, usage.MemoryStats{
-		System: allocLen,
-	})
-	checkAcctAllocatedBytes(t, f, allocLen)
-	f.mu.Lock()
-	f.releaseLocked(fr2, false)
-	f.mu.Unlock()
-	checkAccounting(t, f, before, totalBefore, 0, usage.MemoryStats{})
-	checkAcctAllocatedBytes(t, f, 0)
-	if got := usage.MemoryAccounting.TotalPerCg(2); got != cg2Before {
-		t.Errorf("cgroup 2 total = %d; want %d", got, cg2Before)
-	}
+	defer f.mu.Unlock()
+	f.unwasteSmall.InsertRange(fr, unwasteInfo{})
+	f.releaseLocked(fr, false)
 }
 
-func TestMemoryAccountingCommitted(t *testing.T) {
+func TestMemoryAccounting(t *testing.T) {
 	requireUsageInit(t)
-
-	allocLen := uint64(4 << hostarch.PageShift)
-
-	f := newTestNoReleaseMemoryFile(t, MemoryFileOpts{
-		MemoryAccounting: MemoryAccountingCommitted,
-	})
-
-	before, totalBefore := usage.MemoryAccounting.Copy()
-	cg1Before := usage.MemoryAccounting.TotalPerCg(1)
-	cg2Before := usage.MemoryAccounting.TotalPerCg(2)
-
-	// Under MemoryAccountingCommitted, allocations are not accounted
-	// immediately.
-	fr1, err := f.Allocate(allocLen, AllocOpts{Kind: usage.Anonymous, MemCgID: 1, Mode: AllocateUncommitted})
-	if err != nil {
-		t.Fatalf("Allocate failed: %v", err)
-	}
-	defer f.DecRef(fr1)
-	fr2, err := f.Allocate(allocLen, AllocOpts{Kind: usage.Tmpfs, MemCgID: 2, Mode: AllocateUncommitted})
-	if err != nil {
-		t.Fatalf("Allocate failed: %v", err)
-	}
-	defer f.DecRef(fr2)
-	checkAccounting(t, f, before, totalBefore, 0, usage.MemoryStats{})
-	if got := usage.MemoryAccounting.TotalPerCg(1); got != cg1Before {
-		t.Errorf("cgroup 1 total = %d; want %d", got, cg1Before)
-	}
-	if got := usage.MemoryAccounting.TotalPerCg(2); got != cg2Before {
-		t.Errorf("cgroup 2 total = %d; want %d", got, cg2Before)
-	}
-
-	// Under MemoryAccountingCommitted, commitment detected by UpdateUsage is
-	// accounted.
-	f.manuallyZero(fr1)
-	f.manuallyZero(fr2)
-	if err := f.UpdateUsage(nil); err != nil {
-		t.Fatalf("UpdateUsage failed: %v", err)
-	}
-	checkAccounting(t, f, before, totalBefore, 2*allocLen, usage.MemoryStats{
-		Anonymous: allocLen,
-		Tmpfs:     allocLen,
-	})
-	if got, want := usage.MemoryAccounting.TotalPerCg(1), cg1Before+allocLen; got != want {
-		t.Errorf("cgroup 1 total = %d; want %d", got, want)
-	}
-	if got, want := usage.MemoryAccounting.TotalPerCg(2), cg2Before+allocLen; got != want {
-		t.Errorf("cgroup 2 total = %d; want %d", got, want)
-	}
-	f.Decommit(fr1)
-	f.Decommit(fr2)
-	checkAccounting(t, f, before, totalBefore, 0, usage.MemoryStats{})
-	if got := usage.MemoryAccounting.TotalPerCg(1); got != cg1Before {
-		t.Errorf("cgroup 1 total = %d; want %d", got, cg1Before)
-	}
-	if got := usage.MemoryAccounting.TotalPerCg(2); got != cg2Before {
-		t.Errorf("cgroup 2 total = %d; want %d", got, cg2Before)
-	}
-}
-
-func TestMemoryAccountingDisabled(t *testing.T) {
-	requireUsageInit(t)
-
-	allocLen := uint64(4 << hostarch.PageShift)
-
-	f := newTestNoReleaseMemoryFile(t, MemoryFileOpts{
-		MemoryAccounting: MemoryAccountingDisabled,
-	})
-
-	before, totalBefore := usage.MemoryAccounting.Copy()
-	cg1Before := usage.MemoryAccounting.TotalPerCg(1)
-	cg2Before := usage.MemoryAccounting.TotalPerCg(2)
-
-	// Under MemoryAccountingDisabled, allocations are not accounted.
-	fr1, err := f.Allocate(allocLen, AllocOpts{Kind: usage.Anonymous, MemCgID: 1, Mode: AllocateUncommitted})
-	if err != nil {
-		t.Fatalf("Allocate failed: %v", err)
-	}
-	defer f.DecRef(fr1)
-	fr2, err := f.Allocate(allocLen, AllocOpts{Kind: usage.Tmpfs, MemCgID: 2, Mode: AllocateUncommitted})
-	if err != nil {
-		t.Fatalf("Allocate failed: %v", err)
-	}
-	defer f.DecRef(fr2)
-	checkAccounting(t, f, before, totalBefore, 0, usage.MemoryStats{})
-	if got := usage.MemoryAccounting.TotalPerCg(1); got != cg1Before {
-		t.Errorf("cgroup 1 total = %d; want %d", got, cg1Before)
-	}
-	if got := usage.MemoryAccounting.TotalPerCg(2); got != cg2Before {
-		t.Errorf("cgroup 2 total = %d; want %d", got, cg2Before)
-	}
-
-	// Under MemoryAccountingDisabled, commitment is not accounted.
-	f.manuallyZero(fr1)
-	f.manuallyZero(fr2)
-	checkAccounting(t, f, before, totalBefore, 0, usage.MemoryStats{})
-	if got := usage.MemoryAccounting.TotalPerCg(1); got != cg1Before {
-		t.Errorf("cgroup 1 total = %d; want %d", got, cg1Before)
-	}
-	if got := usage.MemoryAccounting.TotalPerCg(2); got != cg2Before {
-		t.Errorf("cgroup 2 total = %d; want %d", got, cg2Before)
-	}
-	if err := f.UpdateUsage(nil); err != nil {
-		t.Fatalf("UpdateUsage failed: %v", err)
-	}
-	checkAccounting(t, f, before, totalBefore, 0, usage.MemoryStats{})
-	if got := usage.MemoryAccounting.TotalPerCg(1); got != cg1Before {
-		t.Errorf("cgroup 1 total = %d; want %d", got, cg1Before)
-	}
-	if got := usage.MemoryAccounting.TotalPerCg(2); got != cg2Before {
-		t.Errorf("cgroup 2 total = %d; want %d", got, cg2Before)
-	}
-	f.Decommit(fr1)
-	f.Decommit(fr2)
-	checkAccounting(t, f, before, totalBefore, 0, usage.MemoryStats{})
-	if got := usage.MemoryAccounting.TotalPerCg(1); got != cg1Before {
-		t.Errorf("cgroup 1 total = %d; want %d", got, cg1Before)
-	}
-	if got := usage.MemoryAccounting.TotalPerCg(2); got != cg2Before {
-		t.Errorf("cgroup 2 total = %d; want %d", got, cg2Before)
+	const size = 4 * hostarch.PageSize
+	for _, tc := range []struct {
+		name               string
+		mode               MemoryAccountingMode
+		immediate, scanned uint64
+	}{
+		{"allocated", MemoryAccountingAllocated, size, size},
+		{"committed", MemoryAccountingCommitted, 0, size},
+		{"disabled", MemoryAccountingDisabled, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTestNoReleaseMemoryFile(t, MemoryFileOpts{MemoryAccounting: tc.mode})
+			before, total := usage.MemoryAccounting.Copy()
+			cg1, cg2 := usage.MemoryAccounting.TotalPerCg(1), usage.MemoryAccounting.TotalPerCg(2)
+			check := func(anon, tmpfs, system, first, second uint64) {
+				t.Helper()
+				checkAccounting(t, f, before, total, anon+tmpfs+system, usage.MemoryStats{
+					Anonymous: anon, Tmpfs: tmpfs, System: system,
+				})
+				if got := usage.MemoryAccounting.TotalPerCg(1); got != cg1+first {
+					t.Errorf("cgroup 1 total = %d, want %d", got, cg1+first)
+				}
+				if got := usage.MemoryAccounting.TotalPerCg(2); got != cg2+second {
+					t.Errorf("cgroup 2 total = %d, want %d", got, cg2+second)
+				}
+			}
+			a, err := f.Allocate(size, AllocOpts{Kind: usage.Anonymous, MemCgID: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, err := f.Allocate(size, AllocOpts{Kind: usage.Tmpfs, MemCgID: 2})
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := tc.immediate
+			check(n, n, 0, n, n)
+			f.manuallyZero(a)
+			f.manuallyZero(b)
+			check(n, n, 0, n, n)
+			if err := f.UpdateUsage(nil); err != nil {
+				t.Fatal(err)
+			}
+			check(tc.scanned, tc.scanned, 0, tc.scanned, tc.scanned)
+			f.Decommit(a)
+			f.Decommit(b)
+			check(n, n, 0, n, n)
+			f.DecRef(a)
+			check(0, n, n, n, n)
+			releaseTestRange(f, a)
+			check(0, n, 0, 0, n)
+			f.DecRef(b)
+			check(0, 0, n, 0, n)
+			releaseTestRange(f, b)
+			check(0, 0, 0, 0, 0)
+		})
 	}
 }
 
 func TestRecyclingMemoryAccounting(t *testing.T) {
 	requireUsageInit(t)
-
-	allocLen := uint64(4 << hostarch.PageShift)
-
-	f := newTestNoReleaseMemoryFile(t, MemoryFileOpts{
-		MemoryAccounting: MemoryAccountingAllocated,
-	})
-
-	before, totalBefore := usage.MemoryAccounting.Copy()
-	cg1Before := usage.MemoryAccounting.TotalPerCg(1)
-	cg2Before := usage.MemoryAccounting.TotalPerCg(2)
-
-	// Allocate a range, then drop the last reference on it to make it waste.
-	fr1, err := f.Allocate(allocLen, AllocOpts{Kind: usage.Anonymous, MemCgID: 1, Mode: AllocateUncommitted})
-	if err != nil {
-		t.Fatalf("Allocate() failed: %v", err)
+	const size = 4 * hostarch.PageSize
+	for _, mode := range []MemoryAccountingMode{MemoryAccountingCommitted, MemoryAccountingAllocated, MemoryAccountingDisabled} {
+		for _, dir := range []Direction{BottomUp, TopDown} {
+			f := newTestNoReleaseMemoryFile(t, MemoryFileOpts{MemoryAccounting: mode})
+			before, total := usage.MemoryAccounting.Copy()
+			cg1, cg2 := usage.MemoryAccounting.TotalPerCg(1), usage.MemoryAccounting.TotalPerCg(2)
+			old, err := f.Allocate(size, AllocOpts{Kind: usage.Anonymous, MemCgID: 1, Dir: dir})
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeTestRange(t, f, old, 0xab)
+			f.DecRef(old)
+			next, err := f.Allocate(size, AllocOpts{Kind: usage.Tmpfs, MemCgID: 2, Dir: dir})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if recycled := old == next; recycled != (mode != MemoryAccountingCommitted) {
+				t.Fatalf("mode %d dir %d: allocated %v after releasing %v", mode, dir, next, old)
+			}
+			if !bytes.Equal(readTestRange(t, f, next), make([]byte, size)) {
+				t.Fatal("reused page contains stale data")
+			}
+			if mode == MemoryAccountingAllocated {
+				checkAccounting(t, f, before, total, size, usage.MemoryStats{Tmpfs: size})
+				if usage.MemoryAccounting.TotalPerCg(1) != cg1 || usage.MemoryAccounting.TotalPerCg(2) != cg2+size {
+					t.Fatal("recycled pages were not transferred to their new owner")
+				}
+			}
+			f.DecRef(next)
+			releaseTestRange(f, next)
+			if old != next {
+				releaseTestRange(f, old)
+			}
+			checkAccounting(t, f, before, total, 0, usage.MemoryStats{})
+		}
 	}
-	f.DecRef(fr1)
-	checkAccounting(t, f, before, totalBefore, allocLen, usage.MemoryStats{
-		System: allocLen,
-	})
-	checkAcctAllocatedBytes(t, f, allocLen)
-
-	// An allocation that may commit recycles the waste pages, reclassifying
-	// them under the new allocation's kind and cgroup.
-	fr2, err := f.Allocate(allocLen, AllocOpts{Kind: usage.Tmpfs, MemCgID: 2, Mode: AllocateCallerIndirectCommit})
-	if err != nil {
-		t.Fatalf("Allocate() failed: %v", err)
-	}
-	if fr2 != fr1 {
-		t.Fatalf("recycled allocation = %v; want %v", fr2, fr1)
-	}
-	checkAccounting(t, f, before, totalBefore, allocLen, usage.MemoryStats{
-		Tmpfs: allocLen,
-	})
-	if got := usage.MemoryAccounting.TotalPerCg(1); got != cg1Before {
-		t.Errorf("cgroup 1 total = %d; want %d", got, cg1Before)
-	}
-	if got := usage.MemoryAccounting.TotalPerCg(2); got != cg2Before+allocLen {
-		t.Errorf("cgroup 2 total = %d; want %d", got, cg2Before+allocLen)
-	}
-	checkAcctAllocatedBytes(t, f, allocLen)
 }
 
-func TestMemoryAccountingAllocatedImportMetadata(t *testing.T) {
+// Both zero and populated ranges count once, even if the input stream ends
+// between them. DiscardRestore must undo exactly the charges it published.
+func TestAllocatedRestoreAccounting(t *testing.T) {
 	requireUsageInit(t)
-
-	allocLen := uint64(4 << hostarch.PageShift)
-
-	f := newTestNoReleaseMemoryFile(t, MemoryFileOpts{
-		MemoryAccounting: MemoryAccountingAllocated,
-	})
-	if _, err := f.Allocate(allocLen, AllocOpts{Kind: usage.Anonymous, MemCgID: 1, Mode: AllocateUncommitted}); err != nil {
-		t.Fatalf("Allocate failed: %v", err)
+	ctx := context.Background()
+	const size = 3 * hostarch.PageSize
+	const id = 1234
+	src := newTestNoReleaseMemoryFile(t, MemoryFileOpts{MemoryAccounting: MemoryAccountingAllocated})
+	fr, err := src.Allocate(size, AllocOpts{Kind: usage.Anonymous, MemCgID: id})
+	if err != nil {
+		t.Fatal(err)
 	}
-	checkAcctAllocatedBytes(t, f, allocLen)
-	f.mu.Lock()
-	pb := f.exportMetadataProto()
-	f.mu.Unlock()
-
-	restored := newTestNoReleaseMemoryFile(t, MemoryFileOpts{
-		MemoryAccounting: MemoryAccountingAllocated,
-	})
-	if err := restored.importMetadataProto(pb); err != nil {
-		t.Fatalf("importMetadataProto failed: %v", err)
+	for _, off := range []uint64{fr.Start, fr.End - hostarch.PageSize} {
+		writeTestRange(t, src, memmap.FileRange{Start: off, End: off + hostarch.PageSize}, 0xab)
 	}
-	checkAcctAllocatedBytes(t, restored, allocLen)
+	var image bytes.Buffer
+	if err := src.SaveTo(ctx, &image, &SaveOpts{ExcludeCommittedZeroPages: true}); err != nil {
+		t.Fatal(err)
+	}
+	src.DecRef(fr)
+	releaseTestRange(src, fr)
+	before := usage.MemoryAccounting.TotalPerCg(id)
+	for _, truncate := range []bool{false, true} {
+		file, err := os.CreateTemp(t.TempDir(), "restore")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dst, err := NewMemoryFile(file, MemoryFileOpts{
+			MemoryAccounting: MemoryAccountingAllocated, DisableIMAWorkAround: true,
+		})
+		if err != nil {
+			file.Close()
+			t.Fatal(err)
+		}
+		data := image.Bytes()
+		if truncate {
+			data = data[:len(data)-1]
+		}
+		err = dst.LoadFrom(ctx, bytes.NewReader(data), &LoadOpts{})
+		if (err != nil) != truncate {
+			t.Errorf("truncate=%t: LoadFrom returned %v", truncate, err)
+		}
+		if !truncate {
+			checkAcctAllocatedBytes(t, dst, size)
+			if dst.knownCommittedBytes != 2*hostarch.PageSize {
+				t.Errorf("committed bytes = %d", dst.knownCommittedBytes)
+			}
+			if got := usage.MemoryAccounting.TotalPerCg(id); got != before+size {
+				t.Errorf("restored charge = %d, want %d", got-before, size)
+			}
+		}
+		dst.DiscardRestore()
+		if got := usage.MemoryAccounting.TotalPerCg(id); got != before {
+			t.Fatalf("truncate=%t: charge after discard = %d, want %d", truncate, got, before)
+		}
+	}
 }

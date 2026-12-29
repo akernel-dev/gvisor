@@ -274,6 +274,35 @@ func TestFindAllocatable64K(t *testing.T) {
 			want:    hugepage,
 		},
 		{
+			name:      "non-recycling bottom-up small allocation skips waste pages",
+			chunkHuge: []bool{false},
+			existing: []existingSegment{
+				{0, page, existingWaste},
+			},
+			length: page,
+			want:   page,
+		},
+		{
+			name:      "non-recycling top-down small allocation skips waste pages",
+			chunkHuge: []bool{false},
+			existing: []existingSegment{
+				{chunkSize - page, chunkSize, existingWaste},
+			},
+			length: page,
+			dir:    TopDown,
+			want:   chunkSize - 2*page,
+		},
+		{
+			name:      "non-recycling bottom-up huge allocation skips waste pages",
+			chunkHuge: []bool{true, true}, // Need 2 chunks
+			existing: []existingSegment{
+				{0, hugepage, existingWaste},
+			},
+			length: hugepage,
+			huge:   true,
+			want:   hugepage,
+		},
+		{
 			name:      "recycling bottom-up small allocation recycles waste pages",
 			chunkHuge: []bool{false},
 			existing: []existingSegment{
@@ -372,7 +401,7 @@ func TestFindAllocatable64K(t *testing.T) {
 			f := &MemoryFile{
 				opts: MemoryFileOpts{
 					ExpectHugepages:  true,
-					MemoryAccounting: MemoryAccountingDisabled,
+					MemoryAccounting: MemoryAccountingCommitted,
 				},
 			}
 			f.initFields()

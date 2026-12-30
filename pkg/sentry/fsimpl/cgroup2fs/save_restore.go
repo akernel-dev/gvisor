@@ -71,6 +71,9 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, _ vfs.CompleteRestore
 // SaveMemoryState implements kernel.Cgroup2FS.SaveMemoryState. Include
 // retired controllers with outstanding charges, even if the directory is gone.
 func (fs *filesystem) SaveMemoryState() any {
+	// Tasks are stopped. Finish publishing max events before serializing
+	// the counters, event file sequences and inotify queues.
+	fs.accounting.notifications.Wait()
 	owners := fs.accounting.owners
 	saved := make(map[*memory]*memoryOOMState, len(owners))
 	for _, m := range owners {

@@ -21,17 +21,23 @@ import (
 	"strings"
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/fsutil"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/usermem"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 const page = hostarch.PageSize
@@ -60,10 +66,18 @@ func memoryTree() (*memoryAccounting, *memory, *memory, *memory) {
 	return a, parent, child(2), child(3)
 }
 
+func (a *memoryAccounting) charge(id uint32, bytes uint64) uint32 {
+	domain, notify := a.TryCharge(id, bytes, false)
+	if notify != nil {
+		notify()
+	}
+	return domain
+}
+
 func TestOOMChargeAndEvents(t *testing.T) {
 	a, p, x, y := memoryTree()
-	if a.TryCharge(x.id, 2*page, false) != 0 || a.TryCharge(x.id, page, false) != x.id ||
-		a.TryCharge(y.id, page, false) != 0 || a.TryCharge(y.id, page, false) != p.id {
+	if a.charge(x.id, 2*page) != 0 || a.charge(x.id, page) != x.id ||
+		a.charge(y.id, page) != 0 || a.charge(y.id, page) != p.id {
 		t.Fatal("leaf and ancestor limits must each reject their own overage")
 	}
 	if a.current(p.id) != 3*page || a.current(y.id) != page {
@@ -82,11 +96,11 @@ func TestOOMChargeAndEvents(t *testing.T) {
 		}
 	}
 	x.detach()
-	if a.TryCharge(x.id, page, false) != x.id || a.current(p.id) != 3*page {
+	if a.charge(x.id, page) != x.id || a.current(p.id) != 3*page {
 		t.Fatal("detaching lost outstanding charges or allowed new ones")
 	}
 	a.Uncharge(x.id, 2*page)
-	if a.owners[x.id] != nil || a.current(p.id) != page || a.TryCharge(y.id, page, false) != 0 {
+	if a.owners[x.id] != nil || a.current(p.id) != page || a.charge(y.id, page) != 0 {
 		t.Fatal("final release did not retire the account or return ancestor budget")
 	}
 }
@@ -94,7 +108,7 @@ func TestOOMChargeAndEvents(t *testing.T) {
 func TestOOMProtectedWait(t *testing.T) {
 	a, _, x, _ := memoryTree()
 	const limit = 2 * page
-	a.TryCharge(x.id, limit, false)
+	a.charge(x.id, limit)
 	for i := 0; i < 4; i++ {
 		x.beginOOM(x, page, limit, false)
 	}
@@ -105,7 +119,7 @@ func TestOOMProtectedWait(t *testing.T) {
 	if x.beginOOM(x, page, limit, false) {
 		t.Fatal("stale OOM after release")
 	}
-	a.TryCharge(x.id, page, false)
+	a.charge(x.id, page)
 	if !x.beginOOM(x, page, limit, false) || !x.beginOOM(x, page, limit, true) {
 		t.Fatal("new pressure or a newly eligible victim was suppressed")
 	}
@@ -117,7 +131,7 @@ func TestOOMConcurrentAdmission(t *testing.T) {
 	results := make(chan bool, requests)
 	for i := 0; i < requests; i++ {
 		id := []uint32{x.id, y.id}[i%2]
-		go func() { results <- a.TryCharge(id, page, false) == 0 }()
+		go func() { results <- a.charge(id, page) == 0 }()
 	}
 	var accepted int
 	for i := 0; i < requests; i++ {
@@ -154,15 +168,84 @@ func newOOMMemoryFile(t *testing.T, a *memoryAccounting) *pgalloc.MemoryFile {
 	return mf
 }
 
+func TestOOMNonFaultMaxNotification(t *testing.T) {
+	a, p, x, _ := memoryTree()
+	mf := newOOMMemoryFile(t, a)
+	ctx := &contexttest.TestContext{Context: context.Background()}
+	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
+	var v vfs.VirtualFilesystem
+	if err := v.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer v.Release(ctx)
+
+	// Mount the child directly so both event files go through eventFile.Open.
+	fs := x.c.fs
+	fs.VFSFilesystem().Init(&v, &FilesystemType{}, fs)
+	defer fs.VFSFilesystem().DecRef(ctx)
+	x.c.InodeAttrs.Init(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), linux.ModeDirectory|0755)
+	x.c.OrderedChildren.Init(kernfs.OrderedChildrenOptions{Writable: true})
+	x.c.populateInterfaceFiles(ctx, x)
+	fs.root = &kernfs.Dentry{}
+	fs.root.InitRoot(&fs.Filesystem, x.c)
+	mnt := v.NewDisconnectedMount(fs.VFSFilesystem(), fs.root.VFSDentry(), &vfs.MountOptions{})
+	defer mnt.DecRef(ctx)
+	root := vfs.MakeVirtualDentry(mnt, mnt.Root())
+	var checks []func(bool)
+	for _, name := range []string{"memory.events", "memory.events.local"} {
+		fd, err := v.OpenAt(ctx, creds, &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse(name)}, &vfs.OpenOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fd.DecRef(ctx)
+		readMax := func(want string) {
+			var buf [256]byte
+			n, err := fd.PRead(ctx, usermem.BytesIOSequence(buf[:]), 0, vfs.ReadOptions{})
+			if err != nil || !bytes.Contains(buf[:n], []byte("\nmax "+want+"\n")) || fd.Readiness(waiter.EventPri) != 0 {
+				t.Fatalf("%s: want max %s and no pending POLLPRI after read, got %q, %v", name, want, buf[:n], err)
+			}
+		}
+		readMax("0")
+		w, ch := waiter.NewChannelEntry(waiter.EventPri)
+		if err := fd.EventRegister(&w); err != nil {
+			t.Fatal(err)
+		}
+		defer fd.EventUnregister(&w)
+		checks = append(checks, func(hit bool) {
+			woke, ready := len(ch) != 0, fd.Readiness(waiter.EventPri) != 0
+			if woke != hit || ready != hit {
+				t.Errorf("%s: wakeup=%t POLLPRI=%t, want both %t", name, woke, ready, hit)
+			}
+			if hit {
+				readMax("1")
+			} else {
+				readMax("0")
+			}
+		})
+	}
+	opts := pgalloc.AllocOpts{MemCgID: x.id, Kind: usage.Anonymous, Speculative: true}
+	if _, err := mf.Allocate(3*page, opts); err != pgalloc.ErrSpeculativeCharge || p.events[memoryMaxHit].Load() != 0 || a.current(p.id) != 0 {
+		t.Fatal("failed preallocation consumed budget or counted a limit event")
+	}
+	a.notifications.Wait()
+	for _, check := range checks {
+		check(false)
+	}
+	opts.Speculative = false
+	_, err := mf.Allocate(3*page, opts)
+	if errno, ok := linuxerr.TranslateError(err); !ok || errno != linuxerr.ENOMEM {
+		t.Fatalf("want ENOMEM outside fault path, got %v", err)
+	}
+	a.notifications.Wait()
+	for _, check := range checks {
+		check(true)
+	}
+}
+
 func TestOOMMemoryFileLastReference(t *testing.T) {
 	a, p, x, y := memoryTree()
 	mf := newOOMMemoryFile(t, a)
 	opts := pgalloc.AllocOpts{MemCgID: x.id, Kind: usage.Anonymous}
-	opts.Speculative = true
-	if _, err := mf.Allocate(3*page, opts); err != pgalloc.ErrSpeculativeCharge || p.events[memoryMaxHit].Load() != 0 || a.current(p.id) != 0 {
-		t.Fatal("failed preallocation consumed budget or counted a limit event")
-	}
-	opts.Speculative = false
 	fr, err := mf.Allocate(2*page, opts)
 	if err != nil {
 		t.Fatal(err)
@@ -195,9 +278,6 @@ func TestOOMMemoryFileLastReference(t *testing.T) {
 	if rejected, ok := err.(*pgalloc.MemoryCgroupLimitError); !ok || rejected.Owner != x.id || rejected.Domain != x.id || rejected.Bytes != page {
 		t.Fatalf("denial: got %v", err)
 	}
-	if errno, ok := linuxerr.TranslateError(err); !ok || errno != linuxerr.ENOMEM {
-		t.Fatalf("want ENOMEM outside fault path, got %v", errno)
-	}
 	mf.DecRef(fr)
 	if a.current(p.id) != 0 {
 		t.Fatal("last reference did not release budget")
@@ -215,8 +295,8 @@ func TestOOMMemoryFileLastReference(t *testing.T) {
 
 func TestOOMStaleChargeDoesNotEscalate(t *testing.T) {
 	a, p, x, y := memoryTree()
-	a.TryCharge(x.id, 2*page, false)
-	a.TryCharge(y.id, page, false)
+	a.charge(x.id, 2*page)
+	a.charge(y.id, page)
 	rejected := &pgalloc.MemoryCgroupLimitError{Owner: x.id, Domain: x.id, Bytes: page}
 	x.maxBytes.Store(3 * page)
 	if a.stillLimited(x, x, page) || !a.stillLimited(x, p, page) {
@@ -229,8 +309,8 @@ func TestOOMStaleChargeDoesNotEscalate(t *testing.T) {
 
 func TestOOMWakeOnRelease(t *testing.T) {
 	a, p, x, y := memoryTree()
-	a.TryCharge(x.id, 2*page, false)
-	a.TryCharge(y.id, page, false)
+	a.charge(x.id, 2*page)
+	a.charge(y.id, page)
 	ch := a.waiter(y, p, page)
 	a.Uncharge(x.id, page)
 	select {

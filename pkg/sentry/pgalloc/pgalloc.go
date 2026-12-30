@@ -76,8 +76,9 @@ func init() {
 // on reclaim, signal delivery, the cgroup tree, or any memory manager lock.
 type MemoryCgroupAccounting interface {
 	// TryCharge returns the rejecting controller's ID, or zero on success.
+	// If non-nil, notify must be called after releasing MemoryFile.mu.
 	// Rejecting a speculative allocation does not count as a limit event.
-	TryCharge(id uint32, bytes uint64, speculative bool) uint32
+	TryCharge(id uint32, bytes uint64, speculative bool) (domain uint32, notify func())
 	Uncharge(id uint32, bytes uint64)
 }
 
@@ -985,18 +986,22 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
 	}
 
 	f.mu.Lock()
-	defer f.mu.Unlock()
 
 	// Charge both new and recycled ranges. DecRef returns the charge as
 	// soon as the last reference disappears, before recycling is possible.
 	if id := alloc.opts.MemCgID; f.cgroups != nil && id != 0 {
-		if domain := f.cgroups.TryCharge(id, alloc.length, alloc.opts.Speculative); domain != 0 {
+		if domain, notify := f.cgroups.TryCharge(id, alloc.length, alloc.opts.Speculative); domain != 0 {
+			f.mu.Unlock()
+			if notify != nil {
+				notify()
+			}
 			if alloc.opts.Speculative {
 				return memmap.FileRange{}, ErrSpeculativeCharge
 			}
 			return memmap.FileRange{}, &MemoryCgroupLimitError{Owner: id, Domain: domain, Bytes: alloc.length}
 		}
 	}
+	defer f.mu.Unlock()
 	if alloc.willCommit || f.opts.MemoryAccounting != MemoryAccountingCommitted {
 		// Try to recycle waste pages, since this avoids the overhead of
 		// decommitting and then committing them again.

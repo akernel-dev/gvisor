@@ -36,6 +36,11 @@ type memoryAccounting struct {
 
 	// Running requests finish before the faulting task can be checkpointed.
 	active map[*memory]struct{} `state:"nosave"`
+
+	// pending coalesces max notifications by limiting controller. While
+	// non-nil, one worker is responsible for draining it. Protected by mu.
+	pending       map[*memory]struct{}
+	notifications sync.WaitGroup
 }
 
 func (a *memoryAccounting) register(m *memory) {
@@ -72,25 +77,55 @@ func (m *memory) limitedBy(bytes uint64) *memory {
 
 // TryCharge implements pgalloc.MemoryCgroupAccounting. Check the entire
 // ancestor chain before updating any counters so rollback is never partial.
-func (a *memoryAccounting) TryCharge(id uint32, bytes uint64, speculative bool) uint32 {
+func (a *memoryAccounting) TryCharge(id uint32, bytes uint64, speculative bool) (uint32, func()) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	m := a.owners[id]
 	if m == nil || m.detached.Load() {
 		// An allocation raced controller removal. Do not silently admit an
 		// unowned page. A fault can retry using the task's updated ID.
-		return id
+		return id, nil
 	}
 	if failed := m.limitedBy(bytes); failed != nil {
-		if !speculative {
-			failed.count(memoryMaxHit)
+		if speculative {
+			return failed.id, nil
 		}
-		return failed.id
+		failed.count(memoryMaxHit)
+		return failed.id, failed.queueMaxEvent
 	}
 	for p := m; p != nil; p = p.parent {
 		p.charged += bytes
 	}
-	return 0
+	return 0, nil
+}
+
+// queueMaxEvent runs after the allocator unlocks, including for callers that
+// return ENOMEM directly. Dispatch asynchronously since Inotify.Read may be
+// holding its event lock across a fault while copying to user memory.
+func (m *memory) queueMaxEvent() {
+	a := m.c.fs.accounting
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.pending == nil {
+		a.pending = make(map[*memory]struct{})
+		a.notifications.Go(a.notifyMaxEvents)
+	}
+	a.pending[m] = struct{}{}
+}
+
+func (a *memoryAccounting) notifyMaxEvents() {
+	a.mu.Lock()
+	for len(a.pending) != 0 {
+		for m := range a.pending {
+			// A new hit during notification must wake readers again.
+			delete(a.pending, m)
+			a.mu.Unlock()
+			m.notify(context.Background())
+			a.mu.Lock()
+		}
+	}
+	a.pending = nil
+	a.mu.Unlock()
 }
 
 // Uncharge implements pgalloc.MemoryCgroupAccounting.
@@ -150,6 +185,7 @@ func (a *memoryAccounting) setLimit(ctx context.Context, m *memory, limit int64,
 		return
 	}
 	m.count(memoryMaxHit)
+	m.notify(ctx)
 	// Several victims may be needed. Bound synchronous teardown time even
 	// when all remaining tasks are protected or shared pages stay pinned.
 	// New charges remain blocked until enough pages have been released.
@@ -193,7 +229,6 @@ func (fs *filesystem) HandleMemoryPressure(t *kernel.Task, failure *pgalloc.Memo
 // resolve serializes overlapping subtrees only. It returns a wait channel
 // if the caller should sleep interruptibly before retrying.
 func (a *memoryAccounting) resolve(ctx context.Context, leaf, domain *memory, bytes uint64) chan struct{} {
-	domain.notify(ctx)
 	a.mu.Lock()
 	for other := range a.active {
 		if domain.c.isDescendantOf(other.c) || other.c.isDescendantOf(domain.c) {

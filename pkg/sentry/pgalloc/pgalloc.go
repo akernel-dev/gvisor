@@ -641,7 +641,7 @@ func (f *MemoryFile) initFields() {
 // The caller must have stopped metadata loading and excluded all users.
 func (f *MemoryFile) DiscardRestore() {
 	// Split filesystem restores may use a separate shared page loader.
-	f.pausePrefetch()
+	f.PausePrefetch()
 	if amfl := f.asyncPageLoad.Load(); amfl != nil {
 		if err := f.AwaitLoadAll(); err != nil {
 			<-amfl.pf.drained

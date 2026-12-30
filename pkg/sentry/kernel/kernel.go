@@ -943,6 +943,12 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 	if opts.MemoryDelta != nil {
 		delta = &pgalloc.MemoryDelta{Generation: opts.MemoryGeneration, Parent: opts.MemoryParent}
 	}
+	if k.mf.InSandboxOOMKillerEnabled() {
+		// A prefetch may hold the last reference to a charged page. Drain
+		// these references before either writer starts so that the saved
+		// cgroup charges and MemoryFile describe the same live pages.
+		defer k.mf.PausePrefetch()()
+	}
 	parallelMFSave := pagesMetadata != nil
 	var (
 		mfSaveWg  sync.WaitGroup

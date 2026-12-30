@@ -274,7 +274,7 @@ func (f *MemoryFile) FreezeToFD(dst *os.File, snapshotID string, transient bool)
 		if snapshotID != "" {
 			return 0, "", nil, fmt.Errorf("extent snapshot requires a lazy filestore origin")
 		}
-		defer f.pausePrefetch()()
+		defer f.PausePrefetch()()
 		if err := f.AwaitLoadAll(); err != nil {
 			return 0, "", nil, fmt.Errorf("loading filestore before snapshot: %w", err)
 		}
@@ -324,11 +324,16 @@ func (f *MemoryFile) ChunkCount() int {
 	return len(f.chunksLoad())
 }
 
-// pausePrefetch prevents speculative reads (including a concurrent PrefetchAll)
-// from changing allocator ownership during a save. Priority reads remain enabled.
-// Save windows for a given MemoryFile are serialized by the caller.
-func (f *MemoryFile) pausePrefetch() func() {
+// PausePrefetch blocks new speculative reads and waits for their temporary
+// page references to be dropped. Priority reads remain enabled. Call the
+// returned function to resume prefetch. Save windows on f must be serialized
+// or nested, as when SaveTo runs within a kernel checkpoint.
+func (f *MemoryFile) PausePrefetch() func() {
 	f.mu.Lock()
+	if f.saving {
+		f.mu.Unlock()
+		return func() {}
+	}
 	f.saving = true
 	f.mu.Unlock()
 	// The loader takes f.mu before adding references, and drops them after
@@ -346,7 +351,7 @@ func (f *MemoryFile) pausePrefetch() func() {
 
 // SaveTo writes f's state to the given stream.
 func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) error {
-	defer f.pausePrefetch()()
+	defer f.PausePrefetch()()
 	var inheritedRuns, cleanZeros []dirtyPageRun
 	if delta := opts.MemoryDelta; delta != nil {
 		if opts.PagesFile == nil || !f.DirtyTrackingEnabled() {

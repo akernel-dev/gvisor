@@ -47,9 +47,9 @@ type memory struct {
 	// highBytes is the memory limit representing the memory.high limit.
 	// +checkatomic
 	highBytes atomicbitops.Int64
-	// oomGroup is the memory.oom.group setting.
+	// Save memory.oom.group separately to keep pre-OOM checkpoints readable.
 	// +checkatomic
-	oomGroup atomicbitops.Bool
+	oomGroup atomicbitops.Bool `state:"nosave"`
 }
 
 // +stateify savable
@@ -65,6 +65,9 @@ type memoryOOMState struct {
 
 	events, localEvents         [memoryEventCount]atomicbitops.Uint64
 	eventsFile, localEventsFile *eventFile
+
+	// Checkpoint copy for compatibility with OOM-enabled snapshots.
+	oomGroup atomicbitops.Bool
 }
 
 // canEnter implements controller.canEnter.
@@ -103,7 +106,7 @@ func (m *memory) interfaceFiles() []interfaceFile {
 		{name: "memory.current", source: &memoryCurrent{m: m}, perm: 0444},
 		{name: "memory.max", source: &memoryMax{m: m}, perm: 0644},
 		{name: "memory.high", source: &memoryHigh{m: m}, perm: 0644},
-		{name: "memory.oom.group", source: &memoryOOMGroup{m: m}, perm: 0644, nsDelegatable: true},
+		m.oomGroupFile(),
 	}
 	if m.c.fs.accounting == nil {
 		return files
@@ -113,6 +116,14 @@ func (m *memory) interfaceFiles() []interfaceFile {
 	return append(files,
 		interfaceFile{name: "memory.events.local", source: &memoryLocalEvents{m: m}, perm: 0444, isEvent: true, onEventCreated: func(f *eventFile) { m.localEventsFile = f }},
 	)
+}
+
+func (m *memory) oomGroupFile() interfaceFile {
+	var src vfs.WritableDynamicBytesSource = &memoryOOMGroup{m: m}
+	if m.c.fs.accounting == nil {
+		src = &passiveOOMGroup{memoryOOMGroup: memoryOOMGroup{m: m}}
+	}
+	return interfaceFile{name: "memory.oom.group", source: src, perm: 0644, nsDelegatable: true, ctrl: m}
 }
 
 // interfaceFileNames implements controller.interfaceFileNames.

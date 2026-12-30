@@ -24,6 +24,8 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
+	"gvisor.dev/gvisor/pkg/sentry/contexttest"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/fsutil"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
@@ -236,6 +238,35 @@ func TestOOMCacheOwnership(t *testing.T) {
 	}
 }
 
+func TestOOMGroupControl(t *testing.T) {
+	ctx := &contexttest.TestContext{Context: context.Background()}
+	const name = "memory.oom.group"
+	for _, enforce := range []bool{false, true} {
+		fs := &filesystem{}
+		c := &cgroup{fs: fs, parent: &cgroup{fs: fs}}
+		c.OrderedChildren.Init(kernfs.OrderedChildrenOptions{Writable: true})
+		m := &memory{c: c, id: 1}
+		if enforce {
+			fs.accounting = &memoryAccounting{owners: make(map[uint32]*memory)}
+			fs.accounting.register(m)
+		}
+		c.populateInterfaceFiles(ctx, m)
+		if got, err := c.ReadControl(ctx, name); err != nil || got != "0\n" {
+			t.Fatalf("enforce=%t: default = %q, %v", enforce, got, err)
+		}
+		if err := c.WriteControl(ctx, name, "1"); err != nil {
+			t.Fatalf("enforce=%t: write: %v", enforce, err)
+		}
+		if got, err := c.ReadControl(ctx, name); err != nil || got != "1\n" {
+			t.Fatalf("enforce=%t: readback = %q, %v", enforce, got, err)
+		}
+		c.removeInterfaceFiles(ctx, m)
+		if _, err := c.ReadControl(ctx, name); err == nil {
+			t.Fatalf("enforce=%t: control survived removal", enforce)
+		}
+	}
+}
+
 func TestOOMGroupBoundary(t *testing.T) {
 	_, p, x, _ := memoryTree()
 	p.oomGroup.Store(true)
@@ -312,6 +343,7 @@ func TestOOMRestoreRetiredOwner(t *testing.T) {
 	fs.accounting = nil
 	for _, m := range []*memory{p, x, y} {
 		m.memoryOOMState = nil
+		m.oomGroup.Store(false)
 	}
 	if err := fs.RestoreMemoryState(mf, saved); err != nil {
 		t.Fatal(err)

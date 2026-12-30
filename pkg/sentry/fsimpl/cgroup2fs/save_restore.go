@@ -15,11 +15,58 @@
 package cgroup2fs
 
 import (
-	"context"
+	goContext "context"
 	"fmt"
 
+	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
+
+// Without OOM enforcement there is no saved memoryOOMState. Store the bit
+// with its control file, keeping both legacy controller layouts unchanged.
+//
+// +stateify savable
+type passiveOOMGroup struct {
+	memoryOOMGroup
+	enabled bool
+}
+
+func (g *passiveOOMGroup) beforeSave() { g.enabled = g.m.oomGroup.Load() }
+
+func (g *passiveOOMGroup) afterLoad(goContext.Context) { g.m.oomGroup.Store(g.enabled) }
+
+// PrepareSave implements vfs.FilesystemImplSaveRestoreExtension.PrepareSave.
+func (*filesystem) PrepareSave(context.Context) error { return nil }
+
+// BeforeResume implements vfs.FilesystemImplSaveRestoreExtension.BeforeResume.
+func (*filesystem) BeforeResume(context.Context) {}
+
+// CompleteRestore adds the missing file to directories saved before
+// memory.oom.group was available with enforcement disabled.
+func (fs *filesystem) CompleteRestore(ctx context.Context, _ vfs.CompleteRestoreOptions) error {
+	if fs.accounting != nil {
+		return nil
+	}
+	fs.treeMu.Lock()
+	defer fs.treeMu.Unlock()
+	var err error
+	fs.root.Inode().(*cgroup).walkSubtreeLocked(func(c *cgroup) bool {
+		m, ok := c.ctrls[kernel.Cgroup2Memory].(*memory) // +checklocksforce: fs.treeMu is locked
+		if !ok || err != nil {
+			return false
+		}
+		if inode, lookupErr := c.OrderedChildren.Lookup(ctx, "memory.oom.group"); lookupErr == nil {
+			inode.DecRef(ctx)
+		} else {
+			def := m.oomGroupFile()
+			err = c.OrderedChildren.Insert(def.name, fs.newInode(ctx, c.UID(), c.GID(), c, def))
+		}
+		return true
+	})
+	return err
+}
 
 // SaveMemoryState implements kernel.Cgroup2FS.SaveMemoryState. Include
 // retired controllers with outstanding charges, even if the directory is gone.
@@ -27,6 +74,7 @@ func (fs *filesystem) SaveMemoryState() any {
 	owners := fs.accounting.owners
 	saved := make(map[*memory]*memoryOOMState, len(owners))
 	for _, m := range owners {
+		m.memoryOOMState.oomGroup.Store(m.oomGroup.Load())
 		saved[m] = m.memoryOOMState
 	}
 	return saved
@@ -45,6 +93,7 @@ func (fs *filesystem) RestoreMemoryState(mf *pgalloc.MemoryFile, saved any) erro
 			return fmt.Errorf("invalid memory cgroup checkpoint owner")
 		}
 		m.memoryOOMState = s
+		m.oomGroup.Store(s.oomGroup.Load())
 		a.owners[m.id] = m
 	}
 	fs.accounting = a
@@ -58,6 +107,6 @@ func (c *cgroup) saveClosestCtrls() *ctrlSet {
 }
 
 // loadClosestCtrls is called by stateify.
-func (c *cgroup) loadClosestCtrls(ctx context.Context, set *ctrlSet) {
+func (c *cgroup) loadClosestCtrls(ctx goContext.Context, set *ctrlSet) {
 	c.closestCtrls.Store(set)
 }

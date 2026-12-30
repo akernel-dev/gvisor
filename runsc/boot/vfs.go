@@ -1491,7 +1491,18 @@ func (l *Loader) setupContainerCgroup2(info *containerInfo, rollback *cleanup.Cl
 		}
 		if guestOOM {
 			rollback.Add(func() {
-				if err := l.k.VFS().RmdirAt(ctx, creds, &pop); err != nil {
+				// kernfs checks mount points during rmdir. Before global init
+				// exists, supply a temporary namespace rooted at the internal
+				// cgroup mount. NewMountNamespaceFrom consumes both references.
+				mns := l.k.GlobalInitMountNamespace()
+				if mns == nil || !mns.TryIncRef() {
+					fs := root.Mount().Filesystem()
+					fs.IncRef()
+					root.Dentry().IncRef()
+					mns = l.k.VFS().NewMountNamespaceFrom(ctx, creds, fs, root.Dentry(), &vfs.MountOptions{}, nil, true /* anon */)
+				}
+				defer mns.DecRef(ctx)
+				if err := l.k.VFS().RmdirAt(vfs.WithMountNamespace(ctx, mns), creds, &pop); err != nil {
 					log.Warningf("Removing cgroup for failed container %q: %v", info.cid, err)
 				}
 			})

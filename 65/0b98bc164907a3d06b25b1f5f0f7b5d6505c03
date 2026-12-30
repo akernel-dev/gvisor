@@ -1,0 +1,34 @@
+runsc/boot/vfs.go
+  s_3d0f0e0632d967::t_5c40c9ef2495f3 1494-1505
+runsc/boot/BUILD
+  s_3d0f0e0632d967::t_92c9f6a688ead1 189
+  s_3d0f0e0632d967::t_3dbcf0482cd23a 185,214
+runsc/boot/loader_test.go
+  s_3d0f0e0632d967::t_0eefc8823e137b 34,38,61,1402-1447,1449-1453,1459-1460
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "650b98bc164907a3d06b25b1f5f0f7b5d6505c03",
+  "prompts": {},
+  "sessions": {
+    "s_3d0f0e0632d967": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a0e6-8e71-7492-9e7f-c2d595865df8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "wanghongtao.wangho <wanghongtao.wangho@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_09da615aa2edfb": 3,
+    "t_1b5f0fd200d89e": 57,
+    "t_254628c1cffc9d": 56,
+    "t_5c40c9ef2495f3": 3,
+    "t_92c9f6a688ead1": 3,
+    "t_b6a13f16e8c829": 56,
+    "t_d36ea96e97043c": 3,
+    "t_e1f98b80a709f4": 56
+  }
+}

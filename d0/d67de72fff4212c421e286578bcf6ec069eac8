@@ -1,0 +1,28 @@
+runsc/boot/vfs_test.go
+  s_3d0f0e0632d967::t_27718a385e8885 375
+  s_3d0f0e0632d967::t_d96a6b230d589b 357-369
+  s_3d0f0e0632d967::t_1889404affefda 370-372
+  s_3d0f0e0632d967::t_d463fbd31841de 356,373-374,376-378
+runsc/specutils/specutils.go
+  s_3d0f0e0632d967::t_672ab8beb5250b 76-80,1162,1181
+runsc/boot/vfs.go
+  s_3d0f0e0632d967::t_672ab8beb5250b 19,1423-1434,1436,1440,1443,1445,1472-1478,1510-1511
+runsc/config/flags.go
+  s_3d0f0e0632d967::t_672ab8beb5250b 170
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "d0d67de72fff4212c421e286578bcf6ec069eac8",
+  "prompts": {},
+  "sessions": {
+    "s_3d0f0e0632d967": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a0e6-8e71-7492-9e7f-c2d595865df8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": null
+    }
+  }
+}

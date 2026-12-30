@@ -66,98 +66,58 @@ func TestPageBatch(t *testing.T) {
 		off := 2 * int64(i) * p
 		runs[i] = pageRun{Out: off, Old: off + p, Size: p}
 	}
-	check := func(runs []pageRun, want int) {
-		t.Helper()
-		n, gaps := pageBatch(runs, true)
-		if n != want || gaps != int64(want-1)*p {
-			t.Errorf("pageBatch = (%d, %d), want %d runs with one-page gaps", n, gaps, want)
-		}
+	if n := pageBatch(runs); n != 65 {
+		t.Fatalf("one-page gaps: got %d runs, want 65", n)
 	}
-	check(runs, 128) // one bounded window, nonzero translation
-	check(runs[:63], 1)
-	runs[80].Old += p
-	check(runs, 128) // source offsets can change within a window
-	runs[30].Old -= p
-	check(runs, 128)
 	for i := range runs {
-		off := 16 * int64(i) * p
-		runs[i] = pageRun{Out: off, Old: off, Size: 15 * p}
+		runs[i].Size = 2 * p
 	}
-	check(runs, 1) // sparse writes
-	if n, _ := pageBatch(runs, false); n != 1 {
-		t.Fatalf("batched %d sparse runs across devices", n)
+	if n := pageBatch(runs); n != 128 {
+		t.Fatalf("adjacent runs: got %d, want 128", n)
+	}
+	for _, tc := range []struct {
+		out, old int64
+		want     int
+	}{
+		{65, 66, 2}, // exactly 256 KiB of overwritten data
+		{66, 67, 1}, // over budget
+		{2, 2, 1},   // insertion
+		{1, 3, 1},   // deletion
+		{2, 0, 1},   // backwards in parent
+	} {
+		r := []pageRun{{0, p, p}, {tc.out * p, tc.old * p, p}}
+		if n := pageBatch(r); n != tc.want {
+			t.Errorf("pageBatch(%v) = %d, want %d", r, n, tc.want)
+		}
 	}
 }
 
-// Model a 200 MiB stream using just its offsets. Removing a page range
-// every few runs must not split a dense window into short writes.
-func TestPageBatchLargeStream(t *testing.T) {
+func TestInheritPagesShortCopy(t *testing.T) {
 	const p = checkpointPageSize
-	runs := make([]pageRun, 3200)
-	for i := range runs {
-		off := int64(i) * 16 * p
-		runs[i] = pageRun{Out: off, Old: off, Size: 8 * p}
-		if i%32 == 8 {
-			runs[i].Out -= 8 * p
+	old := bytes.Repeat([]byte{7}, 5*p)
+	reader := testImageFile(t, old)
+	runs := []pageRun{{0, p, p}, {3 * p, 4 * p, p}}
+	for _, prefix := range []int{0, p / 2, 2 * p, 3*p + p/2} {
+		alias := testImageFile(t, old[:p+prefix])
+		dst := testImageFile(t, nil)
+		stats := &copyStats{}
+		c := imageCopier{sources: map[*os.File]*os.File{reader: alias}, stats: stats}
+		if err := c.inheritPages(dst, reader, runs); err != nil {
+			t.Fatal(err)
 		}
-	}
-	for len(runs) > 0 {
-		n, gaps := pageBatch(runs, false)
-		if n != 64 || gaps != 63*8*p {
-			t.Fatalf("batch at %d = (%d, %d), want 64 runs and %d packed bytes", runs[0].Out, n, gaps, 63*8*p)
+		got, err := os.ReadFile(dst.Name())
+		if err != nil || len(got) != 4*p || !bytes.Equal(got[:p], old[p:2*p]) || !bytes.Equal(got[3*p:], old[4*p:]) {
+			t.Fatalf("prefix %d: invalid inherited data, err %v", prefix, err)
 		}
-		runs = runs[n:]
+		// A filesystem without range copying can return zero for every prefix.
+		n := stats.RangeCopied
+		if want := 2*p - min(n, p) - max(n-3*p, 0); stats.Buffered != want {
+			t.Errorf("range copied %d, buffered %d, want %d", n, stats.Buffered, want)
+		}
 	}
 }
 
-func TestPageBatchDensity(t *testing.T) {
-	const p = checkpointPageSize
-	// One leading packed page and eight clean pages. Two adjacent
-	// output pages come from non-contiguous locations in the parent.
-	var runs []pageRun
-	for i, off := range []int64{1, 10, 19, 28, 29, 38, 47, 56} {
-		runs = append(runs, pageRun{Out: off * p, Old: int64(7-i) * p, Size: p})
-	}
-	if n, _ := pageBatch(runs[:7], false); n != 1 {
-		t.Fatalf("batched %d isolated runs", n)
-	}
-	if n, _ := pageBatch(runs, true); n != 1 {
-		t.Fatalf("batched %d same-device runs", n)
-	}
-	// Adding a long clean suffix must not dilute an eligible prefix.
-	runs = append(runs, pageRun{Out: 65 * p, Old: 8 * p, Size: 512 * p})
-	n, gaps := pageBatch(runs, false)
-	if n != 8 || gaps != 48*p {
-		t.Fatalf("batch = (%d, %d)", n, gaps)
-	}
-	old := make([]byte, 8*p)
-	changes := make([]byte, gaps+2*p)
-	rng := rand.New(rand.NewSource(777))
-	rng.Read(old)
-	rng.Read(changes)
-	src := testImageFile(t, old)
-	dst := testImageFile(t, nil)
-	c := imageCopier{stats: &copyStats{}}
-	if err := c.writePageBatch(dst, src, testImageFile(t, changes), runs[:n], 0, p, gaps+p); err != nil {
-		t.Fatal(err)
-	}
-	want := append([]byte(nil), changes[p:2*p]...)
-	off := 2 * p
-	for i, r := range runs[:n] {
-		if i > 0 && i != 4 {
-			want = append(want, changes[off:off+8*p]...)
-			off += 8 * p
-		}
-		want = append(want, old[r.Old:r.Old+p]...)
-	}
-	got, err := os.ReadFile(dst.Name())
-	if err != nil || !bytes.Equal(got, want) || len(c.buf) != len(want) {
-		t.Fatalf("incorrect in-place assembly, length %d, buffer %d, error %v", len(got), len(c.buf), err)
-	}
-}
-
-// Exercise both ordinary range copies and dense windows, including a
-// translation change, unequal gaps and a private tail outside the main stream.
+// Exercise translation changes, unequal gaps and a private tail.
 func TestComposeFragmentedPages(t *testing.T) {
 	const p = checkpointPageSize
 	old := make([]byte, 1024*p)

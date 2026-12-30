@@ -1,0 +1,25 @@
+pkg/sentry/kernel/kernel.go
+  s_3d0f0e0632d967::t_26bc6bc3620ded 946-951
+pkg/sentry/pgalloc/save_restore.go
+  s_3d0f0e0632d967::t_26bc6bc3620ded 277,327-331,333-336,354
+pkg/sentry/pgalloc/pgalloc.go
+  s_3d0f0e0632d967::t_26bc6bc3620ded 644
+pkg/sentry/pgalloc/save_restore_external_test.go
+  s_3d0f0e0632d967::t_56cc01827d40fe 196-197,199-200,237,239-245,248,250-254,270-278
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "8a23869a4fa2b9024489e19923b367be08f25a21",
+  "prompts": {},
+  "sessions": {
+    "s_3d0f0e0632d967": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a0e6-8e71-7492-9e7f-c2d595865df8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "wanghongtao.wangho <wanghongtao.wangho@antgroup.com>"
+    }
+  }
+}

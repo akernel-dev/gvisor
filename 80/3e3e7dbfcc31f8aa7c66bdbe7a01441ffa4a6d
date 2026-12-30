@@ -1,0 +1,25 @@
+pkg/sentry/fsimpl/cgroup2fs/memory.go
+  s_3d0f0e0632d967::t_0ba0d5795bcdc0 57-59
+pkg/sentry/fsimpl/cgroup2fs/memory_oom_test.go
+  s_3d0f0e0632d967::t_0ba0d5795bcdc0 20,31,39-47,157-183
+  s_3d0f0e0632d967::t_5304502b463377 184
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "803e3e7dbfcc31f8aa7c66bdbe7a01441ffa4a6d",
+  "prompts": {},
+  "sessions": {
+    "s_3d0f0e0632d967": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a0e6-8e71-7492-9e7f-c2d595865df8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "wanghongtao.wangho <wanghongtao.wangho@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_0ba0d5795bcdc0": 53
+  }
+}

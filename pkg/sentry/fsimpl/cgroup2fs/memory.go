@@ -54,7 +54,9 @@ type memory struct {
 
 // +stateify savable
 type memoryOOMState struct {
-	// charged includes descendants and is protected by memoryAccounting.mu.
+	// charged covers live allocations in this subtree for limit enforcement.
+	// memory.current reports usage statistics, including host file mappings.
+	// Protected by memoryAccounting.mu.
 	charged uint64
 	// changed is shared by waiters on this limit. Protected by
 	// memoryAccounting.mu. Task sleeps are interrupted before checkpoint.
@@ -227,10 +229,6 @@ func getUsage(k *kernel.Kernel, memCgIDs map[uint32]struct{}) uint64 {
 
 // Generate implements vfs.DynamicBytesSource.Generate.
 func (mc *memoryCurrent) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	if a := mc.m.c.fs.accounting; a != nil {
-		fmt.Fprintf(buf, "%d\n", a.current(mc.m.id))
-		return nil
-	}
 	k := kernel.KernelFromContext(ctx)
 
 	memCgIDs := make(map[uint32]struct{})

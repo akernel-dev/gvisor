@@ -17,6 +17,7 @@ package cgroup2fs
 import (
 	"bytes"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -27,12 +28,22 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/fsutil"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
 
 const page = hostarch.PageSize
+
+func (a *memoryAccounting) current(id uint32) uint64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if m := a.owners[id]; m != nil {
+		return m.charged
+	}
+	return 0
+}
 
 func memoryTree() (*memoryAccounting, *memory, *memory, *memory) {
 	a := &memoryAccounting{owners: make(map[uint32]*memory)}
@@ -156,6 +167,25 @@ func TestOOMMemoryFileLastReference(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	// Host mappings contribute to both usage reports but consume no quota.
+	var k kernel.Kernel
+	k.SetMemoryFile(mf)
+	ctx := k.SupervisorContext()
+	p.c.fs.treeMu.Lock()
+	p.c.children = map[*cgroup]struct{}{x.c: {}}
+	x.c.ctrls[kernel.Cgroup2Memory] = x // +checklocksforce: same filesystem as p
+	p.c.fs.treeMu.Unlock()
+	usage.MemoryAccounting.Inc(page, usage.Mapped, x.id)
+	defer usage.MemoryAccounting.Dec(page, usage.Mapped, x.id)
+	var buf bytes.Buffer
+	if err := (&memoryCurrent{m: x}).Generate(ctx, &buf); err != nil {
+		t.Fatal(err)
+	}
+	if root, err := p.c.ReadControl(ctx, "memory.current"); err != nil || root != buf.String() || root != strconv.Itoa(3*page)+"\n" {
+		t.Fatalf("memory.current: leaf=%q root=%q err=%v, want three pages", buf.String(), root, err)
+	}
+
 	mf.IncRef(fr, y.id)
 	mf.DecRef(fr)
 	if a.current(y.id) != 0 || a.current(x.id) != 2*page {

@@ -56,15 +56,6 @@ func (a *memoryAccounting) retire(m *memory) {
 	}
 }
 
-func (a *memoryAccounting) current(id uint32) uint64 {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if m := a.owners[id]; m != nil {
-		return m.charged
-	}
-	return 0
-}
-
 // limitedBy returns the first controller that would reject this charge.
 // Preconditions: memoryAccounting.mu is held.
 func (m *memory) limitedBy(bytes uint64) *memory {

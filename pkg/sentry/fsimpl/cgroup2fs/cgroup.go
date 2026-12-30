@@ -1446,9 +1446,6 @@ func (c *cgroup) ReadControl(ctx context.Context, name string) (string, error) {
 	// The true root cgroup does not expose memory.current as a file, but
 	// external queries of the root's usage are still answered here.
 	if c.parent == nil && name == "memory.current" {
-		if a := c.fs.accounting; a != nil {
-			return fmt.Sprintf("%d\n", a.current(c.MemoryCgroupID())), nil
-		}
 		memCgIDs := make(map[uint32]struct{})
 		c.fs.treeMu.RLock()
 		collectMemCgIDs(c, memCgIDs)

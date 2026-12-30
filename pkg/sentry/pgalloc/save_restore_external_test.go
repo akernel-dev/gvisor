@@ -193,10 +193,11 @@ func (r *blockedPagesReader) ReadAt(p []byte, off int64) (int, error) {
 
 func TestTrackedSavePrefetchBarrier(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		huge, fail bool
+		name               string
+		huge, fail, nested bool
 	}{
-		{"small", false, false}, {"huge", true, false}, {"lateError", false, true},
+		{name: "small"}, {name: "huge", huge: true}, {name: "lateError", fail: true},
+		{name: "nested", nested: true}, {name: "nestedLateError", nested: true, fail: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -233,17 +234,24 @@ func TestTrackedSavePrefetchBarrier(t *testing.T) {
 			}
 			delta := MemoryDelta{Generation: "G1", Parent: "G0"}
 			result := make(chan error, 1)
+			var resume func()
 			go func() {
+				if tc.nested {
+					// Kernel.SaveTo must see no temporary owners when it saves OOM charges.
+					resume = live.PausePrefetch()
+					if !live.HasUniqueRef(fr) {
+						t.Error("prefetch reference survived the outer barrier")
+					}
+				}
 				result <- live.SaveTo(ctx, &next, &SaveOpts{PagesFile: writer, MemoryDelta: &delta, SkipColdPages: true})
 			}()
-			deadline := time.After(5 * time.Second)
-			for {
+			saving := func() bool {
 				live.mu.Lock()
-				saving := live.saving
-				live.mu.Unlock()
-				if saving {
-					break
-				}
+				defer live.mu.Unlock()
+				return live.saving
+			}
+			deadline := time.After(5 * time.Second)
+			for !saving() {
 				select {
 				case err := <-result:
 					close(gate.resume)
@@ -259,6 +267,15 @@ func TestTrackedSavePrefetchBarrier(t *testing.T) {
 			loader.PrefetchAll()
 			close(gate.resume)
 			err = <-result
+			if tc.nested {
+				if !saving() {
+					t.Error("inner save resumed prefetch before the outer save finished")
+				}
+				resume()
+			}
+			if saving() {
+				t.Error("prefetch still paused after save")
+			}
 			writer.MemoryFilesDone()
 			if writeErr := <-written; writeErr != nil {
 				t.Fatal(writeErr)
@@ -501,11 +518,11 @@ func newTestMemoryFile(t *testing.T, path string, adopt bool) *MemoryFile {
 		t.Fatalf("opening %q: %v", path, err)
 	}
 	mf, err := NewMemoryFile(f, MemoryFileOpts{
-		DelayedEviction:         DelayedEvictionManual,
-		DisableIMAWorkAround:    true,
-		DisableMemoryAccounting: true,
-		DecommitOnDestroy:       false,
-		AdoptExistingFile:       adopt,
+		DelayedEviction:      DelayedEvictionManual,
+		DisableIMAWorkAround: true,
+		MemoryAccounting:     MemoryAccountingDisabled,
+		DecommitOnDestroy:    false,
+		AdoptExistingFile:    adopt,
 	})
 	if err != nil {
 		t.Fatalf("NewMemoryFile(%q): %v", path, err)
@@ -826,10 +843,10 @@ func newTestMemoryFileDecommit(t *testing.T, path string, decommit bool) *Memory
 		t.Fatalf("opening %q: %v", path, err)
 	}
 	mf, err := NewMemoryFile(f, MemoryFileOpts{
-		DelayedEviction:         DelayedEvictionManual,
-		DisableIMAWorkAround:    true,
-		DisableMemoryAccounting: true,
-		DecommitOnDestroy:       decommit,
+		DelayedEviction:      DelayedEvictionManual,
+		DisableIMAWorkAround: true,
+		MemoryAccounting:     MemoryAccountingDisabled,
+		DecommitOnDestroy:    decommit,
 	})
 	if err != nil {
 		t.Fatalf("NewMemoryFile(%q): %v", path, err)

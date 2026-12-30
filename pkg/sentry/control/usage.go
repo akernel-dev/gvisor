@@ -23,6 +23,7 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/sentry/fsmetric"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/urpc"
 )
@@ -72,6 +73,9 @@ func (u *Usage) UsageFD(opts *MemoryUsageFileOpts, out *MemoryUsageFile) error {
 	}
 
 	mf := u.Kernel.MemoryFile()
+	if mf.Options().MemoryAccounting != pgalloc.MemoryAccountingCommitted {
+		return fmt.Errorf("application memory accounting is not based on committed pages in backing file")
+	}
 	*out = MemoryUsageFile{
 		FilePayload: urpc.FilePayload{
 			Files: []*os.File{

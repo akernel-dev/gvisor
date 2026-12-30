@@ -171,8 +171,15 @@ func (s *FileRangeSet) Fill(ctx context.Context, required, optional memmap.Mappa
 		if !hostarch.IsHugePageAligned(gr.Start) || !hostarch.IsHugePageAligned(gr.End) {
 			opts.Huge = false
 		}
+		// Keep read-ahead when it fits. A rejected precharge happens before
+		// ReaderFunc is called, so it is safe to retry just the required pages.
+		opts.Speculative = mf.InSandboxOOMKillerEnabled() && !required.IsSupersetOf(gr)
 		fr, err := mf.Allocate(gr.Length(), opts)
 		opts.Huge = wantHuge
+		if err == pgalloc.ErrSpeculativeCharge {
+			optional = required
+			continue
+		}
 
 		// Store anything we managed to read into the cache.
 		if done := fr.Length(); done != 0 {

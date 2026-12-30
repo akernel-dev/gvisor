@@ -26,6 +26,30 @@ import (
 	"gvisor.dev/gvisor/runsc/flag"
 )
 
+func TestInSandboxOOMKiller(t *testing.T) {
+	for _, tc := range []struct {
+		args  []string
+		want  OOMKillerMode
+		valid bool
+	}{
+		{nil, OOMKillerOff, true},
+		{[]string{"--app-memory-accounting=allocated", "--in-sandbox-cgroup=v2"}, OOMKillerOff, true},
+		{[]string{"--in-sandbox-oom-killer=cgroup", "--in-sandbox-cgroup=v2"}, OOMKillerOff, false},
+		{[]string{"--in-sandbox-oom-killer=cgroup", "--app-memory-accounting=allocated"}, OOMKillerOff, false},
+		{[]string{"--in-sandbox-oom-killer=cgroup", "--in-sandbox-cgroup=v2", "--app-memory-accounting=allocated"}, OOMKillerCgroup, true},
+	} {
+		flags := flag.NewFlagSet("test", flag.ContinueOnError)
+		RegisterFlags(flags)
+		if err := flags.Parse(tc.args); err != nil {
+			t.Fatal(err)
+		}
+		c, err := NewFromFlags(flags)
+		if (err == nil) != tc.valid || err == nil && c.InSandboxOOMKiller != tc.want {
+			t.Errorf("args=%v: got config=%v err=%v, want valid=%t mode=%v", tc.args, c, err, tc.valid, tc.want)
+		}
+	}
+}
+
 func TestCheckpointMode(t *testing.T) {
 	for _, mode := range []string{"", "full", "incremental", "auto", "reflink"} {
 		flags := flag.NewFlagSet("test", flag.ContinueOnError)
@@ -433,6 +457,16 @@ func TestInvalidFlags(t *testing.T) {
 			value: "LEGACY_DEPRECATED_SLOW_EMBEDDED_FALLBACK",
 			error: "the embedded sidecar fallback has been removed",
 		},
+		{
+			name:  "in-sandbox-oom-killer",
+			value: "agent",
+			error: "invalid in-sandbox-oom-killer",
+		},
+		{
+			name:  "app-memory-accounting",
+			value: "invalid",
+			error: "invalid memory accounting mode",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testFlags := flag.NewFlagSet("test", flag.ContinueOnError)
@@ -471,6 +505,26 @@ func TestValidationFail(t *testing.T) {
 				"qdisc-tbf-burst": "4294967296",
 			},
 			error: "qdisc-tbf-burst must be <=",
+		},
+		{
+			name:  "fault-alloc-align-shift:below-min",
+			flags: map[string]string{"fault-alloc-align-shift": "-2"},
+			error: "fault-alloc-align-shift must be in the range",
+		},
+		{
+			name:  "fault-copy-align-shift:below-min",
+			flags: map[string]string{"fault-copy-align-shift": "-2"},
+			error: "fault-copy-align-shift must be in the range",
+		},
+		{
+			name:  "fault-alloc-align-shift:above-max",
+			flags: map[string]string{"fault-alloc-align-shift": fmt.Sprint(hostarch.AddrBits)},
+			error: "fault-alloc-align-shift must be in the range",
+		},
+		{
+			name:  "fault-copy-align-shift:above-max",
+			flags: map[string]string{"fault-copy-align-shift": fmt.Sprint(hostarch.AddrBits)},
+			error: "fault-copy-align-shift must be in the range",
 		},
 		{
 			name: "qdisc-tbf-without-rate",

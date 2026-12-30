@@ -31,6 +31,54 @@ import (
 	"gvisor.dev/gvisor/pkg/timing"
 )
 
+// Keep OOM-only data out of existing object layouts. When enforcement is
+// off, checkpoints predating the feature contain all necessary state.
+const oomCheckpointKey = "memory-cgroup-oom"
+
+// +stateify savable
+type oomCheckpoint struct {
+	controllers any
+	pending     []*Task
+	minAdj      map[*ThreadGroup]int32
+}
+
+// saveOOMState runs with all tasks quiesced.
+func (k *Kernel) saveOOMState() {
+	s := &oomCheckpoint{
+		controllers: k.Cgroup2FS().SaveMemoryState(),
+		minAdj:      make(map[*ThreadGroup]int32),
+	}
+	for _, t := range k.TaskSet().Root.Tasks() {
+		if t.OOMPending() {
+			s.pending = append(s.pending, t)
+		}
+		if adj := t.tg.oomScoreAdjMin; adj != 0 {
+			s.minAdj[t.tg] = adj
+		}
+	}
+	k.AddStateToCheckpoint(oomCheckpointKey, s)
+}
+
+// restoreOOMState runs after state.Load has resolved the object graph and
+// before starting any tasks or processing new memory charges.
+func (k *Kernel) restoreOOMState() error {
+	v := k.PopCheckpointState(oomCheckpointKey)
+	if v == nil && !k.mf.InSandboxOOMKillerEnabled() {
+		return nil
+	}
+	s, ok := v.(*oomCheckpoint)
+	if !ok || s == nil || !k.mf.InSandboxOOMKillerEnabled() {
+		return fmt.Errorf("checkpoint OOM state does not match runtime configuration")
+	}
+	for _, t := range s.pending {
+		t.oomPending.Store(true)
+	}
+	for tg, adj := range s.minAdj {
+		tg.oomScoreAdjMin = adj
+	}
+	return k.Cgroup2FS().RestoreMemoryState(k.mf, s.controllers)
+}
+
 // Saver is an interface for saving the kernel.
 type Saver interface {
 	SaveAsync() error

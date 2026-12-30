@@ -42,8 +42,8 @@ func newHugeMemoryFile(t *testing.T) *pgalloc.MemoryFile {
 		t.Fatal(err)
 	}
 	mf, err := pgalloc.NewMemoryFile(os.NewFile(uintptr(fd), "demand"), pgalloc.MemoryFileOpts{
-		DisableMemoryAccounting: true,
-		ExpectHugepages:         true,
+		MemoryAccounting: pgalloc.MemoryAccountingDisabled,
+		ExpectHugepages:  true,
 	})
 	if err != nil {
 		t.Fatal(err)

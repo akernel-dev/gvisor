@@ -16,6 +16,7 @@ package boot
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -35,6 +36,7 @@ import (
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/fsutil"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/rdma"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
@@ -776,7 +778,7 @@ func (c *containerMounter) configureOverlay(ctx context.Context, conf *config.Co
 	if filestoreFD != nil {
 		// Create memory file for disk-backed overlays.
 		resourceID := checkpoint.ResourceID{ContainerName: c.containerName, Path: dst}
-		mf, _, err := createPrivateMemoryFile(filestoreFD.ReleaseToFile("overlay-filestore"), resourceID, c.containerID, c.l.fsRestore, false /* adopt */, nil)
+		mf, _, err := createPrivateMemoryFile(conf.AppMemoryAccounting, filestoreFD.ReleaseToFile("overlay-filestore"), resourceID, c.containerID, c.l.fsRestore, false /* adopt */, nil)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to create memory file for overlay: %v", err)
 		}
@@ -1113,7 +1115,7 @@ func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo,
 		}
 		if m.filestoreFD != nil {
 			resourceID := checkpoint.ResourceID{ContainerName: containerName, Path: m.mount.Destination}
-			mf, _, err := createPrivateMemoryFile(m.filestoreFD.ReleaseToFile("tmpfs-filestore"), resourceID, containerID, fsr, false /* adopt */, nil)
+			mf, _, err := createPrivateMemoryFile(conf.AppMemoryAccounting, m.filestoreFD.ReleaseToFile("tmpfs-filestore"), resourceID, containerID, fsr, false /* adopt */, nil)
 			if err != nil {
 				return "", nil, fmt.Errorf("failed to create memory file for tmpfs: %w", err)
 			}
@@ -1234,7 +1236,7 @@ func parseKeyValue(s string) (string, string, bool) {
 //   - A boolean indicating if the memory file was successfully loaded
 //     (restored) from the checkpoint.
 //   - An error if creation or restoration failed.
-func createPrivateMemoryFile(file *os.File, resourceID checkpoint.ResourceID, cid string, fsr *fsRestore, adopt bool, lazyBase *os.File) (*pgalloc.MemoryFile, bool, error) {
+func createPrivateMemoryFile(accounting config.AppMemoryAccounting, file *os.File, resourceID checkpoint.ResourceID, cid string, fsr *fsRestore, adopt bool, lazyBase *os.File) (*pgalloc.MemoryFile, bool, error) {
 	cleanFile := cleanup.Make(func() { file.Close() })
 	defer cleanFile.Clean()
 	baseCleanup := cleanup.Make(func() {
@@ -1267,6 +1269,11 @@ func createPrivateMemoryFile(file *os.File, resourceID checkpoint.ResourceID, ci
 		// be truncated by NewMemoryFile().
 		AdoptExistingFile: adopt,
 		LazyBase:          lazyBase,
+	}
+	// Preserve the existing committed-mode reports. In allocated mode,
+	// private disk-backed files are host page cache, not app allocations.
+	if accounting == config.AppMemoryAccountingAllocated {
+		mfOpts.MemoryAccounting = pgalloc.MemoryAccountingDisabled
 	}
 	mf, err := pgalloc.NewMemoryFile(file, mfOpts)
 	if err != nil {
@@ -1393,6 +1400,9 @@ func (c *containerMounter) getSharedMount(ctx context.Context, spec *specs.Spec,
 //
 // +checklocks:l.mu
 func (l *Loader) setupCgroup2() error {
+	if l.cgroup2Mount != nil {
+		return nil
+	}
 	cg2Mount, err := cgroup2fs.InitHierarchy(l.k.SupervisorContext(), l.k)
 	if err != nil {
 		return err
@@ -1410,12 +1420,39 @@ func specHasCgroupMount(spec *specs.Spec) bool {
 	return false
 }
 
+// guestMemoryLimit returns the initial guest memory.max, or zero to leave
+// it unlimited. Validate before creating the cgroup. Restore keeps the
+// checkpointed value, including any changes made after creation.
+func guestMemoryLimit(spec *specs.Spec) (int64, error) {
+	if raw, ok := spec.Annotations[specutils.AnnotationGuestMemoryLimit]; ok {
+		limit, err := strconv.ParseUint(raw, 10, 63)
+		// memory.max uses MaxInt64 to represent "max".
+		if err != nil || limit < hostarch.PageSize || limit == math.MaxInt64 {
+			return 0, fmt.Errorf("invalid %s %q: expected a finite byte limit of at least one page", specutils.AnnotationGuestMemoryLimit, raw)
+		}
+		return int64(limit), nil
+	}
+	if spec.Linux == nil || spec.Linux.Resources == nil {
+		return 0, nil
+	}
+	mem := spec.Linux.Resources.Memory
+	if mem == nil || mem.Limit == nil || *mem.Limit <= 0 {
+		return 0, nil
+	}
+	if *mem.Limit < hostarch.PageSize {
+		return 0, fmt.Errorf("OCI memory limit %d is smaller than a guest page", *mem.Limit)
+	}
+	return *mem.Limit, nil
+}
+
 // setupContainerCgroup2 sets up the container's cgroup2 state: it creates
 // the per-container cgroup "/<cid>", sets it as the container's initial
 // cgroup, and resolves the container's cgroup namespace from its spec,
 // mirroring PID namespace policy: no spec entry means the root namespace, a
 // matching path joins that container's namespace, and anything else gets a
-// new namespace rooted at "/<cid>".
+// new namespace rooted at "/<cid>". With guest OOM enforcement each container
+// gets a cgroup even without a cgroup mount, and defaults to a private namespace
+// so nsdelegate protects the container's memory.max from guest writes.
 //
 // The returned cleanup releases the references that keep the container's
 // cgroup and cgroup namespace alive until CreateProcess takes its own;
@@ -1423,7 +1460,7 @@ func specHasCgroupMount(spec *specs.Spec) bool {
 // created, or once creation has failed.
 //
 // +checklocks:l.mu
-func (l *Loader) setupContainerCgroup2(info *containerInfo) (func(), error) {
+func (l *Loader) setupContainerCgroup2(info *containerInfo, rollback *cleanup.Cleanup) (func(), error) {
 	ctx := l.k.SupervisorContext()
 	creds := auth.NewRootCredentials(l.k.RootUserNamespace())
 	var (
@@ -1431,18 +1468,44 @@ func (l *Loader) setupContainerCgroup2(info *containerInfo) (func(), error) {
 		vd vfs.VirtualDentry
 	)
 
-	if specHasCgroupMount(info.spec) {
+	guestOOM := l.root.conf.InSandboxOOMKiller != config.OOMKillerOff
+	var limit int64
+	if guestOOM {
+		var err error
+		if limit, err = guestMemoryLimit(info.spec); err != nil {
+			return nil, fmt.Errorf("container %q: %w", info.cid, err)
+		}
+	}
+	if guestOOM || specHasCgroupMount(info.spec) {
 		root := vfs.MakeVirtualDentry(l.cgroup2Mount, l.cgroup2Mount.Root())
 		pop := vfs.PathOperation{
 			Root:  root,
 			Start: root,
 			Path:  fspath.Parse(info.cid),
 		}
-		// EEXIST is tolerated to allow container ID reuse after a destroy that
-		// could not remove the cgroup.
+		// Normally tolerate a stale directory left after a failed removal.
+		// With enforcement, never change the limit of a pre-existing subtree.
 		if err := l.k.VFS().MkdirAt(ctx, creds, &pop, &vfs.MkdirOptions{Mode: 0755}); err != nil &&
-			!linuxerr.Equals(linuxerr.EEXIST, err) {
+			(guestOOM || !linuxerr.Equals(linuxerr.EEXIST, err)) {
 			return nil, fmt.Errorf("creating container cgroup %q: %w", info.cid, err)
+		}
+		if guestOOM {
+			rollback.Add(func() {
+				// kernfs checks mount points during rmdir. Before global init
+				// exists, supply a temporary namespace rooted at the internal
+				// cgroup mount. NewMountNamespaceFrom consumes both references.
+				mns := l.k.GlobalInitMountNamespace()
+				if mns == nil || !mns.TryIncRef() {
+					fs := root.Mount().Filesystem()
+					fs.IncRef()
+					root.Dentry().IncRef()
+					mns = l.k.VFS().NewMountNamespaceFrom(ctx, creds, fs, root.Dentry(), &vfs.MountOptions{}, nil, true /* anon */)
+				}
+				defer mns.DecRef(ctx)
+				if err := l.k.VFS().RmdirAt(vfs.WithMountNamespace(ctx, mns), creds, &pop); err != nil {
+					log.Warningf("Removing cgroup for failed container %q: %v", info.cid, err)
+				}
+			})
 		}
 		var err error
 		vd, err = l.k.VFS().GetDentryAt(ctx, creds, &pop, &vfs.GetDentryOptions{})
@@ -1455,6 +1518,12 @@ func (l *Loader) setupContainerCgroup2(info *containerInfo) (func(), error) {
 			vd.DecRef(ctx)
 			return nil, fmt.Errorf("container cgroup %q is not a cgroup", info.cid)
 		}
+		if limit > 0 {
+			if err := cg.WriteControl(ctx, "memory.max", strconv.FormatInt(limit, 10)); err != nil {
+				vd.DecRef(ctx)
+				return nil, fmt.Errorf("setting guest memory.max for container %q: %w", info.cid, err)
+			}
+		}
 		info.procArgs.InitialCgroupV2 = cg
 	} else {
 		// No cgroup mount in the spec, no per-container cgroup.
@@ -1462,7 +1531,7 @@ func (l *Loader) setupContainerCgroup2(info *containerInfo) (func(), error) {
 	}
 
 	ns, ok := specutils.GetNS(specs.CgroupNamespace, info.spec)
-	if !ok {
+	if !ok && !guestOOM {
 		// No namespace entry in the spec: stay in the root namespace.
 		return func() {
 			if vd.Ok() {
@@ -1866,7 +1935,7 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts, conf *co
 			base = c.goferFilestoreFDs.removeAsFD().ReleaseToFile("filestore-baseline")
 		}
 		adopt := conf.FilestoreAdoptDir != "" && base == nil
-		mf, loaded, err := createPrivateMemoryFile(local, rootKey, c.containerID, c.l.fsRestore, adopt, base)
+		mf, loaded, err := createPrivateMemoryFile(conf.AppMemoryAccounting, local, rootKey, c.containerID, c.l.fsRestore, adopt, base)
 		if err != nil {
 			return fmt.Errorf("failed to create private memory file for mount rootfs: %w", err)
 		}
@@ -1904,7 +1973,7 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts, conf *co
 			restoreMnts.fdmap[key] = submount.goferFD.Release()
 		}
 		if submount.filestoreFD != nil {
-			mf, loaded, err := createPrivateMemoryFile(submount.filestoreFD.ReleaseToFile("overlay-filestore"), key, c.containerID, c.l.fsRestore, conf.FilestoreAdoptDir != "", bases.take(key))
+			mf, loaded, err := createPrivateMemoryFile(conf.AppMemoryAccounting, submount.filestoreFD.ReleaseToFile("overlay-filestore"), key, c.containerID, c.l.fsRestore, conf.FilestoreAdoptDir != "", bases.take(key))
 			if err != nil {
 				return fmt.Errorf("failed to create private memory file for mount %q: %w", submount.mount.Destination, err)
 			}

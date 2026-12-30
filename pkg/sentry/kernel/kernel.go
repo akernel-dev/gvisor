@@ -54,6 +54,7 @@ import (
 	"gvisor.dev/gvisor/pkg/eventchannel"
 	"gvisor.dev/gvisor/pkg/fdnotifier"
 	"gvisor.dev/gvisor/pkg/fspath"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
@@ -174,6 +175,10 @@ type Kernel struct {
 
 	// mf provides application memory.
 	mf *pgalloc.MemoryFile `state:"nosave"`
+
+	// mmOpts applies to all MemoryManagers running in this Kernel.
+	haveMMOpts bool                 `state:"nosave"`
+	mmOpts     mm.MemoryManagerOpts `state:"nosave"`
 
 	// See InitKernelArgs for the meaning of these fields.
 	featureSet           cpuid.FeatureSet
@@ -635,6 +640,11 @@ func (k *Kernel) Init(args InitKernelArgs) error {
 		}
 	}
 
+	if !k.haveMMOpts {
+		// These are consistent with legacy behavior.
+		k.mmOpts.FaultAllocAlignShift = hostarch.HugePageShift
+		k.mmOpts.FaultCopyAlignShift = hostarch.HugePageShift
+	}
 	k.extraAuxv = args.ExtraAuxv
 	k.vdso = args.Vdso
 	k.vdsoParams = args.VdsoParams
@@ -933,6 +943,12 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 	if opts.MemoryDelta != nil {
 		delta = &pgalloc.MemoryDelta{Generation: opts.MemoryGeneration, Parent: opts.MemoryParent}
 	}
+	if k.mf.InSandboxOOMKillerEnabled() {
+		// A prefetch may hold the last reference to a charged page. Drain
+		// these references before either writer starts so that the saved
+		// cgroup charges and MemoryFile describe the same live pages.
+		defer k.mf.PausePrefetch()()
+	}
 	parallelMFSave := pagesMetadata != nil
 	var (
 		mfSaveWg  sync.WaitGroup
@@ -996,6 +1012,10 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 	}
 
 	// Save the kernel state.
+	if k.mf.InSandboxOOMKillerEnabled() {
+		k.saveOOMState()
+		defer k.PopCheckpointState(oomCheckpointKey)
+	}
 	kernelStart := time.Now()
 	// Per-type profiling and formatting run while tasks are paused.
 	if log.IsLogging(log.Debug) {
@@ -1247,6 +1267,9 @@ func (k *Kernel) LoadFrom(ctx context.Context, r io.Reader, asyncMFLoader *Async
 		return err
 	}
 	pgalloc.AdoptRestoreMemoryFile(ctx, k.mf)
+	if err := k.restoreOOMState(); err != nil {
+		return err
+	}
 	log.Infof("Kernel load stats: %s", stats.String())
 	log.Infof("Kernel load took [%s].", time.Since(kernelStart))
 	timeline.Reached("Kernel loaded")
@@ -1360,6 +1383,9 @@ func (k *Kernel) ExtractRootfsUpperLayer(ctx context.Context, r io.Reader, async
 		return err
 	}
 	pgalloc.AdoptRestoreMemoryFile(ctx, k.mf)
+	if err := k.restoreOOMState(); err != nil {
+		return err
+	}
 	log.Infof("Kernel load stats: %s", stats.String())
 	log.Infof("Kernel load took [%s].", time.Since(kernelStart))
 
@@ -1583,7 +1609,19 @@ func (ctx *createProcessContext) getMemoryCgroupID() uint32 {
 			}
 		}
 	}
-	return InvalidCgroupID
+	if !ctx.kernel.mf.InSandboxOOMKillerEnabled() {
+		return InvalidCgroupID
+	}
+	// The executable and its stack are populated before TaskSet.newTask
+	// commits the task's cgroup membership. Mirror its choice of v2 node.
+	if cg := ctx.args.InitialCgroupV2; cg != nil {
+		return cg.MemoryCgroupID()
+	}
+	ns := ctx.args.CgroupNamespace
+	if ns == nil {
+		ns = ctx.kernel.RootCgroupNamespace()
+	}
+	return ns.Root().MemoryCgroupID()
 }
 
 // CreateProcess creates a new task in a new thread group with the given
@@ -2410,6 +2448,12 @@ func (k *Kernel) SetMemoryFile(mf *pgalloc.MemoryFile) {
 // MemoryFile returns the MemoryFile that provides application memory.
 func (k *Kernel) MemoryFile() *pgalloc.MemoryFile {
 	return k.mf
+}
+
+// SetMemoryManagerOpts sets the fault policy before Init or LoadFrom.
+func (k *Kernel) SetMemoryManagerOpts(opts mm.MemoryManagerOpts) {
+	k.haveMMOpts = true
+	k.mmOpts = opts
 }
 
 // SupervisorContext returns a Context with maximum privileges in k. It should

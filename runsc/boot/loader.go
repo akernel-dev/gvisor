@@ -37,6 +37,7 @@ import (
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/gomaxprocs"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/metric"
@@ -60,6 +61,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/version"
 	"gvisor.dev/gvisor/pkg/sentry/loader"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	_ "gvisor.dev/gvisor/pkg/sentry/platform/platforms" // register all platforms.
@@ -848,7 +850,7 @@ func New(args Args) (*Loader, error) {
 	}
 
 	// Create memory file.
-	mf, err := createMemoryFile(args.Conf.AppHugePages, args.HostTHP)
+	mf, err := createMemoryFile(args.Conf, args.HostTHP)
 	if err != nil {
 		return nil, fmt.Errorf("creating memory file: %w", err)
 	}
@@ -856,6 +858,7 @@ func New(args Args) (*Loader, error) {
 		mf.EnableDirtyTracking()
 	}
 	l.k.SetMemoryFile(mf)
+	l.k.SetMemoryManagerOpts(memoryManagerOpts(args.Conf))
 	args.StartupTimer.Reached("memory file created")
 
 	// Create VDSO.
@@ -1249,7 +1252,38 @@ func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, sandboxI
 	})
 }
 
-func createMemoryFile(appHugePages bool, hostTHP HostTHP) (*pgalloc.MemoryFile, error) {
+func memoryAccountingMode(m config.AppMemoryAccounting) pgalloc.MemoryAccountingMode {
+	switch m {
+	case config.AppMemoryAccountingCommitted:
+		return pgalloc.MemoryAccountingCommitted
+	case config.AppMemoryAccountingAllocated:
+		return pgalloc.MemoryAccountingAllocated
+	default:
+		panic(fmt.Sprintf("unknown config.AppMemoryAccounting: %v", m))
+	}
+}
+
+func memoryManagerOpts(conf *config.Config) mm.MemoryManagerOpts {
+	opts := mm.MemoryManagerOpts{
+		FaultAllocAlignShift: uint(conf.FaultAllocAlignShift),
+		FaultCopyAlignShift:  uint(conf.FaultCopyAlignShift),
+	}
+	defaultAlignShift := uint(hostarch.HugePageShift) // legacy behavior
+	if conf.AppMemoryAccounting == config.AppMemoryAccountingAllocated {
+		// Since all allocated memory is accounted as used, reduce allocation
+		// sizes to reduce memory bloat.
+		defaultAlignShift = min(defaultAlignShift, 16) // 64KiB, arbitrary
+	}
+	if conf.FaultAllocAlignShift < 0 {
+		opts.FaultAllocAlignShift = defaultAlignShift
+	}
+	if conf.FaultCopyAlignShift < 0 {
+		opts.FaultCopyAlignShift = defaultAlignShift
+	}
+	return opts
+}
+
+func createMemoryFile(conf *config.Config, hostTHP HostTHP) (*pgalloc.MemoryFile, error) {
 	const memfileName = "runsc-memory"
 	memfd, err := memutil.CreateMemFD(memfileName, 0)
 	if err != nil {
@@ -1257,12 +1291,14 @@ func createMemoryFile(appHugePages bool, hostTHP HostTHP) (*pgalloc.MemoryFile, 
 	}
 	memfile := os.NewFile(uintptr(memfd), memfileName)
 
+	// We can't enable pgalloc.MemoryFileOpts.UseHostMemcgPressure even if
+	// there are memory cgroups specified, because at this point we're already
+	// in a mount namespace in which the relevant cgroupfs is not visible.
 	mfopts := pgalloc.MemoryFileOpts{
-		// We can't enable pgalloc.MemoryFileOpts.UseHostMemcgPressure even if
-		// there are memory cgroups specified, because at this point we're already
-		// in a mount namespace in which the relevant cgroupfs is not visible.
+		MemoryAccounting:   memoryAccountingMode(conf.AppMemoryAccounting),
+		InSandboxOOMKiller: conf.InSandboxOOMKiller != config.OOMKillerOff,
 	}
-	if appHugePages {
+	if conf.AppHugePages {
 		switch hostTHP.ShmemEnabled {
 		case "":
 			log.Infof("Disabling application huge pages: host shmem_enabled is unknown")
@@ -1798,11 +1834,13 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 			}
 		}
 	}
+	var cgRollback cleanup.Cleanup
 	if l.root.conf.InSandboxCgroup == config.InSandboxCgroupV2 {
 		// Create the container's cgroup and resolve its cgroup namespace
 		// before the container's mounts are set up, so that its
 		// /sys/fs/cgroup mount is rooted per the namespace.
-		cgCleanup, err := l.setupContainerCgroup2(info)
+		defer cgRollback.Clean()
+		cgCleanup, err := l.setupContainerCgroup2(info, &cgRollback)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1835,6 +1873,7 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 	if err != nil {
 		return nil, nil, fmt.Errorf("creating process: %w", err)
 	}
+	cgRollback.Release()
 
 	if program != nil {
 		task := tg.Leader()

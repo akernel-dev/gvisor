@@ -169,6 +169,7 @@ go_library(
         "memory_file_mutex.go",
         "pgalloc.go",
         "pgalloc_unsafe.go",
+        "reclaim.go",
         "save_restore.go",
         "unfree_set.go",
         "unwaste_set.go",
@@ -180,6 +181,7 @@ go_library(
         "//pkg/atomicbitops",
         "//pkg/bitmap",
         "//pkg/context",
+        "//pkg/errors",
         "//pkg/errors/linuxerr",
         "//pkg/gohacks",
         "//pkg/goid",
@@ -212,6 +214,7 @@ go_test(
     srcs = [
         "lazy_demand_dirty_test.go",
         "lazy_filestore_test.go",
+        "memacct_test.go",
         "pgalloc_64k_test.go",
         "pgalloc_test.go",
         "save_restore_external_test.go",
@@ -219,6 +222,7 @@ go_test(
     embed = [":pgalloc"],
     deps = [
         "//pkg/hostarch",
+        "//pkg/memutil",
         "//pkg/safemem",
         "//pkg/sentry/checkpoint",
         "//pkg/sentry/memmap",

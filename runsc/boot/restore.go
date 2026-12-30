@@ -36,6 +36,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/host"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/proc"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/state"
@@ -106,7 +107,8 @@ const (
 	// exec binary.
 	annotationSaveRestoreExecTimeout = annotationCheckpointPrefix + "save-restore-exec-timeout"
 
-	networkKey = "network"
+	networkKey            = "network"
+	inSandboxOOMKillerKey = "in_sandbox_oom_killer"
 )
 
 // GetAnnotationCheckpointPath returns the checkpoint path specified in the
@@ -499,6 +501,15 @@ func (r *restorer) restore(l *Loader) error {
 	if restoreHost := l.root.conf.Network == config.NetworkHost; savedHost != restoreHost {
 		return fmt.Errorf("checkpoint created with %s networking cannot be restored with %s networking", savedNetwork, l.root.conf.Network)
 	}
+	// A checkpoint predating guest memory enforcement has no charge state.
+	// Switching modes would leave limits and accounting out of sync.
+	savedOOM := r.metadata[inSandboxOOMKillerKey]
+	if savedOOM == "" {
+		savedOOM = config.OOMKillerOff.String()
+	}
+	if savedOOM != l.root.conf.InSandboxOOMKiller.String() {
+		return fmt.Errorf("checkpoint requires --in-sandbox-oom-killer=%s", savedOOM)
+	}
 	r.timer.Reached("specs validated")
 
 	p, err := createPlatform(l.root.conf, l.root.applicationCores, r.deviceFile, l.sandboxID, r.timer, &l.pinRing)
@@ -512,6 +523,10 @@ func (r *restorer) restore(l *Loader) error {
 
 	// Release the kernel and replace it with a new one that will be restored into.
 	oldNvidiaDriverVersion := l.replaceKernel(p, r.mainMF)
+	// Restored address spaces and future execs must use the same policy as
+	// the destination MemoryFile, including when the accounting mode changes.
+	mmOpts := memoryManagerOpts(l.root.conf)
+	l.k.SetMemoryManagerOpts(mmOpts)
 
 	if l.root.conf.ProfileEnable {
 		// pprof.Initialize opens /proc/self/maps, so has to be called before
@@ -571,7 +586,7 @@ func (r *restorer) restore(l *Loader) error {
 	}
 
 	log.Debugf("Restore using mounts: %v", &restoreMnts)
-	ctx := l.k.SupervisorContext()
+	ctx := mm.WithRestoreOpts(l.k.SupervisorContext(), mmOpts)
 	ctxValues := map[any]any{
 		vfs.CtxAdoptedFDs:                 r.adoptedFDs,
 		pgalloc.CtxAdoptedMemoryFiles:     r.adoptedMFs,
@@ -872,6 +887,9 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *control.SaveRe
 	saveOpts.Metadata[VersionKey] = version.Version()
 
 	saveOpts.Metadata[networkKey] = l.root.conf.Network.String()
+	if mode := l.root.conf.InSandboxOOMKiller; mode != config.OOMKillerOff {
+		saveOpts.Metadata[inSandboxOOMKillerKey] = mode.String()
+	}
 
 	// Save container specs.
 	specsStr, err := specutils.ConvertSpecsToString(containerSpecs)

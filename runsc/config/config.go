@@ -356,6 +356,9 @@ type Config struct {
 	// InSandboxCgroup indicates the cgroup setup inside the sandbox.
 	InSandboxCgroup InSandboxCgroupType `flag:"in-sandbox-cgroup"`
 
+	// InSandboxOOMKiller controls enforcement of guest memory limits.
+	InSandboxOOMKiller OOMKillerMode `flag:"in-sandbox-oom-killer"`
+
 	// Use systemd to configure cgroups.
 	SystemdCgroup bool `flag:"systemd-cgroup"`
 
@@ -400,6 +403,17 @@ type Config struct {
 
 	// AppHugePages enables support for application huge pages.
 	AppHugePages bool `flag:"app-huge-pages"`
+
+	// FaultAllocAlignShift is mm.MemoryManagerOpts.FaultAllocAlignShift, or -1
+	// for unspecified default behavior.
+	FaultAllocAlignShift int `flag:"fault-alloc-align-shift"`
+
+	// FaultCopyAlignShift is mm.MemoryManagerOpts.FaultCopyAlignShift, or -1
+	// for unspecified default behavior.
+	FaultCopyAlignShift int `flag:"fault-copy-align-shift"`
+
+	// AppMemoryAccounting controls application memory accounting behavior.
+	AppMemoryAccounting AppMemoryAccounting `flag:"app-memory-accounting"`
 
 	// NVProxy enables support for Nvidia GPUs.
 	NVProxy bool `flag:"nvproxy"`
@@ -646,6 +660,9 @@ func (c *Config) Validate() error {
 	if _, err := parsePlatformDevicePaths(c.PlatformDevicePath); err != nil {
 		return err
 	}
+	if c.InSandboxOOMKiller != OOMKillerOff && (c.InSandboxCgroup != InSandboxCgroupV2 || c.AppMemoryAccounting != AppMemoryAccountingAllocated) {
+		return fmt.Errorf("--in-sandbox-oom-killer=%s requires --in-sandbox-cgroup=v2 and --app-memory-accounting=allocated", c.InSandboxOOMKiller)
+	}
 	if c.Overlay && c.Overlay2.Enabled() {
 		// Deprecated flag was used together with flag that replaced it.
 		return fmt.Errorf("overlay flag has been replaced with overlay2 flag")
@@ -672,6 +689,17 @@ func (c *Config) Validate() error {
 	}
 	if c.TBFBurst > maxQDiscTBFBurst {
 		return fmt.Errorf("qdisc-tbf-burst must be <= %d, got: %d", maxQDiscTBFBurst, c.TBFBurst)
+	}
+	for _, shift := range []struct {
+		flag  string
+		value int
+	}{
+		{"fault-alloc-align-shift", c.FaultAllocAlignShift},
+		{"fault-copy-align-shift", c.FaultCopyAlignShift},
+	} {
+		if shift.value < -1 || shift.value >= int(hostarch.AddrBits) {
+			return fmt.Errorf("%s must be in the range [-1, %d), got: %d", shift.flag, hostarch.AddrBits, shift.value)
+		}
 	}
 	if c.QDisc == QDiscTBF {
 		if c.TBFRate == 0 {
@@ -1088,6 +1116,43 @@ func (c InSandboxCgroupType) String() string {
 		return "v2"
 	}
 	panic(fmt.Sprintf("Invalid in-sandbox cgroup type %d", c))
+}
+
+// OOMKillerMode selects the guest's out-of-memory policy.
+type OOMKillerMode int
+
+const (
+	// OOMKillerOff leaves OOM handling to the host.
+	OOMKillerOff OOMKillerMode = iota
+	// OOMKillerCgroup enforces memory.max inside the affected guest subtree.
+	OOMKillerCgroup
+)
+
+// Set implements flag.Value.
+func (m *OOMKillerMode) Set(v string) error {
+	switch v {
+	case "off":
+		*m = OOMKillerOff
+	case "cgroup":
+		*m = OOMKillerCgroup
+	default:
+		return fmt.Errorf("invalid in-sandbox-oom-killer %q (want off or cgroup)", v)
+	}
+	return nil
+}
+
+// Get implements flag.Getter.
+func (m *OOMKillerMode) Get() any { return *m }
+
+// String implements flag.Value.
+func (m OOMKillerMode) String() string {
+	switch m {
+	case OOMKillerOff:
+		return "off"
+	case OOMKillerCgroup:
+		return "cgroup"
+	}
+	panic(fmt.Sprintf("invalid in-sandbox OOM killer mode %d", m))
 }
 
 // QueueingDiscipline is used to specify the kind of Queueing Discipline to
@@ -1779,6 +1844,54 @@ func (p RestoreSpecValidationPolicy) String() string {
 		return "enforce"
 	default:
 		panic(fmt.Sprintf("invalid restore spec validation policy %d", p))
+	}
+}
+
+// AppMemoryAccounting is the type of Config.AppMemoryAccounting.
+type AppMemoryAccounting int
+
+// AppMemoryAccounting values.
+const (
+	// AppMemoryAccountingCommitted represents pgalloc.MemoryAccountingCommitted.
+	AppMemoryAccountingCommitted AppMemoryAccounting = iota
+
+	// AppMemoryAccountingAllocated represents pgalloc.MemoryAccountingAllocated.
+	AppMemoryAccountingAllocated
+)
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (p *AppMemoryAccounting) Set(v string) error {
+	switch v {
+	case "committed":
+		*p = AppMemoryAccountingCommitted
+	case "allocated":
+		*p = AppMemoryAccountingAllocated
+	default:
+		return fmt.Errorf("invalid memory accounting mode %q", v)
+	}
+	return nil
+}
+
+// Ptr returns a pointer to `p`.
+// Useful in flag declaration line.
+func (p AppMemoryAccounting) Ptr() *AppMemoryAccounting {
+	return &p
+}
+
+// Get implements flag.Get.
+func (p *AppMemoryAccounting) Get() any {
+	return *p
+}
+
+// String implements flag.String.
+func (p AppMemoryAccounting) String() string {
+	switch p {
+	case AppMemoryAccountingCommitted:
+		return "committed"
+	case AppMemoryAccountingAllocated:
+		return "allocated"
+	default:
+		panic(fmt.Sprintf("invalid memory accounting mode %d", p))
 	}
 }
 

@@ -161,7 +161,10 @@ func (mm *MemoryManager) MMap(ctx context.Context, opts memmap.MMapOpts) (hostar
 		// Get pmas and map as requested.
 		mm.populateVMAAndUnlock(ctx, vseg, ar, opts.PlatformEffect)
 
-	case opts.Mappable == nil && length <= hostarch.HugePageSize:
+	case opts.Mappable == nil && length <= hostarch.HugePageSize &&
+		(length == hostarch.PageSize || !mm.mf.InSandboxOOMKillerEnabled()):
+		// Under a guest memory limit, avoid charging an entire multi-page
+		// mapping before the first access.
 		// NOTE(b/63077076, b/63360184): Get pmas and map eagerly in the hope
 		// that doing so will save on future page faults. We only do this for
 		// anonymous mappings, since otherwise the cost of

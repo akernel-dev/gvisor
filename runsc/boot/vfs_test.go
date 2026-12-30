@@ -351,3 +351,31 @@ func TestRestoreMemberFilestores(t *testing.T) {
 		})
 	}
 }
+
+func TestGuestMemoryLimit(t *testing.T) {
+	const key = specutils.AnnotationGuestMemoryLimit
+	spec := &specs.Spec{Annotations: map[string]string{key: "8388608"}}
+	if got, err := guestMemoryLimit(spec); err != nil || got != 8<<20 {
+		t.Fatalf("annotation without OCI resources: got %d, %v", got, err)
+	}
+	host := int64(64 << 20)
+	spec.Linux = &specs.Linux{Resources: &specs.LinuxResources{Memory: &specs.LinuxMemory{Limit: &host}}}
+	if got, err := guestMemoryLimit(spec); err != nil || got != 8<<20 || host != 64<<20 {
+		t.Fatalf("guest=%d, host=%d, err=%v", got, host, err)
+	}
+	for _, raw := range []string{"", "0", "1", "-1", "8MiB", "max", "9223372036854775807", "9223372036854775808"} {
+		spec.Annotations[key] = raw
+		if _, err := guestMemoryLimit(spec); err == nil {
+			t.Errorf("accepted invalid guest limit %q", raw)
+		}
+	}
+	delete(spec.Annotations, key)
+	for _, limit := range []int64{-1, 0, 1, 8 << 20, 1 << 30} {
+		host = limit
+		got, err := guestMemoryLimit(spec)
+		wantErr := limit == 1 // A positive limit smaller than one page is invalid.
+		if (err != nil) != wantErr || (!wantErr && got != max(limit, 0)) {
+			t.Errorf("OCI limit %d: got %d, %v", limit, got, err)
+		}
+	}
+}

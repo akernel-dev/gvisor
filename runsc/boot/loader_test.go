@@ -31,9 +31,11 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/cleanup"
 	gvisorctx "gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/control/server"
 	"gvisor.dev/gvisor/pkg/cpuid"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -56,6 +58,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
 	"gvisor.dev/gvisor/pkg/sentry/state"
 	sentrytime "gvisor.dev/gvisor/pkg/sentry/time"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/unet"
@@ -862,7 +865,7 @@ func TestRestoreRollbackOwnership(t *testing.T) {
 		return f
 	}
 	newMF := func() *pgalloc.MemoryFile {
-		mf, err := pgalloc.NewMemoryFile(open(), pgalloc.MemoryFileOpts{DisableMemoryAccounting: true, DisableIMAWorkAround: true})
+		mf, err := pgalloc.NewMemoryFile(open(), pgalloc.MemoryFileOpts{MemoryAccounting: pgalloc.MemoryAccountingDisabled, DisableIMAWorkAround: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -986,7 +989,7 @@ func newTestDeltaMemoryFile(t *testing.T) *pgalloc.MemoryFile {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mf, err := pgalloc.NewMemoryFile(f, pgalloc.MemoryFileOpts{DisableMemoryAccounting: true, DisableIMAWorkAround: true})
+	mf, err := pgalloc.NewMemoryFile(f, pgalloc.MemoryFileOpts{MemoryAccounting: pgalloc.MemoryAccountingDisabled, DisableIMAWorkAround: true})
 	if err != nil {
 		_ = f.Close()
 		t.Fatal(err)
@@ -1396,16 +1399,65 @@ func (testDummyPlatform) NewContext(gvisorctx.Context) platform.Context {
 	return testDummyPlatformContext{}
 }
 
+func TestInitialCgroupRollback(t *testing.T) {
+	if err := usage.Init(); err != nil {
+		t.Fatal(err)
+	}
+	k := newTestKernelWithMemory(t, pgalloc.MemoryFileOpts{MemoryAccounting: pgalloc.MemoryAccountingAllocated, InSandboxOOMKiller: true})
+	ctx := k.SupervisorContext()
+	l := &Loader{k: k}
+	l.root.conf = testConfig()
+	l.root.conf.InSandboxCgroup = config.InSandboxCgroupV2
+	l.root.conf.InSandboxOOMKiller = config.OOMKillerCgroup
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err := l.setupCgroup2(); err != nil {
+		t.Fatal(err)
+	}
+	defer l.cgroup2Mount.DecRef(ctx)
+
+	// Fail after creating the cgroup, before CreateProcess installs global init.
+	injected := fmt.Errorf("injected setup failure")
+	for _, limit := range []int64{1, 128 << 20} {
+		info := containerInfo{cid: "child", spec: testSpec()}
+		info.spec.Linux = &specs.Linux{Resources: &specs.LinuxResources{Memory: &specs.LinuxMemory{Limit: &limit}}}
+		info.procArgs.Credentials = auth.NewRootCredentials(k.RootUserNamespace())
+		err := func() error {
+			var rollback cleanup.Cleanup
+			defer rollback.Clean()
+			release, err := l.setupContainerCgroup2(&info, &rollback)
+			if err != nil {
+				return err
+			}
+			defer release()
+			return injected
+		}()
+		if limit == 1 {
+			if err == nil || !strings.Contains(err.Error(), "smaller than a guest page") {
+				t.Fatalf("invalid limit: got %v", err)
+			}
+		} else if cg := info.procArgs.InitialCgroupV2; err != injected || cg == nil || !cg.Deleted() {
+			t.Fatalf("expected original error and deleted cgroup, got %v, %v", err, cg)
+		}
+		if _, err := k.Cgroup2FS().FindCgroup(ctx, "/child"); !linuxerr.Equals(linuxerr.ENOENT, err) {
+			t.Fatalf("limit %d: cgroup lookup after rollback: got %v, want ENOENT", limit, err)
+		}
+	}
+}
+
 func newTestInitializedKernel(t *testing.T) *kernel.Kernel {
+	t.Helper()
+	return newTestKernelWithMemory(t, pgalloc.MemoryFileOpts{MemoryAccounting: pgalloc.MemoryAccountingDisabled})
+}
+
+func newTestKernelWithMemory(t *testing.T, opts pgalloc.MemoryFileOpts) *kernel.Kernel {
 	t.Helper()
 	mfFile, err := os.CreateTemp(t.TempDir(), "test-mf")
 	if err != nil {
 		t.Fatal(err)
 	}
-	mf, err := pgalloc.NewMemoryFile(mfFile, pgalloc.MemoryFileOpts{
-		DisableMemoryAccounting: true,
-		DisableIMAWorkAround:    true,
-	})
+	opts.DisableIMAWorkAround = true
+	mf, err := pgalloc.NewMemoryFile(mfFile, opts)
 	if err != nil {
 		_ = mfFile.Close()
 		t.Fatal(err)
@@ -1485,7 +1537,7 @@ func newTestKernelTask(t *testing.T, k *kernel.Kernel, cid string, origin kernel
 	cgns.IncRef()
 	netns.IncRef()
 	creds.UserNamespace.IncRef()
-	taskMM, err := mm.NewMemoryManager(k.Platform, k.MemoryFile())
+	taskMM, err := mm.NewMemoryManager(k.Platform, k.MemoryFile(), mm.MemoryManagerOpts{})
 	if err != nil {
 		t.Fatalf("NewMemoryManager: %v", err)
 	}

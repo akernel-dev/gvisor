@@ -140,12 +140,23 @@ func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) 
 	f.chunks.Store(&chunks)
 
 	f.memAcct.RemoveAll()
+	var acctAllocatedBytes uint64
 	for _, s := range pb.MemAcct {
-		f.memAcct.InsertRange(memmap.FileRange{Start: s.Start, End: s.End}, memAcctInfo{
+		fr := memmap.FileRange{Start: s.Start, End: s.End}
+		f.memAcct.InsertRange(fr, memAcctInfo{
 			kind:           usage.MemoryKind(s.Kind),
 			memCgID:        s.MemCgId,
 			knownCommitted: s.KnownCommitted,
 		})
+		if f.opts.MemoryAccounting == MemoryAccountingAllocated {
+			// Charge every range at import, including zero pages. Page I/O
+			// may be deferred or fail partway through the committed ranges.
+			usage.MemoryAccounting.Inc(fr.Length(), usage.MemoryKind(s.Kind), s.MemCgId)
+			acctAllocatedBytes += fr.Length()
+		}
+	}
+	if f.opts.MemoryAccounting == MemoryAccountingAllocated {
+		f.acctAllocatedBytes.Store(acctAllocatedBytes)
 	}
 	f.unfreeSmall.RemoveAll()
 	for _, s := range pb.UnfreeSmall {
@@ -263,7 +274,7 @@ func (f *MemoryFile) FreezeToFD(dst *os.File, snapshotID string, transient bool)
 		if snapshotID != "" {
 			return 0, "", nil, fmt.Errorf("extent snapshot requires a lazy filestore origin")
 		}
-		defer f.pausePrefetch()()
+		defer f.PausePrefetch()()
 		if err := f.AwaitLoadAll(); err != nil {
 			return 0, "", nil, fmt.Errorf("loading filestore before snapshot: %w", err)
 		}
@@ -313,11 +324,16 @@ func (f *MemoryFile) ChunkCount() int {
 	return len(f.chunksLoad())
 }
 
-// pausePrefetch prevents speculative reads (including a concurrent PrefetchAll)
-// from changing allocator ownership during a save. Priority reads remain enabled.
-// Save windows for a given MemoryFile are serialized by the caller.
-func (f *MemoryFile) pausePrefetch() func() {
+// PausePrefetch blocks new speculative reads and waits for their temporary
+// page references to be dropped. Priority reads remain enabled. Call the
+// returned function to resume prefetch. Save windows on f must be serialized
+// or nested, as when SaveTo runs within a kernel checkpoint.
+func (f *MemoryFile) PausePrefetch() func() {
 	f.mu.Lock()
+	if f.saving {
+		f.mu.Unlock()
+		return func() {}
+	}
 	f.saving = true
 	f.mu.Unlock()
 	// The loader takes f.mu before adding references, and drops them after
@@ -335,7 +351,7 @@ func (f *MemoryFile) pausePrefetch() func() {
 
 // SaveTo writes f's state to the given stream.
 func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) error {
-	defer f.pausePrefetch()()
+	defer f.PausePrefetch()()
 	var inheritedRuns, cleanZeros []dirtyPageRun
 	if delta := opts.MemoryDelta; delta != nil {
 		if opts.PagesFile == nil || !f.DirtyTrackingEnabled() {
@@ -658,14 +674,14 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 				ma.knownCommitted = true
 				ma.commitSeq = 0
 				f.knownCommittedBytes += amount
-				if !f.opts.DisableMemoryAccounting {
+				if f.opts.MemoryAccounting == MemoryAccountingCommitted {
 					usage.MemoryAccounting.Inc(amount, ma.kind, ma.memCgID)
 				}
 			} else {
 				ma.knownCommitted = false
 				ma.commitSeq = f.commitSeq
 				f.knownCommittedBytes -= amount
-				if !f.opts.DisableMemoryAccounting {
+				if f.opts.MemoryAccounting == MemoryAccountingCommitted {
 					usage.MemoryAccounting.Dec(amount, ma.kind, ma.memCgID)
 				}
 			}
@@ -1627,7 +1643,7 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 		// these segments are marked as "known committed", and will be skipped
 		// over on accounting scans.
 		f.knownCommittedBytes += amount
-		if !f.opts.DisableMemoryAccounting {
+		if f.opts.MemoryAccounting == MemoryAccountingCommitted {
 			usage.MemoryAccounting.Inc(amount, maseg.ValuePtr().kind, maseg.ValuePtr().memCgID)
 		}
 	}

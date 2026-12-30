@@ -302,6 +302,10 @@ func (*runExitMain) execute(t *Task) taskRunState {
 	if taskMM != nil {
 		taskMM.DecUsers(t)
 	}
+	if t.oomPending.Load() {
+		// Closing files may block long after the address space is gone.
+		t.oomPending.Store(false)
+	}
 
 	// Releasing the MM unblocks a blocked CLONE_VFORK parent.
 	t.unstopVforkParent()

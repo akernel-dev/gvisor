@@ -37,7 +37,7 @@ import (
 
 func testMemoryManagerWithMmapDirection(ctx context.Context, t *testing.T, mmapDirection arch.MmapDirection) *MemoryManager {
 	p := platform.FromContext(ctx)
-	mm, err := NewMemoryManager(p, pgalloc.MemoryFileFromContext(ctx))
+	mm, err := NewMemoryManager(p, pgalloc.MemoryFileFromContext(ctx), MemoryManagerOpts{})
 	if err != nil {
 		t.Fatalf("failed to create MemoryManager: %s", err)
 	}
@@ -53,6 +53,28 @@ func testMemoryManagerWithMmapDirection(ctx context.Context, t *testing.T, mmapD
 
 func testMemoryManager(ctx context.Context, t *testing.T) *MemoryManager {
 	return testMemoryManagerWithMmapDirection(ctx, t, arch.MmapBottomUp)
+}
+
+func TestRestoreFaultAlignment(t *testing.T) {
+	ctx := contexttest.Context(t)
+	opts := MemoryManagerOpts{FaultAllocAlignShift: 16, FaultCopyAlignShift: 17}
+	fresh, err := NewMemoryManager(platform.FromContext(ctx), pgalloc.MemoryFileFromContext(ctx), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.DecUsers(ctx)
+	// These fields are deliberately absent from the serialized MM.
+	restored := &MemoryManager{p: fresh.p}
+	restored.afterLoad(WithRestoreOpts(ctx, opts))
+	if restored.allocSmallAlignShift != fresh.allocSmallAlignShift || restored.allocHugeAlignShift != fresh.allocHugeAlignShift ||
+		restored.copySmallAlignShift != fresh.copySmallAlignShift || restored.copyHugeAlignShift != fresh.copyHugeAlignShift {
+		t.Error("restored fault alignment differs from new address spaces")
+	}
+	legacy := &MemoryManager{p: fresh.p}
+	legacy.afterLoad(ctx)
+	if legacy.allocSmallAlignShift != hostarch.HugePageShift || legacy.copySmallAlignShift != hostarch.HugePageShift {
+		t.Error("restore without runtime options did not use legacy fault alignment")
+	}
 }
 
 // +checklocksexclude:mm.mappingMu
@@ -745,7 +767,7 @@ func testMemoryManagerWithExhaustibleMemory(ctx context.Context, t *testing.T) (
 	}
 	memfile := os.NewFile(uintptr(memfd), name)
 	mf, err := pgalloc.NewMemoryFile(memfile, pgalloc.MemoryFileOpts{
-		DisableMemoryAccounting: true,
+		MemoryAccounting: pgalloc.MemoryAccountingDisabled,
 	})
 	if err != nil {
 		memfile.Close()

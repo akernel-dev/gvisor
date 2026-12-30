@@ -141,6 +141,9 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	flagSet.String("checkpoint-pin-dir", "", "private root for automatic checkpoints when open files may not survive unlink")
 	flagSet.String("checkpoint-mode", "full", "checkpoint policy: full (default) or incremental (Systrap manages the baseline, filestores-v2)")
 	flagSet.Bool("app-huge-pages", true, "enable use of huge pages for application memory; requires /sys/kernel/mm/transparent_hugepage/shmem_enabled = advise")
+	flagSet.Int("fault-alloc-align-shift", -1, "binary logarithm of allocation size for app page faults on private anonymous mappings")
+	flagSet.Int("fault-copy-align-shift", -1, "binary logarithm of allocation size for app page faults on copy-on-write mappings")
+	flagSet.Var(AppMemoryAccountingCommitted.Ptr(), "app-memory-accounting", "controls application memory accounting behavior. One of: 'committed' (account pages asynchronously after host kernel does), 'allocated' (account pages when allocated in-sandbox).")
 
 	// Flags that control sandbox runtime behavior: FS related.
 	flagSet.Var(fileAccessTypePtr(FileAccessExclusive), "file-access", "specifies which filesystem validation to use for the root mount: exclusive (default), shared.")
@@ -164,6 +167,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 
 	flagSet.Bool("ignore-cgroups", false, "don't configure cgroups.")
 	flagSet.Var(inSandboxCgroupTypePtr(InSandboxCgroupV1), flagInSandboxCgroup, "cgroup setup to use inside the sandbox: v1 (default), v2.")
+	flagSet.Var(new(OOMKillerMode), "in-sandbox-oom-killer", "Experimental guest OOM handling: off (default) or cgroup. Requires --in-sandbox-cgroup=v2 and --app-memory-accounting=allocated. The dev.gvisor.spec.guest-memory-limit annotation sets the initial guest memory.max in bytes. Otherwise the positive OCI memory limit is used. No runtime memory is reserved.")
 	flagSet.Int("fdlimit", -1, "Specifies a limit on the number of host file descriptors that can be open. Applies separately to the sentry and gofer. Note: each file in the sandbox holds more than one host FD open.")
 	flagSet.Int("dcache", -1, "Set the global dentry cache size. This acts as a coarse-grained control on the number of host FDs simultaneously open by the sentry. If negative, per-mount caches are used.")
 	flagSet.Bool("iouring", false, "TEST ONLY; Enables io_uring syscalls in the sentry. Support is experimental and very limited.")

@@ -16,6 +16,7 @@ package boot
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -1419,20 +1420,29 @@ func specHasCgroupMount(spec *specs.Spec) bool {
 	return false
 }
 
-// setGuestMemoryLimit initializes the container's memory.max if the OCI
-// spec supplies a positive memory limit.
-func setGuestMemoryLimit(ctx context.Context, cg kernel.Cgroup2, spec *specs.Spec) error {
+// guestMemoryLimit returns the initial guest memory.max, or zero to leave
+// it unlimited. Validate before creating the cgroup. Restore keeps the
+// checkpointed value, including any changes made after creation.
+func guestMemoryLimit(spec *specs.Spec) (int64, error) {
+	if raw, ok := spec.Annotations[specutils.AnnotationGuestMemoryLimit]; ok {
+		limit, err := strconv.ParseUint(raw, 10, 63)
+		// memory.max uses MaxInt64 to represent "max".
+		if err != nil || limit < hostarch.PageSize || limit == math.MaxInt64 {
+			return 0, fmt.Errorf("invalid %s %q: expected a finite byte limit of at least one page", specutils.AnnotationGuestMemoryLimit, raw)
+		}
+		return int64(limit), nil
+	}
 	if spec.Linux == nil || spec.Linux.Resources == nil {
-		return nil
+		return 0, nil
 	}
 	mem := spec.Linux.Resources.Memory
 	if mem == nil || mem.Limit == nil || *mem.Limit <= 0 {
-		return nil
+		return 0, nil
 	}
 	if *mem.Limit < hostarch.PageSize {
-		return fmt.Errorf("OCI memory limit %d is smaller than a guest page", *mem.Limit)
+		return 0, fmt.Errorf("OCI memory limit %d is smaller than a guest page", *mem.Limit)
 	}
-	return cg.WriteControl(ctx, "memory.max", strconv.FormatInt(*mem.Limit, 10))
+	return *mem.Limit, nil
 }
 
 // setupContainerCgroup2 sets up the container's cgroup2 state: it creates
@@ -1459,6 +1469,13 @@ func (l *Loader) setupContainerCgroup2(info *containerInfo, rollback *cleanup.Cl
 	)
 
 	guestOOM := l.root.conf.InSandboxOOMKiller != config.OOMKillerOff
+	var limit int64
+	if guestOOM {
+		var err error
+		if limit, err = guestMemoryLimit(info.spec); err != nil {
+			return nil, fmt.Errorf("container %q: %w", info.cid, err)
+		}
+	}
 	if guestOOM || specHasCgroupMount(info.spec) {
 		root := vfs.MakeVirtualDentry(l.cgroup2Mount, l.cgroup2Mount.Root())
 		pop := vfs.PathOperation{
@@ -1490,8 +1507,8 @@ func (l *Loader) setupContainerCgroup2(info *containerInfo, rollback *cleanup.Cl
 			vd.DecRef(ctx)
 			return nil, fmt.Errorf("container cgroup %q is not a cgroup", info.cid)
 		}
-		if guestOOM {
-			if err := setGuestMemoryLimit(ctx, cg, info.spec); err != nil {
+		if limit > 0 {
+			if err := cg.WriteControl(ctx, "memory.max", strconv.FormatInt(limit, 10)); err != nil {
 				vd.DecRef(ctx)
 				return nil, fmt.Errorf("setting guest memory.max for container %q: %w", info.cid, err)
 			}

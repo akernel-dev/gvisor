@@ -167,7 +167,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 
 	flagSet.Bool("ignore-cgroups", false, "don't configure cgroups.")
 	flagSet.Var(inSandboxCgroupTypePtr(InSandboxCgroupV1), flagInSandboxCgroup, "cgroup setup to use inside the sandbox: v1 (default), v2.")
-	flagSet.Var(new(OOMKillerMode), "in-sandbox-oom-killer", "Experimental guest OOM handling: off (default) or cgroup. Requires --in-sandbox-cgroup=v2 and --app-memory-accounting=allocated. Sets guest memory.max to the positive OCI memory limit without reserving space for the runtime.")
+	flagSet.Var(new(OOMKillerMode), "in-sandbox-oom-killer", "Experimental guest OOM handling: off (default) or cgroup. Requires --in-sandbox-cgroup=v2 and --app-memory-accounting=allocated. The dev.gvisor.spec.guest-memory-limit annotation sets the initial guest memory.max in bytes. Otherwise the positive OCI memory limit is used. No runtime memory is reserved.")
 	flagSet.Int("fdlimit", -1, "Specifies a limit on the number of host file descriptors that can be open. Applies separately to the sentry and gofer. Note: each file in the sandbox holds more than one host FD open.")
 	flagSet.Int("dcache", -1, "Set the global dentry cache size. This acts as a coarse-grained control on the number of host FDs simultaneously open by the sentry. If negative, per-mount caches are used.")
 	flagSet.Bool("iouring", false, "TEST ONLY; Enables io_uring syscalls in the sentry. Support is experimental and very limited.")

@@ -73,6 +73,11 @@ const (
 	//	"dev.gvisor.tar.rootfs.upper.<container-name>": "<path>"
 	AnnotationRootfsUpperTar = "dev.gvisor.tar.rootfs.upper"
 
+	// AnnotationGuestMemoryLimit sets the initial memory.max in this
+	// container's guest cgroup, in decimal bytes, when guest OOM is enabled.
+	// It does not change the host cgroup's memory limit.
+	AnnotationGuestMemoryLimit = "dev.gvisor.spec.guest-memory-limit"
+
 	// annotationSeccomp indicates what seccomp rules was set to a given container.
 	//
 	// Usage:
@@ -1154,6 +1159,7 @@ func Features() *features.Features {
 		// LINT.IfChange
 		annotations["dev.gvisor.container-name-remap."] = ""
 		annotations[AnnotationRootfsUpperTar] = ""
+		annotations[AnnotationGuestMemoryLimit] = ""
 		annotations["dev.gvisor.internal.seccomp."] = ""
 		annotations["dev.gvisor.internal.seccomp.cont"] = "RuntimeDefault"
 		annotations[AnnotationTPU] = ""
@@ -1172,6 +1178,7 @@ func Features() *features.Features {
 		unsafeAnnotations = append(unsafeAnnotations,
 			"dev.gvisor.container-name-remap.",
 			AnnotationRootfsUpperTar,
+			AnnotationGuestMemoryLimit,
 			"dev.gvisor.internal.seccomp.",
 			AnnotationTPU,
 			AnnotationCPUFeatures,

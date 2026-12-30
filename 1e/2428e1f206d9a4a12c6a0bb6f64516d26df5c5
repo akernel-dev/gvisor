@@ -1,0 +1,30 @@
+pkg/sentry/pgalloc/pgalloc.go
+  s_3d0f0e0632d967::t_b6a13f16e8c829 79,81,993-997,1004
+pkg/sentry/fsimpl/cgroup2fs/BUILD
+  s_3d0f0e0632d967::t_d36ea96e97043c 63,66,73,77-79
+pkg/sentry/fsimpl/cgroup2fs/save_restore.go
+  s_3d0f0e0632d967::t_b6a13f16e8c829 74-76
+pkg/sentry/fsimpl/cgroup2fs/memory_oom_test.go
+  s_3d0f0e0632d967::t_e1f98b80a709f4 69-76,79-80,99,103,111,122,134,298-299,312-313
+  s_3d0f0e0632d967::t_1b5f0fd200d89e 215-217,219-222,230,239
+  s_3d0f0e0632d967::t_09da615aa2edfb 24,27,34,38-40,171-172,174-214,218,223-226,231-233,235-238,240-248
+pkg/sentry/fsimpl/cgroup2fs/memory_accounting.go
+  s_3d0f0e0632d967::t_b6a13f16e8c829 39-41,43,80,87,90-91,93-94,99-128,188
+  s_3d0f0e0632d967::t_e1f98b80a709f4 42
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "1e2428e1f206d9a4a12c6a0bb6f64516d26df5c5",
+  "prompts": {},
+  "sessions": {
+    "s_3d0f0e0632d967": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a0e6-8e71-7492-9e7f-c2d595865df8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "wanghongtao.wangho <wanghongtao.wangho@antgroup.com>"
+    }
+  }
+}

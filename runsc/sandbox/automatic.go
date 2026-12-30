@@ -135,7 +135,12 @@ func (s *Sandbox) automaticCheckpoint(conf *config.Config, cid, path string, opt
 	defer head.Close()
 	var replay []stopOrigin
 	var receipts []sourceBinding
-	var aliases map[*os.File]*os.File
+	aliases := make(map[*os.File]*os.File)
+	defer func() {
+		for _, f := range aliases {
+			f.Close()
+		}
+	}()
 	// The root state lock excludes other publishers. A killed online CLI
 	// may have left scratch behind. The Sentry only holds open descriptors,
 	// so unlink the old inodes and never truncate them in place.
@@ -178,12 +183,9 @@ func (s *Sandbox) automaticCheckpoint(conf *config.Config, cid, path string, opt
 		if err := head.Validate(); err != nil {
 			return fmt.Errorf("validate checkpoint baseline: %w", err)
 		}
-		receipts, aliases, err = provider.bind(out, &head, nil)
+		receipts, err = provider.bind(out, &head, nil, aliases)
 		if err != nil {
 			return err
-		}
-		for _, f := range aliases {
-			defer f.Close()
 		}
 		if head.Generation != "" && !slices.Equal(head.Filestores, targets) {
 			return fmt.Errorf("checkpoint mounts changed")
@@ -208,7 +210,7 @@ func (s *Sandbox) automaticCheckpoint(conf *config.Config, cid, path string, opt
 	raw := filepath.Join(work, "capture")
 	frozen := filepath.Join(work, "frozen")
 	if intent != nil {
-		if err := intent.bind(work, path, provider, &head); err != nil {
+		if err := intent.bind(work, path, provider, &head, aliases); err != nil {
 			return fmt.Errorf("reopen stopping checkpoint sources at %s: %w", work, err)
 		}
 		replay = intent.Origins

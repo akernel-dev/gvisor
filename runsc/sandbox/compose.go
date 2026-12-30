@@ -85,8 +85,8 @@ func (c *imageCopier) tryRange(dst, src *os.File, out, in, n int64) (int64, erro
 
 // copyAt is called only on distinct regular files with explicit offsets.
 func (c *imageCopier) copyAt(dst, src *os.File, out, in, n int64) error {
-	src = c.copySource(src)
-	done, err := c.tryRange(dst, src, out, in, n)
+	// Only the range operation needs the destination-mount alias.
+	done, err := c.tryRange(dst, c.copySource(src), out, in, n)
 	if err != nil || done == n {
 		return err
 	}
@@ -116,14 +116,55 @@ func (c *imageCopier) bufferedAt(dst, src *os.File, out, in, n int64) error {
 }
 
 type pageDelta struct {
-	Generation string `json:"generation"`
-	Parent     string `json:"parent"`
-	Main       int64  `json:"main_logical_bytes"`
-	Runs       []struct {
-		Out  int64 `json:"out_logical_off"`
-		Old  int64 `json:"parent_pages_off"`
-		Size int64 `json:"length"`
-	} `json:"inherited"`
+	Generation string    `json:"generation"`
+	Parent     string    `json:"parent"`
+	Main       int64     `json:"main_logical_bytes"`
+	Runs       []pageRun `json:"inherited"`
+}
+
+type pageRun struct {
+	Out  int64 `json:"out_logical_off"`
+	Old  int64 `json:"parent_pages_off"`
+	Size int64 `json:"length"`
+}
+
+// pageBatch returns the prefix that one range copy can inherit. All
+// offsets and ends have been validated. Equal gaps keep the source-to-
+// destination translation constant. The packed pass overwrites every gap.
+func pageBatch(runs []pageRun) int {
+	const maxRuns = 128
+	budget := int64(256 << 10)
+	n := 1
+	for n < len(runs) && n < maxRuns {
+		prev, next := runs[n-1], runs[n]
+		gap := next.Out - (prev.Out + prev.Size)
+		if gap > budget || next.Old-(prev.Old+prev.Size) != gap {
+			break
+		}
+		budget -= gap
+		n++
+	}
+	return n
+}
+
+// A short range copy can stop inside a gap. Only read the remaining
+// inherited bytes through the ordinary read view, never the gaps.
+func (c *imageCopier) inheritPages(dst, parent *os.File, runs []pageRun) error {
+	first, last := runs[0], runs[len(runs)-1]
+	size := last.Out + last.Size - first.Out
+	done, err := c.tryRange(dst, c.copySource(parent), first.Out, first.Old, size)
+	if err != nil || done == size {
+		return err
+	}
+	for _, r := range runs {
+		off := max(first.Out+done, r.Out)
+		if off < r.Out+r.Size {
+			if err := c.bufferedAt(dst, parent, off, r.Old+(off-r.Out), r.Out+r.Size-off); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (c *imageCopier) pages(out string, packed, side *os.File, head *boot.CheckpointHead, im *imageManifest, disposable bool) error {
@@ -167,19 +208,21 @@ func (c *imageCopier) pages(out string, packed, side *os.File, head *boot.Checkp
 		if err := dst.Truncate(im.PagesBytes); err != nil {
 			return err
 		}
-		// Inherit first, before writing any new pages to the target.
-		for _, r := range d.Runs {
-			if err := c.copyAt(dst, head.Files[0], r.Out, r.Old, r.Size); err != nil {
+		// Complete all inheritance before overwriting the original gaps.
+		for runs := d.Runs; len(runs) != 0; {
+			n := pageBatch(runs)
+			if err := c.inheritPages(dst, head.Files[0], runs[:n]); err != nil {
 				return err
 			}
+			runs = runs[n:]
 		}
 		var in, out int64
 		for _, r := range d.Runs {
-			n := r.Out - out
-			if err := c.copyAt(dst, packed, out, in, n); err != nil {
+			gap := r.Out - out
+			if err := c.copyAt(dst, packed, out, in, gap); err != nil {
 				return err
 			}
-			in += n
+			in += gap
 			out = r.Out + r.Size
 		}
 		// The trailing private MemoryFiles are packed after the main stream.

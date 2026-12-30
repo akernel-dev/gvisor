@@ -5,6 +5,7 @@ package sandbox
 
 import (
 	"bytes"
+	"encoding/json"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -55,6 +56,126 @@ func TestComposePages(t *testing.T) {
 	head.Generation = "wrong"
 	if err := c.pages(t.TempDir(), packed, delta, &head, &im, true); err == nil {
 		t.Fatal("accepted wrong generation")
+	}
+}
+
+func TestPageBatch(t *testing.T) {
+	const p = checkpointPageSize
+	runs := make([]pageRun, 200)
+	for i := range runs {
+		off := 2 * int64(i) * p
+		runs[i] = pageRun{Out: off, Old: off + p, Size: p}
+	}
+	if n := pageBatch(runs); n != 65 {
+		t.Fatalf("one-page gaps: got %d runs, want 65", n)
+	}
+	for i := range runs {
+		runs[i].Size = 2 * p
+	}
+	if n := pageBatch(runs); n != 128 {
+		t.Fatalf("adjacent runs: got %d, want 128", n)
+	}
+	for _, tc := range []struct {
+		out, old int64
+		want     int
+	}{
+		{65, 66, 2}, // exactly 256 KiB of overwritten data
+		{66, 67, 1}, // over budget
+		{2, 2, 1},   // insertion
+		{1, 3, 1},   // deletion
+		{2, 0, 1},   // backwards in parent
+	} {
+		r := []pageRun{{0, p, p}, {tc.out * p, tc.old * p, p}}
+		if n := pageBatch(r); n != tc.want {
+			t.Errorf("pageBatch(%v) = %d, want %d", r, n, tc.want)
+		}
+	}
+}
+
+func TestInheritPagesShortCopy(t *testing.T) {
+	const p = checkpointPageSize
+	old := bytes.Repeat([]byte{7}, 5*p)
+	reader := testImageFile(t, old)
+	runs := []pageRun{{0, p, p}, {3 * p, 4 * p, p}}
+	for _, prefix := range []int{0, p / 2, 2 * p, 3*p + p/2} {
+		alias := testImageFile(t, old[:p+prefix])
+		dst := testImageFile(t, nil)
+		stats := &copyStats{}
+		c := imageCopier{sources: map[*os.File]*os.File{reader: alias}, stats: stats}
+		if err := c.inheritPages(dst, reader, runs); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(dst.Name())
+		if err != nil || len(got) != 4*p || !bytes.Equal(got[:p], old[p:2*p]) || !bytes.Equal(got[3*p:], old[4*p:]) {
+			t.Fatalf("prefix %d: invalid inherited data, err %v", prefix, err)
+		}
+		// A filesystem without range copying can return zero for every prefix.
+		n := stats.RangeCopied
+		if want := 2*p - min(n, p) - max(n-3*p, 0); stats.Buffered != want {
+			t.Errorf("range copied %d, buffered %d, want %d", n, stats.Buffered, want)
+		}
+	}
+}
+
+// Exercise translation changes, unequal gaps and a private tail.
+func TestComposeFragmentedPages(t *testing.T) {
+	const p = checkpointPageSize
+	old := make([]byte, 1024*p)
+	want := make([]byte, len(old)+2*p)
+	rng := rand.New(rand.NewSource(269))
+	rng.Read(old)
+	rng.Read(want)
+	d := pageDelta{Generation: "next", Parent: "prev", Main: int64(len(old))}
+	var packed []byte
+	var end int64
+	add := func(out, src, size int64) {
+		d.Runs = append(d.Runs, pageRun{Out: out, Old: src, Size: size})
+		packed = append(packed, want[end:out]...)
+		copy(want[out:out+size], old[src:src+size])
+		end = out + size
+	}
+	add(p, 0, 100*p)
+	for i := int64(0); i < 256; i++ {
+		off := (128 + 3*i) * p
+		add(off, off+(1-i/128)*p, (1+i%2)*p)
+	}
+	add(900*p, 910*p, 100*p)
+	packed = append(packed, want[end:]...)
+	raw, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	side := testImageFile(t, raw)
+	input := testImageFile(t, packed)
+	reader := testImageFile(t, old)
+	parent := testImageFile(t, old[:100*p])
+	head := boot.CheckpointHead{Generation: "prev", MainBytes: d.Main, Files: []*os.File{reader}}
+	compose := func(dir string) (*imageManifest, error) {
+		im := &imageManifest{Generation: d.Generation}
+		c := imageCopier{sources: map[*os.File]*os.File{reader: parent}, stats: &im.Stats}
+		return im, c.pages(dir, input, side, &head, im, false)
+	}
+	// A failed parent read must not consume the packed stream.
+	if err := reader.Truncate(200 * p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := compose(t.TempDir()); err == nil {
+		t.Fatal("accepted truncated parent")
+	}
+	if _, err := reader.WriteAt(old, 0); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	im, err := compose(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "pages.img"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) || im.PagesBytes != int64(len(want)) || im.Stats.Captured != int64(len(packed)) || im.Stats.Inherited != int64(len(want)-len(packed)) {
+		t.Fatalf("incorrect page layout or accounting: %+v", im)
 	}
 }
 
@@ -294,7 +415,7 @@ func TestStandaloneStopInputs(t *testing.T) {
 		}
 		var replay boot.CheckpointHead
 		defer replay.Close()
-		if err := intent.bind(work, "", sourceSpec{}, &replay); err != nil {
+		if err := intent.bind(work, "", sourceSpec{}, &replay, nil); err != nil {
 			t.Fatal(err)
 		}
 		for i, f := range replay.Files {
@@ -311,7 +432,7 @@ func TestStandaloneStopInputs(t *testing.T) {
 			if err := os.WriteFile(path, make([]byte, 8192), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if err := intent.bind(work, "", sourceSpec{}, &boot.CheckpointHead{}); err == nil {
+			if err := intent.bind(work, "", sourceSpec{}, &boot.CheckpointHead{}, nil); err == nil {
 				t.Fatal("accepted replacement link with same size")
 			}
 		}

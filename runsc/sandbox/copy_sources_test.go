@@ -60,6 +60,15 @@ func TestCopySources(t *testing.T) {
 		}
 		return string(b)
 	}
+	newAliases := func() map[*os.File]*os.File {
+		files := make(map[*os.File]*os.File)
+		t.Cleanup(func() {
+			for _, f := range files {
+				f.Close()
+			}
+		})
+		return files
+	}
 	for _, bad := range []func(*sourceCandidate){
 		func(c *sourceCandidate) { c.Role = "other" },
 		func(c *sourceCandidate) { c.Generation = "G1" },
@@ -75,7 +84,7 @@ func TestCopySources(t *testing.T) {
 		if err != nil {
 			continue
 		}
-		if _, _, err := candidate.bind(dir, &h, nil); err == nil {
+		if _, err := candidate.bind(dir, &h, nil, newAliases()); err == nil {
 			t.Errorf("accepted invalid candidate %+v", s)
 		}
 	}
@@ -83,12 +92,10 @@ func TestCopySources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	receipts, aliases, err := decoded.bind(dir, &h, nil)
+	aliases := newAliases()
+	receipts, err := decoded.bind(dir, &h, nil, aliases)
 	if err != nil {
 		t.Fatal(err)
-	}
-	for _, f := range aliases {
-		defer f.Close()
 	}
 	if len(aliases) != 3 {
 		t.Fatalf("got %d aliases", len(aliases))
@@ -126,7 +133,7 @@ func TestCopySources(t *testing.T) {
 	}
 	var restored boot.CheckpointHead
 	defer restored.Close()
-	if err := intent.bind(work, dir, decoded, &restored); err != nil {
+	if err := intent.bind(work, dir, decoded, &restored, aliases); err != nil {
 		t.Fatal(err)
 	}
 	if len(restored.Files) != 3 || restored.Generation != "G2" || intent.Generation != "G3" {
@@ -135,14 +142,79 @@ func TestCopySources(t *testing.T) {
 	check(restored.Files[1], "copy")
 	check(restored.Files[2], "copy")
 	intent.Sources[1], intent.Sources[2] = intent.Sources[2], intent.Sources[1]
-	if err := intent.bind(work, dir, decoded, &boot.CheckpointHead{}); err == nil {
+	if err := intent.bind(work, dir, decoded, &boot.CheckpointHead{}, newAliases()); err == nil {
 		t.Fatal("accepted reordered stopping inputs")
 	}
 	intent.Sources[1], intent.Sources[2] = intent.Sources[2], intent.Sources[1]
 	write("manifest.json", "replaced")
-	if err := intent.bind(work, dir, decoded, &boot.CheckpointHead{}); err == nil {
+	if err := intent.bind(work, dir, decoded, &boot.CheckpointHead{}, newAliases()); err == nil {
 		t.Fatal("replayed from a replaced manifest")
 	}
+}
+
+func TestParentPageViews(t *testing.T) {
+	// An advanced head is a file on the destination mount. Ordinary
+	// reads must use the same generation in the separate read view.
+	out, view := t.TempDir(), t.TempDir()
+	const manifest = "published"
+	id := func(f *os.File) sourceID {
+		v, err := sourceIdentity(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	open := func(path string) *os.File {
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		return f
+	}
+	for dir, data := range map[string]string{out: "copy", view: "read"} {
+		for name, content := range map[string]string{"pages.img": data, "manifest.json": manifest} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	old := open(filepath.Join(out, "pages.img"))
+	ro := open(filepath.Join(view, "pages.img"))
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(manifest)))
+	b := sourceBinding{Role: "pages.img", Generation: "G1", Digest: digest, Reader: id(old), Copier: id(old)}
+	d := int(open(view).Fd())
+	s := sourceSpec{Version: 1, VerifyDirFD: d, PageView: &pageView{DirFD: d, File: id(ro)}, Candidates: []sourceCandidate{{sourceBinding: b, DirFD: int(open(out).Fd())}}}
+	check := func(replay []sourceBinding, ok bool) []sourceBinding {
+		t.Helper()
+		var h boot.CheckpointHead
+		if replay == nil {
+			h.Generation, h.Digest = "G1", digest
+			h.Files = []*os.File{open(old.Name())}
+		}
+		defer h.Close()
+		aliases := make(map[*os.File]*os.File)
+		receipt, err := s.bind(out, &h, replay, aliases)
+		for _, f := range aliases {
+			defer f.Close()
+		}
+		if (err == nil) != ok {
+			t.Fatalf("bind: %v, want success %t", err, ok)
+		}
+		if ok && (len(receipt) != 1 || receipt[0] != b || id(h.Files[0]) != id(ro) || id(aliases[h.Files[0]]) != id(old)) {
+			t.Fatal("incorrect read, copy or receipt identity")
+		}
+		return receipt
+	}
+	replay := check(nil, true)
+	check(replay, true)
+	s.PageView.File.Ino++
+	check(nil, false)
+	s.PageView.File.Ino--
+	if err := os.WriteFile(filepath.Join(view, "manifest.json"), []byte("different"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(replay, false)
 }
 
 func TestVerificationView(t *testing.T) {

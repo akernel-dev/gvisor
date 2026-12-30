@@ -31,7 +31,16 @@ type sourceCandidate struct {
 	sourceBinding
 	DirFD int
 }
+
+// A published head may still be open on the destination mount. A provider
+// can supply a second view for ordinary reads. Its FDs are never persisted.
+type pageView struct {
+	DirFD int
+	File  sourceID
+}
+
 type sourceSpec struct {
+	PageView    *pageView `json:",omitempty"`
 	Version     int
 	VerifyDirFD int
 	Candidates  []sourceCandidate
@@ -124,20 +133,20 @@ func parseSources(raw string) (sourceSpec, error) {
 	return spec, nil
 }
 
-// Bind before pausing. Only copyAt sees the new descriptors. A stopping
+// Bind before pausing. Only the CLI borrows the new descriptors. A stopping
 // replay has no Sentry, so bind fresh descriptors to the saved receipt.
-func (spec sourceSpec) bind(dir string, head *boot.CheckpointHead, replay []sourceBinding) ([]sourceBinding, map[*os.File]*os.File, error) {
+func (spec sourceSpec) bind(dir string, head *boot.CheckpointHead, replay []sourceBinding, aliases map[*os.File]*os.File) ([]sourceBinding, error) {
 	if spec.Version == 0 {
 		if replay != nil {
-			return nil, nil, fmt.Errorf("stopping checkpoint requires retained copy sources")
+			return nil, fmt.Errorf("stopping checkpoint requires retained copy sources")
 		}
-		return nil, nil, nil
+		return nil, nil
 	}
 	candidates := spec.Candidates
 	var err error
 	var st unix.Stat_t
 	if err := unix.Stat(dir, &st); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	var readers []*os.File
 	want := replay
@@ -152,20 +161,14 @@ func (spec sourceSpec) bind(dir string, head *boot.CheckpointHead, replay []sour
 			want = append(want, sourceBinding{Role: fmt.Sprintf("filestore-%d", i), Generation: head.OriginGeneration, Digest: head.OriginDigest})
 		}
 	}
-	aliases := make(map[*os.File]*os.File)
-	ok := false
-	defer func() {
-		if !ok {
-			for _, f := range aliases {
-				f.Close()
-			}
-		}
-	}()
+	if spec.PageView != nil && (len(want) == 0 || want[0].Role != "pages.img") {
+		return nil, fmt.Errorf("unexpected page read view")
+	}
 	for i, b := range want {
 		if replay == nil {
 			b.Reader, err = sourceIdentity(readers[i])
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 		}
 		var selected *sourceCandidate
@@ -177,19 +180,43 @@ func (spec sourceSpec) bind(dir string, head *boot.CheckpointHead, replay []sour
 			}
 		}
 		if selected == nil {
-			return nil, nil, fmt.Errorf("missing matching %s copy source for generation %q", b.Role, b.Generation)
+			return nil, fmt.Errorf("missing matching %s copy source for generation %q", b.Role, b.Generation)
 		}
 		f, err := selected.open(uint64(st.Dev))
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		if replay == nil {
+		if i == 0 && spec.PageView != nil {
+			reader, err := spec.openPages(*selected)
+			if err != nil {
+				f.Close()
+				return nil, err
+			}
+			if replay != nil {
+				head.Files = append(head.Files, reader)
+			} else {
+				// Replace only the CLI's borrowed descriptor, keeping the
+				// Sentry identity in the receipt for stopping retries.
+				head.Files[0].Close()
+				head.Files[0] = reader
+			}
+			aliases[reader] = f
+		} else if replay == nil {
 			aliases[readers[i]] = f
-			want[i] = selected.sourceBinding
 		} else {
 			head.Files = append(head.Files, f)
 		}
+		want[i] = selected.sourceBinding
 	}
-	ok = true
-	return want, aliases, nil
+	return want, nil
+}
+
+// Validate the same manifest on the read mount using its own file identity.
+func (spec sourceSpec) openPages(source sourceCandidate) (*os.File, error) {
+	var st unix.Stat_t
+	if spec.VerifyDirFD < 3 || unix.Fstat(spec.VerifyDirFD, &st) != nil {
+		return nil, fmt.Errorf("missing verification mount for page reads")
+	}
+	source.DirFD, source.Copier = spec.PageView.DirFD, spec.PageView.File
+	return source.open(uint64(st.Dev))
 }
